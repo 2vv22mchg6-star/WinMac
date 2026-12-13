@@ -26,6 +26,17 @@ private struct Prerequisites: Sendable {
     }
 }
 
+/// The extracted WinMac folder when macOS runs a translocated copy of the app, quoted for the shell.
+private let originalFolder: String? = {
+    typealias Original = @convention(c) (CFURL, UnsafeMutablePointer<Unmanaged<CFError>?>?) -> Unmanaged<CFURL>?
+    guard let lib = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY),
+          let sym = dlsym(lib, "SecTranslocateCreateOriginalPathForURL"),
+          let url = unsafeBitCast(sym, to: Original.self)(Bundle.main.bundleURL as CFURL, nil)?.takeRetainedValue()
+    else { return nil }
+    let folder = (url as URL).deletingLastPathComponent().path
+    return "'" + folder.replacingOccurrences(of: "'", with: "'\\''") + "'"
+}()
+
 struct SetupGuide: View {
     @ObservedObject var s: Session
     let showSession: () -> Void
@@ -46,7 +57,10 @@ struct SetupGuide: View {
                 Spacer()
                 Button("Check again") { revision += 1 }
             }
-            if !source {
+            if root.path.contains("/AppTranslocation/") {
+                Text("macOS is running a temporary copy of WinMac because the downloaded folder is still quarantined, so WinMac can’t see setup.sh. Quit WinMac, run this in Terminal (adjust the path if you extracted the folder elsewhere), then open WinMac.app again:")
+                command("xattr -dr com.apple.quarantine \(originalFolder ?? "~/Downloads/WinMac")")
+            } else if !source {
                 Text("WinMac can’t find its source files. Extract the entire WinMac folder to a writable location. Keep WinMac.app beside setup.sh. If you only have the app, download the complete project.")
                 Link("Get WinMac on GitHub ↗", destination: URL(string: "https://github.com/sahib453/WinMac")!)
             } else {

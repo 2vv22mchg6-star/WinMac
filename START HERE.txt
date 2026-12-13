@@ -16,6 +16,11 @@ WinMac for Apple Silicon • First launch
    This exception applies to WinMac. It does not certify the app as safe.
    Apple’s guide: https://support.apple.com/en-us/102445
 
+   If WinMac then says it can’t find its source files, macOS is running a
+   temporary copy of the app. Quit WinMac, run this in Terminal (use the
+   folder you extracted), and open WinMac.app again:
+       xattr -dr com.apple.quarantine ~/Desktop/WinMac
+
 4. Follow the System page to install prerequisites and choose your own
    Apple Game Porting Toolkit .dmg. The first build takes about an hour
    and needs about 15 GB free. Keep WinMac open while setup runs.
