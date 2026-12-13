@@ -2137,6 +2137,7 @@ static void frame_levels(id<MTLCommandBuffer> commands, id<MTLTexture> plane)
 
 // `pipes_left` and `pipes_done`: the PE side's pipeline queue, for the counter's shader rows.
 struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns, pipes_left, pipes_done; };
+static void mfx_prewarm(void);
 static NTSTATUS present(void *p)
 {
     if (tl_on()) { os_unfair_lock_lock(&tl_lock); double nowt = tl_now();
@@ -2147,6 +2148,8 @@ static NTSTATUS present(void *p)
     atomic_store_explicit(&hud_pipes_done, a->pipes_done, memory_order_relaxed);
     @autoreleasepool {
         if (!layer) return 0;
+        static dispatch_once_t prewarm_once;
+        dispatch_once(&prewarm_once, ^{ mfx_prewarm(); });
         u64 start = now_ns();
         if (a->refit) fit_layer();
         u64 asked = now_ns();
@@ -3881,6 +3884,78 @@ static int mfx_temporal_allowed(void)
     return v;
 }
 
+static MTLFXTemporalScalerDescriptor *mfx_descriptor(struct mfx_temporal_key key)
+{
+    MTLFXTemporalScalerDescriptor *desc = [MTLFXTemporalScalerDescriptor new];
+    desc.colorTextureFormat = key.color_fmt;
+    desc.depthTextureFormat = key.depth_fmt;
+    desc.motionTextureFormat = key.motion_fmt;
+    desc.outputTextureFormat = MTLPixelFormatRGBA16Float;
+    desc.inputWidth = key.in_w;
+    desc.inputHeight = key.in_h;
+    desc.outputWidth = key.out_w;
+    desc.outputHeight = key.out_h;
+    desc.autoExposureEnabled = (key.cfg_flags & 1) != 0;
+    desc.requiresSynchronousInitialization = YES;
+    return desc;
+}
+
+static int mfx_hint(const char *hint, struct mfx_temporal_key *key)
+{
+    unsigned width, height, out_width, out_height;
+    char extra;
+    if (!hint || hint[strspn(hint, "0123456789x,")] ||
+        sscanf(hint, "%4ux%4u,%4ux%4u%c", &width, &height, &out_width, &out_height, &extra) != 4 ||
+        !width || !height || width > out_width || height > out_height ||
+        out_width > 4096 || out_height > 4096) return 0;
+    *key = (struct mfx_temporal_key){
+        .color_fmt = MTLPixelFormatRGBA16Float, .depth_fmt = MTLPixelFormatDepth32Float_Stencil8,
+        .motion_fmt = MTLPixelFormatRG16Float, .in_w = width, .in_h = height,
+        .out_w = out_width, .out_h = out_height
+    };
+    return 1;
+}
+
+static pthread_mutex_t prewarm_lock = PTHREAD_MUTEX_INITIALIZER;
+static id<MTLFXTemporalScaler> prewarmed;
+static struct mfx_temporal_key prewarm_key;
+static id<MTLDevice> prewarm_device;
+static int prewarm_consumed;
+
+static void mfx_prewarm(void)
+{
+    struct mfx_temporal_key key;
+    const char *mode = getenv("WINMAC_FIDELITYFX_METALFX");
+    if (!mfx_hint(getenv("WINMAC_METALFX_PREWARM"), &key) || !mode || strcmp(mode, "temporal") ||
+        !mfx_temporal_allowed() || ![MTLFXTemporalScalerDescriptor supportsDevice:device]) return;
+    id<MTLDevice> selected = device;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+            id<MTLFXTemporalScaler> ready = [mfx_descriptor(key) newTemporalScalerWithDevice:selected];
+            pthread_mutex_lock(&prewarm_lock);
+            if (ready && !prewarm_consumed) {
+                prewarmed = ready;
+                prewarm_key = key;
+                prewarm_device = selected;
+            }
+            pthread_mutex_unlock(&prewarm_lock);
+        }
+    });
+}
+
+static id<MTLFXTemporalScaler> mfx_take_prewarmed(struct mfx_temporal_key want)
+{
+    pthread_mutex_lock(&prewarm_lock);
+    prewarm_consumed = 1;
+    id<MTLFXTemporalScaler> ready = prewarmed;
+    int match = ready && prewarm_device == device && !memcmp(&prewarm_key, &want, sizeof(want));
+    prewarmed = nil;
+    prewarm_device = nil;
+    pthread_mutex_unlock(&prewarm_lock);
+    if (match) fprintf(stderr, "winmac_metal: reusing prewarmed MetalFX temporal scaler\n");
+    return match ? ready : nil;
+}
+
 static id<MTLTexture> ensure_mfx_out(NSUInteger w, NSUInteger h, MTLTextureUsage req_usage, NSMutableArray *cb_retain)
 {
     MTLTextureUsage need = req_usage | MTLTextureUsageShaderRead;
@@ -5589,17 +5664,7 @@ static NTSTATUS submit(void *p)
                             [cb_retain addObject:mfx_temporal];
                             mfx_temporal = nil;
                         }
-                        MTLFXTemporalScalerDescriptor *md = [MTLFXTemporalScalerDescriptor new];
-                        md.colorTextureFormat = want.color_fmt;
-                        md.depthTextureFormat = want.depth_fmt;
-                        md.motionTextureFormat = want.motion_fmt;
-                        md.outputTextureFormat = MTLPixelFormatRGBA16Float;
-                        md.inputWidth = want.in_w;
-                        md.inputHeight = want.in_h;
-                        md.outputWidth = want.out_w;
-                        md.outputHeight = want.out_h;
-                        md.autoExposureEnabled = auto_exp ? YES : NO;
-                        md.requiresSynchronousInitialization = YES;
+                        MTLFXTemporalScalerDescriptor *md = mfx_descriptor(want);
                         if (dyn_res) {
                             md.inputContentPropertiesEnabled = YES;
                             float min_s = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:device];
@@ -5617,7 +5682,7 @@ static NTSTATUS submit(void *p)
                         if (jit_mv && [md respondsToSelector:@selector(setJitteredMotionVectorsEnabled:)]) {
                             ((void (*)(id, SEL, BOOL))objc_msgSend)(md, @selector(setJitteredMotionVectorsEnabled:), YES);
                         }
-                        mfx_temporal = [md newTemporalScalerWithDevice:device];
+                        mfx_temporal = mfx_take_prewarmed(want) ?: [md newTemporalScalerWithDevice:device];
                         if (mfx_temporal) {
                             mfx_temporal_k = want;
                             just_created = 1;

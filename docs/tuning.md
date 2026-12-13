@@ -76,6 +76,16 @@ RAYS=compute WINMAC_GAME_EXE="/path/to/<title executable>.exe" tools/macos/play-
 
 ### Output size (`WINMAC_OUTPUT`)
 
+For an experimental way to reduce a stall at the first temporal upscale, set
+`WINMAC_METALFX_PREWARM=1280x720,1920x1080` with `WINMAC_FIDELITYFX_METALFX=temporal`.
+Use the input and output sizes from the previous `MetalFX temporal scaler created` line.
+This hint leaves the render size alone. The first present starts background creation for
+the usual fixed-size RGBA16Float, Depth32Float_Stencil8 and RG16Float inputs with no extra flags.
+Only an exact match ready at first use prints `reusing prewarmed MetalFX temporal scaler`.
+Otherwise the bridge creates the scaler on demand. Unset the hint (the default) if the
+extra work during startup slows the menu. Compare the first temporal frame and earlier
+menu frames with `WINMAC_METAL_HITCH_MS=1` on repeated warm-cache starts.
+
 `WINMAC_OUTPUT=<width>x<height>` makes the title's output that size, one of its display modes; on the Series S profile at most 1920x1080 (its back buffers hold no more). The title renders two thirds of it a side, as at its own size. It is the way to run `RAYS=compute` faster:
 
 ```bash
