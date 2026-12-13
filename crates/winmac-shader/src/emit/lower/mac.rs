@@ -213,7 +213,9 @@ pub(crate) struct Mac {
     /// `emit::Options::bvh_branch`): 0 both tests on every lane, as before;
     /// 1 each test in a branch on the node's kind;
     /// 2 that, with a box node's bounds decoded on a branch per layout and
-    /// instance and procedural nodes tested by neither. Same results.
+    /// instance and procedural nodes tested by neither.
+    /// 3 adds compact handling of parallel rays in box tests.
+    /// 4 reads a box tail only through its own page.
     pub bvh_branch: u8,
     /// A descriptor's dwords that the program only reads as numbers come
     /// from the descriptor's own source rather than stopping the program

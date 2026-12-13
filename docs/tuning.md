@@ -59,25 +59,63 @@ On the native Metal backend the title's own lighting can be ray traced: lamps li
 
 | Setting | Lighting | Needs |
 |---|---|---|
-| nothing (the default without replacements) | The stand-ins: the translated shaders with an even fill light in place of the rays, flatter at night | nothing |
-| **`RAYS=compute`** | The title's own ray programs, unchanged: its structure builder runs on the Mac and its ray passes walk the structures as translated compute (`tools/macos/rays-compute.sh`). No Metal ray queries | nothing: no replacement shaders, nothing from `shaders/replace` is read |
-| nothing, with replacements in place | Hardware ray tracing: the title's lighting programs replaced by tracing shaders that use the Mac GPU's ray-tracing hardware (`tools/macos/rays.sh`) | tracing **replacement shaders**, which **WinMac does not ship** ([shaders/replace](../shaders/replace/README.md) describes the format) |
-| **`RAYS=0`** | The stand-ins even with replacements in place, about 2 fps faster than hardware ray tracing | |
-| `RAYS_PLUS=1` | With hardware ray tracing: takes every replacement in `shaders/replace`, not only the tracing ones | as above |
+| nothing (bundled shaders only) | The stand-ins: the translated shaders with an even fill light in place of the rays, flatter at night | nothing |
+| **`RAYS=compute`** | The title's own ray programs, unchanged: its structure builder runs on the Mac and its ray passes walk the structures as translated compute (`tools/macos/rays-compute.sh`). No Metal ray queries | Includes [eight compute shaders](../shaders/replace/README.md) by default. Set `WINMAC_COMPUTE_PACK=0` to disable them |
+| **`RAYS=1`** | Metal hardware ray tracing with [64 bundled tracing shaders](../shaders/replace/README.md) and eight compute helpers | Native Metal backend. Also selected automatically with top-level `.compute.views` files or `WINMAC_SHADER_REPLACE_DIR` |
+| **`RAYS=0`** | The stand-ins even with local tracing replacements installed | |
+| `RAYS_PLUS=1` | With hardware ray tracing: takes all replacements in `shaders/replace` and `shaders/replace/rt` | as above |
 
 ```bash
 RAYS=compute tools/macos/repro-native.sh "/path/to/<title executable>.exe"
 RAYS=compute WINMAC_GAME_EXE="/path/to/<title executable>.exe" tools/macos/play-logged.sh compute1
 ```
 
-**`RAYS=compute`** sets `WINMAC_BVH_BUILDER=1` (the builder's own programs run), `WINMAC_STRUCTURE_VIEWS=1` (a structure's view gives the ray programs its address; without it every ray misses), `WINMAC_BVH_BRANCH=2` (the walk's node tests branch on the node's kind: the same result, less GPU time), `WINMAC_RAY_SKIP=0`, and `WINMAC_AMBIENT` and `WINMAC_ALPHA_LIGHT` empty (the stand-ins off). It says on stderr if `WINMAC_METAL_RT` or `WINMAC_SHADER_REPLACE` is set, which belong to the hardware mode. The title keeps its own quality settings and output size, and the F10 menu is there as in the other modes. The first starts translate every shader again (its switches are part of the translation): about 4,900 programs over two starts of 2.5 minutes here. Measured on a 24 GB M5 Pro (night, standing, 1280x720 rendered for 1920x1080, frame generation off, three runs each): 18.5 fps (lowest 5 s window 16.2) with the GPU at 53 ms a frame, where the stand-ins give 22.7 fps (lowest 21.0) at 42 ms. The README's "Which to choose" says which mode suits what.
+**`RAYS=compute`** sets `WINMAC_BVH_BUILDER=1` (the builder's own programs run), `WINMAC_STRUCTURE_VIEWS=1` (a structure's view gives the ray programs its address; without it every ray misses), `WINMAC_BVH_BRANCH=3` (branch by node kind and box layout with compact parallel ray tests), `WINMAC_RAY_SKIP=0`, and `WINMAC_AMBIENT` and `WINMAC_ALPHA_LIGHT` empty (the stand-ins off). The launcher warns if `WINMAC_METAL_RT` is also set. The title keeps its own quality settings and output size, and the F10 menu is there as in the other modes. The first starts translate every shader again (its switches are part of the translation): about 4,900 programs over two starts of 2.5 minutes here. Measured on a 24 GB M5 Pro (night, standing, 1280x720 rendered for 1920x1080, frame generation off, three runs each): 18.5 fps (lowest 5 s window 16.2) with the GPU at 53 ms a frame, where the stand-ins give 22.7 fps (lowest 21.0) at 42 ms. The README's "Which to choose" says which mode suits what.
 
-**Resolution in every mode** is the title's own unless `WINMAC_OUTPUT` sets it (below): 1920x1080 output in the Series S profile, two thirds of it a side rendered and scaled up by MetalFX temporal. A smaller size set in the title's own saved settings leaves the output at 1920x1080.
+Mode 3 reuses direction signs across four child boxes and simplifies parallel ray tests. Use `WINMAC_BVH_BRANCH=2` for the previous implementation. Experimental `WINMAC_BVH_BRANCH=4` builds on mode 3. When a 32-bit box node straddles two 64 KiB pages, it fetches the remaining 48 bytes only through the second page's view. Each mode warms a separate shader cache.
+
+To compare the compute pack, build with `tools/macos/winmac.sh --version` and run the same save with `RAYS=compute` and `WINMAC_COMPUTE_PACK=0` or `1`. Keep the BVH mode fixed. The pack changes auxiliary passes, leaving ray traversal in compute. The log reports `shader replaced hash=` for each active replacement. A custom `WINMAC_SHADER_REPLACE` list overrides the pack.
+
+To profile the ray passes, set `WINMAC_METAL_GPU_TIMES=2 WINMAC_METAL_GPU_TIMES_ROWS=600 WINMAC_PROGRAM_NAMES=1` for both logged launches. Use a warm cache and the same view. Pick a program that runs once per rendered frame from the output of `tools/macos/score-compute.py --details` and pass its exact name as the marker.
+
+```bash
+tools/macos/score-compute.py --details --frame-marker "<program name>" bench-logs/branch2.log bench-logs/branch3.log
+```
+
+The first column estimates GPU milliseconds per rendered frame, counting all dispatches of each program. The marker must appear in every report in a single row with no mixed encoders. Check the dispatch counts against the frame summaries. A report boundary can fall partway through a frame.
+
+**Default resolution** is the title's own unless `WINMAC_OUTPUT` sets it (below): 1920x1080 output in the Series S profile, 1120×624 internal rendering at Balanced (58%) on the supported build, scaled up by MetalFX temporal on native Metal. A smaller size set in the title's own saved settings leaves the output at 1920x1080.
+
+### Compute ray measurements on the M5 Pro
+
+The following runs used a 24 GB M5 Pro, the same nighttime save, 1280×720 rendering, 1920×1080 output and frame generation off. The eight bundled shaders were active throughout. `tools/macos/score-window.py 76 105` selected about 25 seconds of gameplay per log. The camera angle matched, traffic varied and all four runs reported zero GPU errors.
+
+| Run | Rendered FPS | GPU ms/frame |
+|---|---:|---:|
+| Mode 3, earlier run | 19.15 | 51.38 |
+| Mode 4 | 19.05 | 51.62 |
+| Mode 3, repeat | 18.69 | 52.68 |
+| Mode 3 with an additional volumetric lighting shader | 19.29 | 50.96 |
+
+Mode 4 fell within the observed range for mode 3. The default stays at 3. The last run used a local build of a 16-stride volumetric lighting shader (`6697dff15287e544.compute.hlsl`). Its pass took 0.183 ms per frame versus 0.209 ms in the mode 3 repeat, measured over the last five GPU reports. Other passes varied by more than this difference. The extra shader remains outside the pack pending broader visual and performance tests.
+
+### Balanced rendering
+
+```bash
+RAYS=1 WINMAC_UPSCALER_MODE=balanced tools/macos/repro-native.sh "/path/to/<title executable>.exe"
+```
+
+At 1920×1080 output this asks the game for 1120×624 internal rendering instead of 1280×720, about 24% fewer pixels. The window, UI output resolution and lighting selection stay the same. Fine details may look softer. Balanced (58%) is the default for all lighting modes. Choose **Graphics → Render quality → Quality** or set `WINMAC_UPSCALER_MODE=quality` for the game’s original render dimensions.
+
+This startup option uses the FidelityFX render-size function on the supported executable. It checks the executable hash and function entry before installing the hook. Other builds keep their own dimensions. The balanced size is 58% per side rounded to 16 pixels, capped at the game's own size. Check `MetalFX upscaling first dispatch` in the log to verify input and output dimensions.
+
+For experiments, `WINMAC_UPSCALER_MODE` also accepts whole percentages from `58%` through `66%`. For a little more detail, `RAYS=1 WINMAC_UPSCALER_MODE=60%` requests 1152×656 at 1080p output. Include the percent sign. `balanced` is equivalent to `58%`. `quality` keeps the original size, which is slightly higher than `66%`.
 
 ### Output size (`WINMAC_OUTPUT`)
 
 For an experimental way to reduce a stall at the first temporal upscale, set
-`WINMAC_METALFX_PREWARM=1280x720,1920x1080` with `WINMAC_FIDELITYFX_METALFX=temporal`.
+`WINMAC_METALFX_PREWARM=1120x624,1920x1080` with `WINMAC_FIDELITYFX_METALFX=temporal`
+for Balanced at 1080p. For Quality at 1080p, use `1280x720,1920x1080`.
 Use the input and output sizes from the previous `MetalFX temporal scaler created` line.
 This hint leaves the render size alone. The first present starts background creation for
 the usual fixed-size RGBA16Float, Depth32Float_Stencil8 and RG16Float inputs with no extra flags.
@@ -86,13 +124,13 @@ Otherwise the bridge creates the scaler on demand. Unset the hint (the default) 
 extra work during startup slows the menu. Compare the first temporal frame and earlier
 menu frames with `WINMAC_METAL_HITCH_MS=1` on repeated warm-cache starts.
 
-`WINMAC_OUTPUT=<width>x<height>` makes the title's output that size, one of its display modes; on the Series S profile at most 1920x1080 (its back buffers hold no more). The title renders two thirds of it a side, as at its own size. It is the way to run `RAYS=compute` faster:
+`WINMAC_OUTPUT=<width>x<height>` makes the title's output that size, one of its display modes; on the Series S profile at most 1920x1080 (its back buffers hold no more). At 1280×720 output, Balanced renders at 736×416 on the supported build. It is the way to run `RAYS=compute` faster:
 
 ```bash
 RAYS=compute WINMAC_OUTPUT=1280x720 tools/macos/repro-native.sh "/path/to/<title executable>.exe"
 ```
 
-| `RAYS=compute`, 24 GB M5 Pro, night, standing, frame generation off | fps (lowest 5 s window) | GPU ms |
+| `RAYS=compute WINMAC_UPSCALER_MODE=quality`, 24 GB M5 Pro, night, standing, frame generation off | fps (lowest 5 s window) | GPU ms |
 |---|---|---|
 | 1280x720 output, 853x480 rendered (two warm runs) | 24.6 (24.4), 24.4 (24.1) | 40 |
 | 1920x1080 output, 1280x720 rendered (the title's own; three runs) | 18.5 on average (16.2) | 53 |
@@ -115,14 +153,6 @@ modes = [[1280, 720], [1664, 936], [1920, 1080]]                           # the
 ```
 
 The run checks that each place holds those instructions and compares every byte before it writes any; one that differs leaves the title as it is (`resolution not applied`, with the reason). The start-up lines say which profile was read (`title profile`) and what came of it (`resolution on: the title's output is 1280x720`).
-
-**After adding replacement shaders, build WinMac again.** Shader sources (`<hash>.<stage>.hlsl`) put in `shaders/replace` are compiled only when WinMac is built, into `target/shader-replace`. Run `./setup.sh` again (finished steps are skipped) or `tools/macos/winmac.sh --version`, then start the game. A folder of compiled replacements (`.dxil` with their `.views` files) named by `WINMAC_SHADER_REPLACE_DIR` needs no build; give it as a `Z:\...` path, and name the programs to replace with `WINMAC_SHADER_REPLACE=<hash>,<hash>,...` (the launcher lists them by itself only from `shaders/replace`).
-
----|---|
-| no replacements (the default) | Rays off: the translated shaders with the stand-in lighting (an even fill light, flatter at night) |
-| replacements in `shaders/replace` or `WINMAC_SHADER_REPLACE_DIR` | Rays on by default: hardware ray tracing |
-| **`RAYS=0`** | Rays off even with replacements in place, about 2 fps faster |
-| `RAYS_PLUS=1` | Takes every replacement in `shaders/replace`, not only the tracing ones |
 
 **After adding replacement shaders, build WinMac again.** Shader sources (`<hash>.<stage>.hlsl`) put in `shaders/replace` are compiled only when WinMac is built, into `target/shader-replace`. Run `./setup.sh` again (finished steps are skipped) or `tools/macos/winmac.sh --version`, then start the game. A folder of compiled replacements (`.dxil` with their `.views` files) named by `WINMAC_SHADER_REPLACE_DIR` needs no build; give it as a `Z:\...` path, and name the programs to replace with `WINMAC_SHADER_REPLACE=<hash>,<hash>,...` (the launcher lists them by itself only from `shaders/replace`).
 
@@ -169,11 +199,18 @@ If memory is tight or textures turn to coloured noise:
 | `WINMAC_FIDELITYFX_METALFX` | `temporal` | `spatial`, `bilinear`, or `0` for the title's own upscaler |
 | `WINMAC_METALFX_FG` | `1` | MetalFX frame generation; `0` off |
 | `WINMAC_METALFX_FG_CLEAN` | `1` | Motion-vector clean-up for frame generation |
+| `WINMAC_METAL_AMBIENT_RECIP` | on for estimated lighting | `1` computes the estimated lighting weights with reciprocals. Keeps all samples, with small rounding changes. Applies only to `WINMAC_AMBIENT=estimate`. |
+| `WINMAC_METAL_AMBIENT_SHADE` | on for estimated lighting | `1` reuses reciprocals in the full-resolution estimated light pass. Keeps all 12 occlusion samples. Can be combined with `WINMAC_METAL_AMBIENT_RECIP`. |
+| `WINMAC_METAL_AMBIENT_LARGE_GROUPS` | on for estimated lighting | `0` restores 8×8 groups. The launcher uses 32×32 groups for native estimated shading when the pipeline supports 1,024 threads. Falls back to 8×8. |
+| `WINMAC_METAL_AMBIENT_UNROLL` | on for estimated lighting | `0` restores the compiler default. The launcher asks Metal to unroll the estimated lighting gather loop six iterations at a time. Keeps all 2,304 cells per point. |
 | `WINMAC_METAL_RETINA` | `1` | Draws at the display's own pixels. `0` if you get a black window |
 | `WINMAC_METAL_PRESENT_FILTER` | `nearest` | `linear` or `metalfx` scaling to the window |
+| `WINMAC_METAL_ASPECT_16_9` | `1` | **Graphics → Aspect ratio** applies on the next launch. **Fit 16:9** keeps the picture centered in windowed and fullscreen modes with black bars where needed. **Stretch to fill** (`0`) uses the entire window, which can distort the picture. |
 | `WINMAC_METAL_FPS_OVERLAY` | on | `0` hides the counter; `WINMAC_METAL_HUD_SCALE=1..6` sizes it |
 | `WINMAC_METAL_NO_APP_NAP` | `1` | Keeps macOS App Nap away from the game's process only |
 | `WINMAC_METAL_BUFFER_CACHE` | `1` | Keeps buffer view entries per recording thread while nothing moves; `0` off |
+| `WINMAC_METAL_SYNC_SCRATCH` | off | `1` reuses empty descriptor vectors on each recording thread, up to 640 KiB per thread |
+| `WINMAC_MIP_BANDS` | off | `1` splits large streamed 2D mip levels across the storage thread and up to three helpers. |
 | `WINMAC_CROWD_DENSITY` | `0.5` | How much of the title's own crowd is about, 0 to 1.5 (`0.5` or `50%`). `1` is the title's own |
 | `WINMAC_TRAFFIC_DENSITY` | `0.5` | The same for vehicles, on the road and parked |
 | `WINMAC_DRAW_SCALE` | `0.7` | How far the world's detail is drawn, as a part of the title's own, 0.2 to 1.5. Lower is lighter, and far things appear later. `1` leaves it alone |

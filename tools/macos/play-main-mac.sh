@@ -15,13 +15,15 @@ d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
 # 0.5-1 %. WINEMSYNC=0 turns it off. A wineserver already running without it refuses a process with it: quit Wine
 # (wineserver -k) first.
 d WINEMSYNC 1
-# The title's own lighting on the Mac GPU's ray-tracing hardware (tools/macos/rays.sh): the stand-ins below
-# (WINMAC_AMBIENT, WINMAC_ALPHA_LIGHT, WINMAC_RAY_SKIP) left out, global illumination at medium, the upscaler at
-# balanced. Native Metal backend only (WINMAC_GPU=metal). Read first, so that its settings win over the stand-ins'.
-# RAYS=0 turns it off: the stand-ins, GI and the upscaler as settings.ini has them.
-# The rays need tracing replacement shaders (shaders/replace/README.md), which WinMac does not ship: with none in
-# shaders/replace and no WINMAC_SHADER_REPLACE_DIR, RAYS defaults to 0 and the title runs on its translated shaders.
-# RAYS=compute is ray-traced lighting with no replacement shaders (tools/macos/rays-compute.sh): the console's builder
+# The render scale is independent of lighting and the final output size.
+# Leave explicit quality or percentage overrides intact.
+d WINMAC_UPSCALER_MODE balanced
+# Read the native Metal lighting mode before applying the stand-in defaults.
+# RAYS=0 selects the stand-ins even with local tracing shaders installed.
+# RAYS=1 selects the bundled tracing sources in shaders/replace/rt.
+# RAYS=hybrid uses both builders and leaves one screen-probe pass in compute.
+# Only top-level or external replacements change the launcher's default.
+# RAYS=compute needs no tracing replacements (tools/macos/rays-compute.sh): the console's builder
 # and the title's own ray programs run as translated compute, with no Metal ray queries.
 rays_default=0
 if ls "$(dirname "$0")/../../shaders/replace/"*.compute.views > /dev/null 2>&1 || [ -n "${WINMAC_SHADER_REPLACE_DIR:-}" ]; then
@@ -32,14 +34,24 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
     0) ;;
     compute) . "$(dirname "$0")/rays-compute.sh" ;;
     *)
-      [ "$rays_default" = 1 ] || echo "play-main-mac.sh: RAYS=1 without replacement shaders: tracing programs will be dropped" >&2
-      . "$(dirname "$0")/rays.sh" ;;
+      . "$(dirname "$0")/rays.sh"
+      if [ -z "${WINMAC_SHADER_REPLACE:-}" ]; then
+        echo "play-main-mac.sh: hardware rays require tracing shaders. Use RAYS=compute or install the tracing pack." >&2
+        exit 1
+      fi ;;
   esac
 fi
 d WINMAC_PATCH_MASKED all;        d WINMAC_FAULT_TRACKING 1
 d WINMAC_HALVES_LOCAL 1;          d WINMAC_HALVES_SHARED_LDS 1
 d WINMAC_HALVES_EXCHANGE 1;       d WINMAC_HALVES_WALK 1
 d WINMAC_GUARD_LOOKUP 1;          d WINMAC_AMBIENT estimate
+# Reuse reciprocals in both estimated lighting passes. Set either to 0 for original rounding.
+if [ "${WINMAC_GPU:-}" = metal ] && [ "$WINMAC_AMBIENT" = estimate ]; then
+  d WINMAC_METAL_AMBIENT_RECIP 1; d WINMAC_METAL_AMBIENT_SHADE 1
+  # The bridge keeps 8x8 groups if the shading pipeline cannot dispatch 1024 threads.
+  d WINMAC_METAL_AMBIENT_LARGE_GROUPS 1
+  d WINMAC_METAL_AMBIENT_UNROLL 1
+fi
 d WINMAC_MAPDATA_BUDGET 40;       d WINMAC_COPY_ORDER split
 d WINMAC_BATCH_CLAMPS 1
 # The switches that name the title's shader programs (WINMAC_UAV_SIZE_LEVEL0, WINMAC_HALVES_WHOLE_WAVE_LDS,

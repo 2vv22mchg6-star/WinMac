@@ -1,8 +1,22 @@
-# Ray-traced lighting on the Mac GPU's ray-tracing hardware, for replacement shaders you supply
+# Ray-traced lighting on the Mac GPU's ray-tracing hardware, for the bundled or custom tracing replacements
 # (shaders/replace/README.md). Not run by itself: play-main-mac.sh reads it first, on the native Metal backend
 # (WINMAC_GPU=metal, as repro-native.sh and play-logged.sh start it), when replacements are present, unless RAYS=0.
 # It uses play-main-mac.sh's d() and arguments. Any switch set before the launcher wins.
-d WINMAC_METAL_RT only
+# The mixed, far-field screen-probe pass needs the title's BVH and its
+# address views. Metal builds the other representation alongside it.
+if [ "${RAYS:-}" = hybrid ]; then
+  d WINMAC_BVH_BUILDER 1
+  d WINMAC_STRUCTURE_VIEWS 1
+  d WINMAC_BVH_BRANCH 3
+  d WINMAC_METAL_RT 1
+  case "$WINMAC_METAL_RT/$WINMAC_STRUCTURE_VIEWS/$WINMAC_BVH_BUILDER" in
+    1/1/1|1/1/keep) ;;
+    *) echo 'RAYS=hybrid requires both BVH builders and structure views. Unset WINMAC_METAL_RT, WINMAC_BVH_BUILDER and WINMAC_STRUCTURE_VIEWS.' >&2
+       exit 1 ;;
+  esac
+else
+  d WINMAC_METAL_RT only
+fi
 d WINMAC_METAL_RT_FREE 1
 d WINMAC_METAL_RT_REFIT 1
 d WINMAC_METAL_RT_COPY 1
@@ -13,11 +27,27 @@ d WINMAC_METAL_RT_POSITIONS_MB 256
 # or, with RAYS_PLUS=1, every replacement there. WINMAC_SHADER_REPLACE=<hash>[,<hash>...] set before the launcher
 # names them yourself (needed with WINMAC_SHADER_REPLACE_DIR).
 replace_dir="$(dirname "$0")/../../shaders/replace"
-if [ "${RAYS_PLUS:-}" = 1 ]; then
-  picked=$(ls "$replace_dir"/*.hlsl 2>/dev/null | sed 's|.*/||; s|\..*||' | sort -u | paste -sd, -)
-else
-  picked=$(ls "$replace_dir"/*.compute.views 2>/dev/null | sed 's|.*/||; s|\..*||' | paste -sd, -)
+# The nested pack is selected only by the hardware launcher. Locally
+# installed shaders in the top-level folder retain automatic selection.
+picked=$(
+  for source in "$replace_dir"/*.compute.views "$replace_dir"/rt/*.compute.views; do
+    [ -f "$source" ] || continue
+    name=${source##*/}
+    printf '%s\n' "${name%%.*}"
+  done
+  if [ "${RAYS_PLUS:-}" = 1 ]; then
+    for source in "$replace_dir"/*.hlsl "$replace_dir"/rt/*.hlsl; do
+      [ -f "$source" ] || continue
+      name=${source##*/}
+      printf '%s\n' "${name%%.*}"
+    done
+  fi
+)
+# Apply after both discovery paths so RAYS_PLUS cannot add the probe back.
+if [ "${RAYS:-}" = hybrid ]; then
+  picked=$(printf '%s\n' "$picked" | sed '/^f22a76fcb967ee59$/d')
 fi
+picked=$(printf '%s\n' "$picked" | sort -u | paste -sd, -)
 # Eight more compute programs that do not trace are taken too where the folder holds a replacement for them.
 if [ "${RAYS_PLUS:-}" != 1 ] && [ -n "$picked" ]; then
   for more in 34fb51b8a0312e82 2dc364df5d3278b8 940c2635dc1312f4 f0c91b4d2578f5bf 0908c3a85098c08c a25ed0e3d4d521ba eae3498e6553afa8 b1317a69b11072be; do

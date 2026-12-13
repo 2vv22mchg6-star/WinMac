@@ -115,6 +115,19 @@ fn replacements() {
         return;
     };
     let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    // Tracing sources stay separate so their presence never changes the
+    // default lighting. The loader expects one flat directory of outputs.
+    let tracing = sources.join("rt");
+    if tracing.is_dir() {
+        let entries = std::fs::read_dir(&tracing).expect("read bundled tracing shaders");
+        for entry in entries {
+            let path = entry.expect("read tracing shader entry").path();
+            if let Some(name) = path.file_name() {
+                assert!(!sources.join(name).exists(), "duplicate replacement {}", path.display());
+            }
+            files.push(path);
+        }
+    }
     files.sort();
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = None;

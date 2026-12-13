@@ -256,7 +256,7 @@ impl Shader {
                     }
                     let _ = winmac_shader::emit::code_table_loads();
                     let _ = winmac_shader::emit::halves_order_sites();
-                    let done = translate(&container, self.options);
+                    let done = translate(self.stage, &container, self.options);
                     note_code_table_loads(&self.hash, &done);
                     note_halves_order(&self.hash, &done);
                     // After the translation, not before: if it panics, the
@@ -391,13 +391,47 @@ fn thread_cpu_since(then: (u64, u64)) -> (u64, u64) {
     ((now.0 - then.0) / 10_000, (now.1 - then.1) / 10_000)
 }
 
+/// Only the BVH probe variants and the primary gather. In particular the
+/// voxel and fallback probe programs do not traverse the same structure.
+#[cfg(any(windows, test))]
+fn clean_ray_program(mode: &str, name: &str) -> bool {
+    (matches!(mode, "probes" | "both")
+        && (name.starts_with("CS_ScreenProbes_TraceRays_BVH_")
+            || name.starts_with("CS_ScreenProbes_TraceRays_RayBinning_BVH_")))
+        || (matches!(mode, "primary" | "both") && name.starts_with("CS_Primary_GatherVBuffer_"))
+}
+
+/// Select before the cache lookup so the existing shader_clean key covers
+/// these variants. Leave explicit builder options and global masks alone.
+#[cfg(windows)]
+fn ray_clean_options(stage: &str, container: &[u8]) -> Option<winmac_shader::emit::Options> {
+    static MODE: OnceLock<String> = OnceLock::new();
+    let mode = MODE.get_or_init(|| std::env::var("WINMAC_RAY_CLEAN").unwrap_or_default());
+    if stage != "compute" || !matches!(mode.trim(), "probes" | "primary" | "both")
+        || !crate::metal::on() || !builder::on()
+    {
+        return None;
+    }
+    let name = crate::ray_skip::program_name(container)?;
+    if !clean_ray_program(mode.trim(), &name) {
+        return None;
+    }
+    let mut options = crate::shader_cache::runtime_options();
+    if options.shader_clean == 0 {
+        options.shader_clean = winmac_shader::emit::clean::ALL;
+    }
+    tracing::info!(program = %name, passes = options.shader_clean, "WINMAC_RAY_CLEAN");
+    Some(options)
+}
+
 /// The translation, and whether it came from the cache.
 #[cfg(windows)]
 fn translate(
+    stage: &str,
     container: &[u8],
     options: Option<winmac_shader::emit::Options>,
 ) -> (Result<Translated, String>, bool) {
-    let (host, cached) = match options {
+    let (host, cached) = match options.or_else(|| ray_clean_options(stage, container)) {
         Some(options) => crate::shader_cache::host_shader_with(container, options),
         None => crate::shader_cache::host_shader(container),
     };
@@ -1488,6 +1522,22 @@ pub fn wanted_early(key: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ray_clean_only_selects_requested_traversal_programs() {
+        use super::clean_ray_program;
+        let probe = "CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed_WithFar_1234";
+        let primary = "CS_Primary_GatherVBuffer_WithFar_1234";
+        for mode in ["", "0", "probes", "primary", "both", "unknown"] {
+            let probes = matches!(mode, "probes" | "both");
+            assert_eq!(clean_ray_program(mode, probe), probes);
+            assert_eq!(clean_ray_program(mode, "CS_ScreenProbes_TraceRays_BVH_Shared_1234"), probes);
+            assert_eq!(clean_ray_program(mode, primary), matches!(mode, "primary" | "both"));
+            assert!(!clean_ray_program(mode, "CS_ScreenProbes_TraceRays_Voxels_1234"));
+            assert!(!clean_ray_program(mode, "CS_ScreenProbes_TraceRays_Fallback_1234"));
+            assert!(!clean_ray_program(mode, "CS_IrradianceCache_GatherVBuffer_1234"));
+        }
+    }
+
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
         assert!(super::parse_skip_hashes(" , ").is_empty());

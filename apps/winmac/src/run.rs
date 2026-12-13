@@ -117,6 +117,7 @@ pub fn run(
     let images = cfg.cache_subdir("images")?;
     winmac_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = winmac_loader::load(&prepared, &images)?;
+    let title_hash = prepared.original_hash.to_hex();
     // Mapped: the patched bytes (the exe's size, 114 MB) are not needed.
     drop(prepared);
     winmac_hle::runtime::set_main_image(image.base());
@@ -370,7 +371,7 @@ pub fn run(
                 .and_then(|(w, h)| winmac_loader::resolution::patch(image.base() as u64, w, h, &table).map(|()| (w, h)))
             {
                 Ok((w, h)) => println!(
-                    "resolution     on: the title's output is {w}x{h} ({}); it renders two thirds of it a side ({origin})",
+                    "resolution     on: the title's output is {w}x{h} ({}, {origin})",
                     winmac_loader::resolution::SWITCH
                 ),
                 Err(why) => println!("resolution     not applied: {why} ({origin})"),
@@ -487,6 +488,7 @@ pub fn run(
             crate::hooks::bvh_memory(image.base());
         }
     }
+    crate::hooks::render_mode(image.base(), title_hash.as_str());
     // `WINMAC_CROWD_DENSITY`, `WINMAC_TRAFFIC_DENSITY`, `WINMAC_DRAW_SCALE`: nothing is placed with none set.
     crate::hooks::population(image.base());
     crate::hooks::draw_scale(image.base());

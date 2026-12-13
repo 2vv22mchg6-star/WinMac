@@ -50,8 +50,8 @@ tools/macos/repro-native.sh "/path/to/<the game's executable>.exe"
 That is the recommended launcher (native Metal backend, the measured defaults). A macOS path or a `Z:\...` path
 both work.
 
-For the game's own ray-traced lighting (lamps and headlamps that light and shadow the scene; no replacement shaders
-needed), put `RAYS=compute` in front of either launcher:
+For the game's own ray-traced lighting (lamps and headlamps that light and shadow the scene; eight compute helpers
+included by default), put `RAYS=compute` in front of either launcher:
 
 ```bash
 RAYS=compute tools/macos/repro-native.sh "/path/to/<the game's executable>.exe"
@@ -93,9 +93,9 @@ To quit: the game's own menu, or close the window. If it hangs:
 |---|---|
 | Backend | Native Metal (`WINMAC_GPU=metal`), Series S console profile |
 | Output size | The game's own (1920x1080 on Series S); the window fits the screen. `WINMAC_OUTPUT=1280x720` (or `1664x936`) sets another (`docs/tuning.md`); `RAYS=compute` at 1280x720 is the fastest ray-traced setup |
-| Render size | The game's own (quality, 0.667 of the output a side), scaled up by MetalFX temporal |
+| Render size | Balanced (58%, 1120×624 at 1080p on the supported build), scaled up by MetalFX temporal. `WINMAC_UPSCALER_MODE=quality` restores the game's own render size |
 | Frame generation | On (macOS 26 or newer): MetalFX makes a frame between every two, with motion clean-up |
-| Lighting | The stand-in lighting: the game's translated shaders with an even fill light. `RAYS=compute` gives the game's own ray-traced lighting with no replacement shaders; hardware ray tracing (the default only with replacement shaders in place) needs shaders WinMac does not ship |
+| Lighting | The stand-in lighting: the game's translated shaders with an even fill light. `RAYS=compute` gives the game's own ray-traced lighting with eight bundled compute helpers. Use `RAYS=1` for hardware ray tracing with the bundled tracing pack. |
 | Quality levels | The game's own for every setting |
 | Frame-rate counter | On |
 | Controls | PC keyboard and mouse; click the window to capture the mouse, F8 or Option+Esc releases it; left / right click are the triggers; game pads work |
@@ -116,5 +116,5 @@ To quit: the game's own menu, or close the window. If it hangs:
   `sh tools/macos/metal-bridge.sh target/metal "$(brew --prefix)/bin/x86_64-w64-mingw32-gcc"`.
 - Do not run `cargo fmt` on whole crates: the tree is not rustfmt-clean and it would rewrite hundreds of files.
   Format only the lines you touch.
-- Nothing from the game is ever committed: no executables, shaders, textures, saves or logs. `cargo xtask policy`
+- Nothing from the game is ever committed: no executables, game shader bytecode, textures, saves or logs. `cargo xtask policy`
   checks the tree; `bench-logs/` and `winmac.toml` are git-ignored.

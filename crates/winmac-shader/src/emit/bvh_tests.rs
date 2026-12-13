@@ -690,7 +690,10 @@ fn case(rng: &mut Rng) -> (Vec<u32>, u32, Ray) {
                     0 => b.swap(0, 3),
                     // A plane through the origin (rays with a zero direction
                     // component lie in it).
-                    1 => b[rng.below(6) as usize] = origin[rng.below(3) as usize],
+                    1 => {
+                        let j = rng.below(6) as usize;
+                        b[j] = origin[j % 3];
+                    }
                     // A NaN or infinite plane (empty children hold such
                     // boxes).
                     2 => b[rng.below(6) as usize] = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY][rng.below(3) as usize],
@@ -860,11 +863,11 @@ fn intersections_with_64_bit_pointers_on_the_gpu_equal_the_reference() {
 
 /// With `Mac::bvh_branch` (`WINMAC_BVH_BRANCH`) 1, each test in a branch
 /// on the node's kind, and 2, the box bounds decoded on
-/// a branch per layout too: the same results, in both
+/// a branch per layout too. Mode 3 simplifies the plane tests. Check both
 /// pointer widths and from title memory.
 #[test]
 fn intersections_branched_by_node_kind_equal_the_reference() {
-    for branch in [1, 2] {
+    for branch in [1, 2, 3, 4] {
         let mac = lower::Mac { bvh_branch: branch, ..Default::default() };
         run_cases_mac(false, 8, false, mac);
         run_cases_mac(true, 4, false, mac);
@@ -905,8 +908,8 @@ fn intersections_on_nodes_in_title_memory_equal_the_reference() {
 /// through their node's first lookup; both equal the reference.
 #[test]
 fn box32_nodes_across_a_page_boundary_equal_the_reference() {
-    // Also with the tail read on the box32 branch (`Mac::bvh_branch` 2).
-    for branch in [0, 2] {
+    // Also with the tail read on the box32 branch (modes 2–4).
+    for branch in [0, 2, 3, 4] {
         box32_nodes_across_a_page_boundary_with(branch);
     }
 }

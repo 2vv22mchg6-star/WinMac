@@ -878,8 +878,10 @@ pub struct Options {
     pub bvh_miss: bool,
     /// The BVH node test by node kind (`lower::bvh`, `Mac::bvh_branch`,
     /// `WINMAC_BVH_BRANCH`): 0 as before, 1 a branch per kind, 2 that
-    /// and the box bounds decoded per layout. Same results, less work where a wave's nodes agree.
+    /// and the box bounds decoded per layout. Mode 3 also simplifies
+    /// NaN handling in box tests using ordered comparisons.
     /// The shader cache keys on it. Mac.
+    /// 4 reads a box tail only through its own page.
     pub bvh_branch: u8,
     /// A descriptor's dwords the program only reads as numbers come from
     /// the descriptor's source instead of stopping it at the first dword

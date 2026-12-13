@@ -117,6 +117,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
+#[cfg(any(windows, test))]
+mod bands;
+
 use crate::metal::mipcard::{self, Hosted, Shape};
 #[cfg(windows)]
 use crate::metal::texture::Staging;
@@ -1221,9 +1224,23 @@ fn detile(
             let linear = unsafe { std::slice::from_raw_parts_mut(data.add(at as usize), size) };
             #[cfg(not(windows))]
             let linear = &mut scratch[at as usize..][..size];
-            if r.detile(bytes, level - shift, in_layout, linear, row as usize, image as usize).is_err() {
+            #[cfg(any(windows, test))]
+            let banded = if bands::enabled() {
+                bands::try_detile(r, bytes, level - shift, in_layout, linear)
+            } else {
+                None
+            };
+            #[cfg(not(any(windows, test)))]
+            let banded = None;
+            let result = banded.unwrap_or_else(|| {
+                r.detile(bytes, level - shift, in_layout, linear, row as usize, image as usize)
+            });
+            if result.is_err() {
                 add(NOT_DETILED, 1);
                 continue;
+            }
+            if banded.is_some() {
+                add(BANDED_BYTES, size as u64);
             }
             d.done.push((level, slice));
             if hashes {
@@ -1888,7 +1905,8 @@ const NOT_INDEXED: usize = 40;
 const CHECK_COMPARED: usize = 41;
 const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
-const COUNTS: usize = 44;
+const BANDED_BYTES: usize = 44;
+const COUNTS: usize = 45;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -1921,6 +1939,10 @@ pub(crate) fn line(frames: u64) {
         )
     });
     let (outstanding, _) = outstanding();
+    #[cfg(any(windows, test))]
+    if bands::enabled() {
+        tracing::info!("mip bands, {frames} frames: {:.1} MiB detiled in parallel", mb(BANDED_BYTES));
+    }
     tracing::info!(
         "mip handles, {frames} frames: handed out {} whole, {} in place; level sets grown {}, shrunk {}; released {}; \
          reads {} ({:.1} MiB), detiled {:.1} MiB (no staging memory {}, not detiled {}); card copies {} ({:.1} MiB); \
