@@ -443,6 +443,28 @@ impl Lower<'_> {
         let (page, last) = (self.s.m.i32(0xFFFF), self.s.m.i32(0x1_0000 - offset));
         let x = self.s.m.bin(c, Bin::And, head.lo, page);
         let crosses = self.s.m.cmp(c, pred::IUGE, x, last);
+        if self.x.mac.bvh_branch == 4 {
+            // The next page can belong to a different buffer. Read the
+            // tail once per lane, through only the view owning that page.
+            let same = self.s.m.new_block();
+            let next = self.s.m.new_block();
+            let join = self.s.m.new_block();
+            self.s.m.terminate(c, Term::CondBr(crosses, next, same));
+            self.cur = same;
+            let reused = self.raw_dwords(&head, offset, dwords);
+            self.s.m.terminate(same, Term::Br(join));
+            self.cur = next;
+            let (own, _) = self.raw_load(address, offset, dwords);
+            // The page-miss bitmap update can create its own blocks.
+            let end = self.cur;
+            self.s.m.terminate(end, Term::Br(join));
+            self.cur = join;
+            return reused.into_iter().zip(own).map(|(a, b)| {
+                let v = self.s.m.phi(join, self.s.t.i32);
+                self.s.m.set_phi(v, vec![(a, same), (b, end)]);
+                v
+            }).collect();
+        }
         let reused = self.raw_dwords(&head, offset, dwords);
         let at = self.begin_guarded(Some(crosses));
         let (own, _) = self.raw_load(address, offset, dwords);
@@ -488,6 +510,8 @@ impl Lower<'_> {
         let none = self.s.m.i32(INVALID);
         let mut child = [none; 4];
         let mut key = [zero; 4];
+        let compact = self.x.mac.bvh_branch >= 3;
+        let signs = compact.then(|| ray.inv.map(|inv| self.s.m.cmp(c, pred::OGE, inv, zero)));
         for i in 0..4 {
             // min xyz, max xyz.
             let mut b = [zero; 6];
@@ -516,20 +540,35 @@ impl Lower<'_> {
                 let dhi = self.s.m.bin(c, Bin::Sub, b[3 + a], ray.origin[a]);
                 let tlo = self.s.m.bin(c, Bin::Mul, dlo, ray.inv[a]);
                 let thi = self.s.m.bin(c, Bin::Mul, dhi, ray.inv[a]);
-                let pos = self.s.m.cmp(c, pred::OGE, ray.inv[a], zero);
+                let pos = match signs {
+                    Some(signs) => signs[a],
+                    None => self.s.m.cmp(c, pred::OGE, ray.inv[a], zero),
+                };
                 let mut n = self.s.m.select(c, pos, tlo, thi);
                 let mut x = self.s.m.select(c, pos, thi, tlo);
-                // A ray in the plane (0 * inf) is not bounded by it.
-                for (t, d, open) in [(&mut n, [dlo, dhi], ninf), (&mut x, [dhi, dlo], inf)] {
-                    let d = self.s.m.select(c, pos, d[0], d[1]);
-                    let on = self.s.m.cmp(c, pred::OEQ, d, zero);
-                    let undefined = self.s.m.cmp(c, pred::UNO, *t, *t);
-                    let both = self.s.m.bin(c, Bin::And, on, undefined);
-                    *t = self.s.m.select(c, both, open, *t);
-                }
-                for t in [n, x] {
-                    let undefined = self.s.m.cmp(c, pred::UNO, t, t);
-                    nan = self.s.m.bin(c, Bin::Or, nan, undefined);
+                if compact {
+                    // Ordered comparisons below already ignore NaNs, so a plane
+                    // through the ray (0 * inf) is open without substitution.
+                    // Reject every other NaN before losing the distance pairing.
+                    for (t, d) in [(tlo, dlo), (thi, dhi)] {
+                        let undefined = self.s.m.cmp(c, pred::UNO, t, t);
+                        let off_plane = self.s.m.cmp(c, pred::UNE, d, zero);
+                        let invalid = self.s.m.bin(c, Bin::And, undefined, off_plane);
+                        nan = self.s.m.bin(c, Bin::Or, nan, invalid);
+                    }
+                } else {
+                    // A ray in the plane (0 * inf) is not bounded by it.
+                    for (t, d, open) in [(&mut n, [dlo, dhi], ninf), (&mut x, [dhi, dlo], inf)] {
+                        let d = self.s.m.select(c, pos, d[0], d[1]);
+                        let on = self.s.m.cmp(c, pred::OEQ, d, zero);
+                        let undefined = self.s.m.cmp(c, pred::UNO, *t, *t);
+                        let both = self.s.m.bin(c, Bin::And, on, undefined);
+                        *t = self.s.m.select(c, both, open, *t);
+                    }
+                    for t in [n, x] {
+                        let undefined = self.s.m.cmp(c, pred::UNO, t, t);
+                        nan = self.s.m.bin(c, Bin::Or, nan, undefined);
+                    }
                 }
                 let more = self.s.m.cmp(c, pred::OGT, n, near);
                 near = self.s.m.select(c, more, n, near);

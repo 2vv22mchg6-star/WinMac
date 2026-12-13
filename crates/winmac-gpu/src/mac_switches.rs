@@ -625,7 +625,9 @@ pub(crate) fn bvh_miss() -> bool {
 /// each of the box and triangle tests in a branch on the node's kind
 /// (measured elsewhere: ray-tracing shaders went from 1.41 to 1.23 ms a
 /// frame); `=2`, that with a box node's bounds decoded on a branch per
-/// layout. Off (0) by default: both tests on every lane, as before.
+/// layout. Mode 3 adds compact handling of parallel rays.
+/// Mode 4 also branches before loading a box tail across a page.
+/// Off (0) by default: both tests on every lane, as before.
 /// Same results; it matters only where rays are traced
 /// (`WINMAC_BVH_BUILDER=1`, the ray passes not skipped).
 pub(crate) fn bvh_branch() -> u8 {
@@ -634,6 +636,8 @@ pub(crate) fn bvh_branch() -> u8 {
         let at = match std::env::var("WINMAC_BVH_BRANCH").as_deref().map(str::trim) {
             Ok("1") => 1,
             Ok("2") => 2,
+            Ok("3") => 3,
+            Ok("4") => 4,
             _ => 0,
         };
         if at != 0 {

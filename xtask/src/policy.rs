@@ -41,7 +41,7 @@ const EXCEPTIONS: &[(&str, &str)] = &[(
 /// Directories exempted from the static checks, with a reason.
 const EXEMPT_DIRS: &[(&str, &str)] = &[(
     "shaders/replace/",
-    "replacement shaders a user supplies (none are shipped): HLSL of their own, keyed by program hash",
+    "replacement shader sources and binding declarations keyed by program hash",
 )];
 
 /// Whether a path is exempt from the static checks.

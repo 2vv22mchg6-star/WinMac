@@ -88,6 +88,7 @@ static dispatch_queue_t archive_save_queue;
 static _Atomic u64 archive_dirty_count, archive_save_scheduled;
 static int gpu_family;
 static id<MTLBuffer> ambient_cells, ambient_points;
+static BOOL ambient_large_groups; // initialized by ambient_pipeline's dispatch_once
 
 static void init_cache(void)
 {
@@ -4092,7 +4093,7 @@ static id<MTLComputePipelineState> expand_rects_pipeline(int rewrite)
     return made[rewrite ? 1 : 0];
 }
 
-// Compute kernels for WINMAC_AMBIENT=estimate (exact MSL mirror of ambient_estimate_set.rs::SOURCE).
+// Compute kernels for WINMAC_AMBIENT=estimate (MSL port of ambient_estimate_set.rs::SOURCE).
 static const char *AMBIENT_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
@@ -4187,13 +4188,24 @@ static const char *AMBIENT_SOURCE =
     "    float r2 = 0.25f + 0.0025f * p.z * p.z;\n"
     "    float whole = 0.0f;\n"
     "    float3 toward = float3(0.0f), light = float3(0.0f), red = float3(0.0f), green = float3(0.0f), blue = float3(0.0f);\n"
+    // Six divides the 2,304 cells exactly. Keep every sample and the accumulation order.
+    "#if AMBIENT_UNROLL\n"
+    "#pragma clang loop unroll_count(6)\n"
+    "#endif\n"
     "    for (uint i = 0; i < CELLS; i++) {\n"
     "        float4 c = cells[CELLS + 1u + i];\n"
     "        float3 L = cells[i].xyz;\n"
     "        float3 d = c.xyz - p;\n"
     "        float dd = dot(d, d);\n"
+    "#if AMBIENT_RECIP\n"
+    // Both denominators are positive (dd >= 0, r2 >= 0.25). Only these two operations
+    // relax rounding. The lighting history and its finite checks still use safe math.
+    "        float w = c.w * fast::divide(1.0f, dd + r2);\n"
+    "        float3 dir = d * rsqrt(dd + 0.25f * r2);\n"
+    "#else\n"
     "        float w = c.w / (dd + r2);\n"
     "        float3 dir = d / sqrt(dd + 0.25f * r2);\n"
+    "#endif\n"
     "        whole += w; toward += w * dir; light += w * L;\n"
     "        red += w * L.x * dir; green += w * L.y * dir; blue += w * L.z * dir;\n"
     "    }\n"
@@ -4226,14 +4238,31 @@ static const char *AMBIENT_SOURCE =
     "        float noise = fract(52.9829189f * fract(dot(float2(p), float2(0.06711056f, 0.00583715f))));\n"
     "        if (s.strength > 0.0f && px >= 1.5f && c.z < 400.0f) {\n"
     "            float shut = 0.0f;\n"
+    "#if AMBIENT_SHADE\n"
+    "            float2 invSize = 1.0f / size;\n"
+    "            float xScale = s.tan_y * size.x / size.y;\n"
+    "            float invRadius2 = 1.0f / (s.radius * s.radius);\n"
+    "#endif\n"
     "            const int N = 12;\n"
     "            for (int i = 0; i < N; i++) {\n"
     "                float a = float(i) * 2.399963f + noise * 6.2831853f;\n"
     "                float2 o = float2(cos(a), sin(a)) * (sqrt((float(i) + 0.5f) / float(N)) * px);\n"
+    "#if AMBIENT_SHADE\n"
+    "                int2 q = p + int2(round(o));\n"
+    "                float raw = depth.read(uint2(clamp(q, int2(0), int2(size) - 1))).x;\n"
+    "                float z = min(fast::divide(s.near_z, max(raw, 1e-7f)), 1000.0f);\n"
+    "                float2 ndc = (float2(q) + 0.5f) * invSize * 2.0f - 1.0f;\n"
+    "                float3 v = float3(ndc.x * xScale * z, -ndc.y * s.tan_y * z, z) - c;\n"
+    "#else\n"
     "                float3 v = seen(depth, p + int2(round(o)), size, s.near_z, s.tan_y) - c;\n"
+    "#endif\n"
     "                float vv = dot(v, v);\n"
     "                float over = dot(v, n) - 0.004f * c.z - 0.005f;\n"
+    "#if AMBIENT_SHADE\n"
+    "                shut += max(over, 0.0f) * rsqrt(vv + 1e-6f) * saturate(1.0f - vv * invRadius2);\n"
+    "#else\n"
     "                shut += max(over, 0.0f) / sqrt(vv + 1e-6f) * saturate(1.0f - vv / (s.radius * s.radius));\n"
+    "#endif\n"
     "            }\n"
     "            open = saturate(1.0f - s.strength * 2.0f * shut / float(N));\n"
     "        }\n"
@@ -4241,18 +4270,31 @@ static const char *AMBIENT_SOURCE =
     "        int2 g0 = int2(floor(g));\n"
     "        float2 f = g - float2(g0);\n"
     "        float4 sr = float4(0.0f), sg = float4(0.0f), sb = float4(0.0f);\n"
+    "#if AMBIENT_SHADE\n"
+    "        float invZ = 1.0f / c.z;\n"
+    "#endif\n"
     "        float sum = 0.0f;\n"
     "        for (int k = 0; k < 4; k++) {\n"
     "            int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX - 1, PY - 1));\n"
     "            float z = seen(depth, int2((float2(q) + 0.5f) * size / float2(PX, PY)), size, s.near_z, s.tan_y).z;\n"
     "            float bx = (k & 1) != 0 ? f.x : 1.0f - f.x;\n"
     "            float by = (k >> 1) != 0 ? f.y : 1.0f - f.y;\n"
+    "#if AMBIENT_SHADE\n"
+    "            float w = fast::divide(bx * by + 1e-3f, 0.02f + abs(z - c.z) * invZ);\n"
+    "#else\n"
     "            float w = (bx * by + 1e-3f) / (0.02f + abs(z - c.z) / c.z);\n"
+    "#endif\n"
     "            uint at0 = uint(q.y * int(PX) + q.x) * 3u;\n"
     "            sr += w * points[at0]; sg += w * points[at0 + 1u]; sb += w * points[at0 + 2u]; sum += w;\n"
     "        }\n"
+    "#if AMBIENT_SHADE\n"
+    "        float invSum = 1.0f / sum;\n"
+    "        float3 all = float3(sr.w, sg.w, sb.w) * invSum;\n"
+    "        float3 lit = all + s.turn * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) * invSum;\n"
+    "#else\n"
     "        float3 all = float3(sr.w, sg.w, sb.w) / sum;\n"
     "        float3 lit = all + s.turn * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;\n"
+    "#endif\n"
     "        lit = clamp(lit, s.least_part * all, s.most_part * all);\n"
     "        found = mix(lit, around.xyz, s.mean_part) * s.level * open;\n"
     "    }\n"
@@ -4315,6 +4357,21 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
         // from the title's images stays in the running mean and lights nothing.
         MTLCompileOptions *co = [MTLCompileOptions new];
         co.mathMode = MTLMathModeSafe;
+        const char *recip = getenv("WINMAC_METAL_AMBIENT_RECIP");
+        const char *shade = getenv("WINMAC_METAL_AMBIENT_SHADE");
+        BOOL useRecip = recip && !strcmp(recip, "1");
+        BOOL useShade = shade && !strcmp(shade, "1");
+        const char *unroll = getenv("WINMAC_METAL_AMBIENT_UNROLL");
+        BOOL useUnroll = unroll && !strcmp(unroll, "1");
+        co.preprocessorMacros = @{@"AMBIENT_RECIP": @(useRecip ? 1 : 0), @"AMBIENT_SHADE": @(useShade ? 1 : 0),
+                                  @"AMBIENT_UNROLL": @(useUnroll ? 1 : 0)};
+        if (useUnroll)
+            fprintf(stderr, "winmac_metal: ambient gather unroll count 6 (WINMAC_METAL_AMBIENT_UNROLL=1)\n");
+        if (useShade)
+            fprintf(stderr, "winmac_metal: ambient shading uses reciprocals (WINMAC_METAL_AMBIENT_SHADE=1)\n");
+        if (useRecip) {
+            fprintf(stderr, "winmac_metal: ambient gather uses reciprocals (WINMAC_METAL_AMBIENT_RECIP=1)\n");
+        }
         id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:AMBIENT_SOURCE] options:co error:&e];
         if (!l) fprintf(stderr, "winmac_metal: ambient library failed: %s\n", e.localizedDescription.UTF8String ?: "?");
         static NSString *names[7] = {@"ambient_keep", @"ambient_mean", @"ambient_place", @"ambient_gather", @"ambient_raise", @"ambient_air", @"ambient_hold"};
@@ -4322,6 +4379,12 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
             id<MTLFunction> f = [l newFunctionWithName:names[i]];
             made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
             if (!made[i]) fprintf(stderr, "winmac_metal: ambient[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
+        }
+        const char *large = getenv("WINMAC_METAL_AMBIENT_LARGE_GROUPS");
+        if (large && !strcmp(large, "1") && made[4]) {
+            ambient_large_groups = made[4].maxTotalThreadsPerThreadgroup >= 1024;
+            fprintf(stderr, "winmac_metal: ambient shading groups %s (pipeline limit %lu)\n",
+                    ambient_large_groups ? "32x32" : "8x8", (unsigned long)made[4].maxTotalThreadsPerThreadgroup);
         }
     });
     return pass < 7 ? made[pass] : nil;
@@ -5031,6 +5094,8 @@ static NTSTATUS submit(void *p)
 #define GT_DECODE 0xDEC0D0ull
 #define GT_POSITIONS 0xC0B1E0ull
 #define GT_VIEW 0x51E3E0ull
+// Name each ambient pass separately so its time is not charged to the preceding title program.
+#define GT_AMBIENT 0xA8B100ull
 #define GT_OWN(tag) { static int gt_split = -1; \
             if (gt_split < 0) { const char *e = getenv("WINMAC_METAL_GPU_TIMES"); gt_split = e && atoi(e) >= 2; } \
             if (gt_split && compute && gt_cur && gt_cur->last_pipe != (tag)) { END_COMPUTE } }
@@ -6432,7 +6497,18 @@ static NTSTATUS submit(void *p)
                 static const MTLSize tgs[7] = {
                     {8, 4, 1}, {1, 1, 1}, {8, 4, 1}, {8, 2, 1}, {8, 8, 1}, {8, 8, 2}, {8, 8, 1}
                 };
+                // The stream counts 8x8 shading tiles. Combine 4x4 of them;
+                // ambient_raise bounds-checks the last partial row and column.
+                MTLSize groups = MTLSizeMake(o[4], o[5], o[6]);
+                MTLSize threads = tgs[o[0]];
+                if (o[0] == 4 && ambient_large_groups) {
+                    groups.width = (groups.width + 3) / 4;
+                    groups.height = (groups.height + 3) / 4;
+                    threads = MTLSizeMake(32, 32, 1);
+                }
+                GT_OWN(GT_AMBIENT + o[0])
                 COMPUTE
+                GT_OWNED(GT_AMBIENT + o[0])
                 if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                 [compute setComputePipelineState:ap];
                 RESET_COMPUTE_CACHE();
@@ -6442,8 +6518,7 @@ static NTSTATUS submit(void *p)
                 if (o[1]) [compute setTexture:OBJ(o[1]) atIndex:0];
                 if (o[2]) [compute setTexture:OBJ(o[2]) atIndex:1];
                 if (o[3]) [compute setTexture:OBJ(o[3]) atIndex:2];
-                [compute dispatchThreadgroups:MTLSizeMake(o[4], o[5], o[6])
-                        threadsPerThreadgroup:tgs[o[0]]];
+                [compute dispatchThreadgroups:groups threadsPerThreadgroup:threads];
                 [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                 compute_dirty = 0;
                 break;

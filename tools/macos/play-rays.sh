@@ -1,6 +1,5 @@
 #!/bin/sh
-# Starts the title with its own lighting on the Mac GPU's ray-tracing hardware (tools/macos/rays.sh), which is the
-# launcher's default: this is tools/macos/repro-native.sh with RAYS=1 made sure of.
+# Selects the bundled hardware ray tracing pack with RAYS=1.
 # Usage: tools/macos/play-rays.sh <the title's executable> [more winmac arguments]
 # RAYS_PLUS=1 takes every replacement in shaders/replace, not only the tracing ones (see rays.sh).
 # Through repro-native.sh: it chooses the native Metal backend and names the bridge (WINMAC_GPU, WINMAC_METAL_DLL,

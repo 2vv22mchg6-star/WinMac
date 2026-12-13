@@ -1,10 +1,30 @@
 # Replacement shaders
 
-**WinMac ships no replacement shaders.** This folder holds only the format description below and
-`view_heap_layout.hlsli`, the heap layout include a replacement uses. Without replacements every program runs as
-translated, and the ray-traced lighting (`tools/macos/rays.sh`) stays off: it needs tracing replacements for the
-title's lighting programs. To use replacements of your own, put them here (or anywhere, with
-`WINMAC_SHADER_REPLACE_DIR`) and name them with `WINMAC_SHADER_REPLACE`.
+## Included compute shaders
+
+`RAYS=compute` selects eight non-tracing compute shaders by default. Set `WINMAC_COMPUTE_PACK=0` to disable the pack. The hardware-ray launcher also selects these helpers. Compiled binaries stay local.
+
+The eight `.compute.hlsl` files come from [skuza-oss](https://github.com/skuza-oss) and upstream contributors at revision [`b41937665944205050d39aca516887a53b2796c9`](https://github.com/search?q=b41937665944205050d39aca516887a53b2796c9&type=commits) under [GPL-3.0-or-later](../../LICENSE). WinMac adapted the descriptor constants to the Metal heap layout, added source notices and normalized whitespace on 2026-12-13. The timing comments in the files refer to upstream measurements.
+
+| Program | Work |
+|---|---|
+| `2dc364df5d3278b8`, `940c2635dc1312f4` | Radiance probe sampling |
+| `34fb51b8a0312e82` | Temporal indirect lighting |
+| `f0c91b4d2578f5bf` | Material masks |
+| `0908c3a85098c08c` | Cloud density |
+| `a25ed0e3d4d521ba` | Fluid projection |
+| `eae3498e6553afa8` | Raster classification |
+| `b1317a69b11072be` | Radix sort |
+
+Run `tools/macos/winmac.sh --version` to build with the D3DMetal compiler. Check a logged launch for `shader replaced hash=` to confirm which programs ran through the replacement path.
+
+## Metal tracing shaders
+
+`RAYS=1` loads the [rt](rt/) pack. Its 64 compute shaders use inline ray queries. Each has a `.views` declaration for the acceleration structures it binds. Five shadow programs also have an `.interface` file and share `trace_shadow_rays.hlsli`. The Mac build places the compiled shaders and binding files directly in `target/shader-replace/`. Keep each filename unique across the two source folders.
+
+The tracing pack comes from [skuza-oss](https://github.com/skuza-oss) and upstream contributors at revision [`b41937665944205050d39aca516887a53b2796c9`](https://github.com/search?q=b41937665944205050d39aca516887a53b2796c9&type=commits), [GPL-3.0-or-later](../../LICENSE). This includes upstream translations published as HLSL. On 2026-12-13 WinMac replaced hard-coded heap limits and slots with `NULL_SLOT`, `TITLE_LIMIT` and `HEAP_VIEW_SLOT` from `../view_heap_layout.hlsli`, added source notices and normalized whitespace. Numeric heap limits in upstream comments refer to the original layout.
+
+## Adding replacements
 
 HLSL of your own for title programs whose translation is the wrong shape: written by hand, or made from
 the translation (below, "From a translation"). Each file here,
@@ -22,14 +42,10 @@ folder's lookup and what it checks: `crates/winmac-gpu/src/shader_replace.rs`.
 
 ## Descriptor heap layouts
 
-Include `view_heap_layout.hlsli` for the null slot, title view limit and shared heap view slot. The build
-writes the 1,000,000-slot DXIL to the replacement directory and the 2,097,152-slot DXIL to its
-`heap-2097152/` subdirectory. The loader selects the variant using the active heap size and shares the
-base file's binding declarations with the wide variant. If any installed replacement lacks a usable
-wide variant, the layer uses the 1,000,000-slot heap for the whole run. When packaging a build, copy
-the entire `target/shader-replace/` tree, including the subdirectory and the binding declarations.
+Include `view_heap_layout.hlsli` for the null slot, title view limit and shared heap view slot.
+The Mac build writes the 2,097,152-slot variant directly to `target/shader-replace/`.
 
-Both layouts keep the layer's fixed-size slot shift and stride arrays. Their bounds are independent of
+The shaders keep the layer's fixed-size slot shift and stride arrays. Their bounds are independent of
 the descriptor heap layout.
 
 ## The one rule: you replace the code, not the interface

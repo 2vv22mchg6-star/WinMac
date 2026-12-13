@@ -4,7 +4,7 @@
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-**WinMac** is a compatibility layer that runs an Xbox Series title on Apple Silicon Macs, from files you supply. The layer is a Windows program that runs under CrossOver Wine (x86-64 code through Rosetta 2). GPU work goes through WinMac's own **native Metal backend** (with the title's own ray-traced lighting, run as compute, or on Metal's ray-tracing hardware for replacement shaders you supply), or through Apple's D3DMetal.
+**WinMac** is a compatibility layer that runs an Xbox Series title on Apple Silicon Macs, from files you supply. The layer is a Windows program that runs under CrossOver Wine (x86-64 code through Rosetta 2). GPU work goes through WinMac's own **native Metal backend** (with the title's own ray-traced lighting, run as compute, or on Metal's ray-tracing hardware with bundled shaders), or through Apple's D3DMetal.
 
 **This repository contains no game files, code or assets.** You need your own copy of the title. WinMac is not affiliated with or endorsed by any developer, publisher or platform holder. See [NOTICE](NOTICE).
 
@@ -63,7 +63,7 @@ Everything below has a working default; change it only if your Mac or your taste
 | What | How | Default |
 |---|---|---|
 | **Settings menu over the game** | **F10** (fn+F10 on a Mac keyboard), or a pad's **View + Menu** together | on (`WINMAC_SETTINGS_MENU=0` turns it off) |
-| **Ray-traced lighting** | `RAYS=compute` before the launcher: the title's own ray programs, no replacement shaders needed. See [Lighting modes](#lighting-modes) for every mode, its command and which to choose | off: the stand-in lighting |
+| **Ray-traced lighting** | `RAYS=compute` before the launcher: the title's own ray programs, eight built-in compute helpers. See [Lighting modes](#lighting-modes) for every mode, its command and which to choose | off: the stand-in lighting |
 | **Output size** | `WINMAC_OUTPUT=1280x720` (or `1664x936`) | the title's own, 1920x1080 |
 | **Frame generation** | F10 > Frame generation (MetalFX, macOS 26 or newer), or `WINMAC_METALFX_FG=0` | on |
 | **Mouse look** | Click the window to capture the mouse; **F8** or **Option+Esc** releases it. F10 > Mouse look speed | on |
@@ -81,14 +81,36 @@ A `WINMAC_*` variable you set before a launcher wins over the launcher's default
 
 ## Lighting modes
 
+**Hardware ray tracing with balanced rendering.** Replace the example path with the executable from your own copy.
+
+```bash
+RAYS=1 WINMAC_UPSCALER_MODE=balanced tools/macos/repro-native.sh "/path/to/<title executable>.exe"
+```
+
+This keeps 1920×1080 output and renders at 1120×624 internally. Fine details can look softer. Omit `WINMAC_UPSCALER_MODE=balanced` to restore the game's render size.
+
 The native Metal launchers take the lighting from `RAYS`, set in front of the command. Each line runs as written; put the path of your own copy's executable in place of `/path/to/<title executable>.exe`.
 
 | Lighting | Command |
 |---|---|
 | **Stand-in lighting** (the default): the title's translated shaders with an even fill light in place of its rays; flat, above all at night | `tools/macos/repro-native.sh "/path/to/<title executable>.exe"` |
-| **The title's own ray-traced lighting from its own programs** (`RAYS=compute`): lamps, headlamps and windows light their surroundings, with shadows and reflections. The title's structure builder and ray programs run as translated compute; no replacement shaders, nothing to add | `RAYS=compute tools/macos/repro-native.sh "/path/to/<title executable>.exe"` |
-| **Ray-traced lighting on the Mac GPU's ray-tracing hardware**, for tracing replacement shaders you supply ([shaders/replace](shaders/replace/README.md)); WinMac ships none. Once they are in `shaders/replace` (then build again) or named by `WINMAC_SHADER_REPLACE_DIR`, this is the default | `tools/macos/repro-native.sh "/path/to/<title executable>.exe"` |
+| **The title's own ray-traced lighting from its own programs** (`RAYS=compute`): lamps, headlamps and windows light their surroundings, with shadows and reflections. The title's structure builder and ray programs run as translated compute. No extra files are required | `RAYS=compute tools/macos/repro-native.sh "/path/to/<title executable>.exe"` |
+| **Metal hardware ray tracing** (`RAYS=1`) uses [64 bundled tracing shaders](shaders/replace/README.md) and Metal acceleration structures. The first launch compiles shaders and may show missing effects. | `RAYS=1 tools/macos/repro-native.sh "/path/to/<title executable>.exe"` |
+| **Experimental hybrid tracing** (`RAYS=hybrid`) runs one screen-probe pass in compute and keeps the remaining hardware replacements. It pays for both structure builders. | `RAYS=hybrid tools/macos/repro-native.sh "/path/to/<title executable>.exe"` |
 | The stand-in lighting even with replacements in place | `RAYS=0 tools/macos/repro-native.sh "/path/to/<title executable>.exe"` |
+
+**Hardware rays.** Run `tools/macos/winmac.sh --version` after updating to build the tracing shaders locally. Run `RAYS=1` on the native Metal backend. Wait for the shader counter to reach zero, then restart before measuring. The bundled tracing folder leaves the no-flag lighting default unchanged. Installing your own top-level `.compute.views` files or setting `WINMAC_SHADER_REPLACE_DIR` still selects hardware rays automatically.
+
+**Bundled compute shaders.** `RAYS=compute` enables [eight HLSL replacements](shaders/replace/README.md). They cover indirect lighting, material masks, clouds and other compute work. The title still traces rays in compute. This pack does not enable hardware ray tracing.
+
+```bash
+tools/macos/winmac.sh --version
+RAYS=compute tools/macos/repro-native.sh "/path/to/<title executable>.exe"
+```
+
+The build compiles the included sources locally. Set `WINMAC_COMPUTE_PACK=0` to compare with the translated shaders. An explicit `WINMAC_SHADER_REPLACE` list takes precedence. Both runs use `WINMAC_BVH_BRANCH=3` by default. Set it to `2` to restore the previous box test. See [tuning](docs/tuning.md) for profiling instructions.
+
+In one nighttime comparison on a 24 GB M5 Pro at 1920×1080 output with frame generation off, the seven replaced passes visible in both timing windows took 1.71 ms per frame with the pack off and 1.18 ms with it on. Rendered FPS went from 18.88 to 19.25. A single comparison cannot establish a consistent FPS gain.
 
 To keep a log in `bench-logs/<name>.log`, the same `RAYS` goes in front of `play-logged.sh`:
 
@@ -96,7 +118,9 @@ To keep a log in `bench-logs/<name>.log`, the same `RAYS` goes in front of `play
 RAYS=compute WINMAC_GAME_EXE="/path/to/<title executable>.exe" tools/macos/play-logged.sh compute1
 ```
 
-**Resolution works the same in every mode.** The output size is the title's own, 1920x1080 in the Series S profile (the one measured; a smaller size saved in the title's own settings does not change it), and the title renders two thirds of it a side (1280x720), which MetalFX temporal scales up; the window fits the screen.
+**Default resolution.** The output size is the title's own, 1920x1080 in the Series S profile (the one measured; a smaller size saved in the title's own settings does not change it), and the title renders two thirds of it a side (1280x720), which MetalFX temporal scales up; the window fits the screen.
+
+To keep 1080p output and reduce internal rendering to 1120×624, use `RAYS=1 WINMAC_UPSCALER_MODE=balanced`. This can soften fine detail. See [balanced rendering](docs/tuning.md#balanced-rendering) for the launch command and render sizes.
 
 `WINMAC_OUTPUT=<width>x<height>` sets another output size, one of the title's display modes (1280x720, 1664x936 or 1920x1080 on the Series S profile), and the render size follows it (853x480 for 1280x720). It changes the title's code at load, at places built in for the supported build or named by a title profile's `[resolution]` ([docs/tuning.md](docs/tuning.md#output-size-winmac_output)); every place is compared first, so another build keeps its own size (`resolution not applied`). The first starts at a new size translate shaders again (here about 4,200 programs over two starts; the first of them stopped by itself once, the title's own hang check, so start it again).
 
@@ -112,12 +136,13 @@ Frame generation is the F10 menu's row (MetalFX, macOS 26 or newer); with that r
 
 | You want | Use | Output (rendered) | Measured |
 |---|---|---|---|
-| **Ray-traced lighting at the best frame rate** (recommended): lower resolution + `RAYS=compute` | `RAYS=compute WINMAC_OUTPUT=1280x720 tools/macos/repro-native.sh "/path/to/<title executable>.exe"` | 1280x720 (853x480) | 24.5 fps (lowest 5 s window 24.1), GPU 40 ms a frame |
+| **Balanced hardware rays at 1080p** | `RAYS=1 WINMAC_UPSCALER_MODE=balanced tools/macos/repro-native.sh "/path/to/<title executable>.exe"` | 1920×1080 (1120×624) | — |
+| **Highest measured ray-traced FPS at 720p output** | `RAYS=compute WINMAC_OUTPUT=1280x720 tools/macos/repro-native.sh "/path/to/<title executable>.exe"` | 1280x720 (853x480) | 24.5 fps (lowest 5 s window 24.1), GPU 40 ms a frame |
 | **Ray-traced lighting, sharper**: `RAYS=compute` at the title's size | `RAYS=compute tools/macos/repro-native.sh "/path/to/<title executable>.exe"` | 1920x1080 (1280x720) | 18.5 fps (lowest 16.2), GPU 53 ms |
 | **Higher resolution and frame rate, no ray tracing**: the title's size + the stand-in lighting | `tools/macos/repro-native.sh "/path/to/<title executable>.exe"` | 1920x1080 (1280x720) | 22.7 fps (lowest 21.0), GPU 42 ms |
-| Hardware ray tracing | With tracing replacement shaders you supply (third line of the table above) | 1920x1080 (1280x720) | not measured in WinMac |
+| Metal hardware ray tracing | `RAYS=1 tools/macos/repro-native.sh "/path/to/<title executable>.exe"` | 1920x1080 (1280x720) | — |
 
-Frame generation (on by default, macOS 26) doubles the frames shown in every mode. Measured on a 24 GB M5 Pro: the night save, standing, frame generation off, the frames 70 to 105 s after start; three runs each at 1920x1080 in turns, two warm runs at 1280x720. `RAYS=compute` is not yet tried driving, by day, indoors, in long sessions, with the Series X profile or measured with frame generation on.
+Frame generation (on by default, macOS 26) doubles the frames shown in every mode. The compute and stand-in measurements used a 24 GB M5 Pro, a stationary nighttime scene and frame generation off. They cover seconds 70–105 across three runs each at 1920×1080 and two warm runs at 1280×720. `RAYS=compute` is not yet tried driving, by day, indoors, in long sessions, with the Series X profile or measured with frame generation on.
 
 ---
 
@@ -163,6 +188,7 @@ The first line, `title profile`, says which profile was read and whether its BLA
 | What | Command |
 |---|---|
 | The defaults: stand-in lighting, the title's size | `tools/macos/repro-native.sh "$GAME"` |
+| Balanced hardware ray tracing | `RAYS=1 WINMAC_UPSCALER_MODE=balanced tools/macos/repro-native.sh "$GAME"` |
 | Ray-traced lighting from the title's own programs | `RAYS=compute tools/macos/repro-native.sh "$GAME"` |
 | The same at 1280x720 output (the fastest ray-traced setup) | `RAYS=compute WINMAC_OUTPUT=1280x720 tools/macos/repro-native.sh "$GAME"` |
 | With your title profile in place of the built-in tables | `WINMAC_TITLE_PROFILE="/path/to/profile.toml" tools/macos/repro-native.sh "$GAME"` |
@@ -228,7 +254,7 @@ tools/macos/score-bench.sh bench-logs/ab-profile.log bench-logs/ab-builtin.log
 | `crates/winmac-formats` | Texture layouts and codecs |
 | `crates/winmac-game` | Build identification, hooks and shader-pack formats |
 | `crates/winmac-metal-host`, `crates/winmac-metal-proto` | The macOS side of the Metal bridge and its protocol |
-| `shaders/replace` | The replacement-shader format and heap include (no replacements are shipped) |
+| `shaders/replace` | 64 tracing shaders and eight compute helpers, the heap layout include and the replacement format |
 | `tools/macos` | Setup, the Wine build and its patches, launchers, `metal-bridge.sh`, the test runner |
 
 ## Development

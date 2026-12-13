@@ -14,9 +14,8 @@ exe="${WINMAC_GAME_EXE:-}"
 : "${WINMAC_METAL_HITCH_MS:=100}"; export WINMAC_METAL_HITCH_MS
 mkdir -p "$REPO/bench-logs"
 echo "log: $REPO/bench-logs/$tag.log"
-# Rays (tools/macos/rays.sh, with replacement shaders you supply) follow the launcher's default; RAYS=1 goes through
-# tools/macos/play-rays.sh. RAYS=compute (tools/macos/rays-compute.sh: the title's own ray programs alone, no
-# replacement shaders) and RAYS=0 pass through to the launcher.
+# RAYS=1 enables the bundled tracing shaders. RAYS=compute uses the title's
+# ray traversal and eight compute helpers. RAYS=0 selects stand-in lighting.
 launcher="$REPO/tools/macos/repro-native.sh"
 [ "${RAYS:-}" = 1 ] && launcher="$REPO/tools/macos/play-rays.sh"
 exec "$launcher" "$exe" > "$REPO/bench-logs/$tag.log" 2>&1

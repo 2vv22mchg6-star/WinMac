@@ -19,16 +19,15 @@ outside the repository.
 
 ## The exception
 
-The repository ships one data file and no shaders made from a title's programs.
+The repository ships one data file and GPL replacement shader sources.
 
 * `crates/winmac-formats/src/bcpack-tables.bin`: the BCPack texture format's
   constant tables. Nothing decodes without them and they cannot be derived.
   `WINMAC_BCPACK_TABLES=<file>` reads another copy instead.
-* `shaders/replace/` holds only the replacement-shader format
-  (`shaders/replace/README.md`) and a heap layout include. The folder is exempt
-  from the static checks so that replacement HLSL a user writes for their own
-  use can be built from it (`<hash>.<stage>.hlsl`, with optional `.interface`
-  and `.views` files); WinMac ships none.
+* `shaders/replace/` includes eight compute helpers and 64 hardware tracing replacements
+  from upstream contributors under GPL-3.0-or-later, including upstream HLSL translations.
+  [Source and changes](../shaders/replace/README.md) are documented alongside them.
+  Keep compiled output and translations made from your own game files out of the repository.
 
 ## Title profiles
 

@@ -348,17 +348,66 @@ fn lookup_view_cache(i: u32, generation: u32, sampler: bool, frame: u64) -> Opti
     resolve_cached_entry(cached, sampler, frame)
 }
 
+/// Keep only empty allocations. Take the vectors out of TLS while working:
+/// a release can re-enter the recorder and must see its own scratch space.
+fn scratch_on() -> bool {
+    const NAME: &str = "WINMAC_METAL_SYNC_SCRATCH";
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::ab::flag(NAME, *ON.get_or_init(|| crate::switch::on(NAME)), |v| v != "0")
+}
+
+type DeferredDrop = (
+    Option<super::ViewPin>,
+    Option<Arc<crate::metal::texture::MetalTexture>>,
+    Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
+);
+
+#[derive(Default)]
+struct BatchScratch {
+    drops: Vec<DeferredDrop>,
+    noted: Vec<(u64, u32)>,
+    live: Vec<(u32, u64)>,
+    keys: Vec<(u32, u32)>,
+    pins: Vec<Option<super::ViewPin>>,
+    inserts: Vec<(u32, u32, CachedMetalView)>,
+}
+
+#[derive(Default)]
+struct CacheScratch {
+    table: Vec<(u32, CachedMetalView)>,
+    placed: Vec<(u64, CachedMetalView)>,
+    buffers: Vec<(u64, CachedMetalView)>,
+}
+
+thread_local! {
+    static CHANGED: std::cell::Cell<Vec<(u32, u64)>> = const { std::cell::Cell::new(Vec::new()) };
+    static BATCH: std::cell::Cell<BatchScratch> = std::cell::Cell::default();
+    static CACHE_WORK: std::cell::Cell<CacheScratch> = std::cell::Cell::default();
+}
+
+/// A whole heap scan must not leave its peak allocation on every worker.
+/// Ten vectors, each capped at 64 KiB per recording thread.
+fn recycle<T>(v: &mut Vec<T>) {
+    v.clear();
+    if v.capacity() * size_of::<T>() > 64 * 1024 {
+        *v = Vec::new();
+    }
+}
+
 /// Keeps entries made by [`MetalHeap::write_view_in_stripe`], each with its
 /// record's index and generation: table views' in [`VIEW_CACHE`] (unless a
 /// view was let go since `forgot_before`), placed views' in [`PLACED_CACHE`].
-fn keep_cached(entries: &mut Vec<(u32, u32, CachedMetalView)>, forgot_before: u64) {
-    if entries.is_empty() {
+fn keep_cached(entries: impl ExactSizeIterator<Item = (u32, u32, CachedMetalView)>, forgot_before: u64) {
+    if entries.len() == 0 {
         return;
     }
-    let mut table = Vec::with_capacity(entries.len());
-    let mut placed = Vec::new();
-    let mut buffers = Vec::new();
-    for (i, generation, c) in entries.drain(..) {
+    let reuse = scratch_on();
+    let mut work = if reuse { CACHE_WORK.take() } else { CacheScratch::default() };
+    let CacheScratch { table, placed, buffers } = &mut work;
+    if !reuse {
+        table.reserve_exact(entries.len());
+    }
+    for (i, generation, c) in entries {
         if c.wrap.is_some() {
             buffers.push((u64::from(generation) << 32 | u64::from(i), c));
         } else if super::inline::kind(generation) == 0 {
@@ -367,9 +416,15 @@ fn keep_cached(entries: &mut Vec<(u32, u32, CachedMetalView)>, forgot_before: u6
             placed.push((u64::from(generation) << 32 | u64::from(i), c));
         }
     }
-    insert_view_cache_batch(&mut table, forgot_before);
-    insert_placed_cache_batch(&mut placed);
-    insert_buffer_cache(&mut buffers);
+    insert_view_cache_batch(table, forgot_before);
+    insert_placed_cache_batch(placed);
+    insert_buffer_cache(buffers);
+    if reuse {
+        recycle(table);
+        recycle(placed);
+        recycle(buffers);
+        CACHE_WORK.set(work);
+    }
 }
 
 /// Keeps `entries`, unless a view was let go since `forgot_before`
@@ -380,7 +435,7 @@ fn insert_view_cache_batch(entries: &mut Vec<(u32, CachedMetalView)>, forgot_bef
         return;
     }
     entries.sort_unstable_by_key(|(i, _)| (*i as usize) & (VIEW_CACHE_SHARDS - 1));
-    let mut it = std::mem::take(entries).into_iter().peekable();
+    let mut it = entries.drain(..).peekable();
     while let Some(&(first, _)) = it.peek() {
         let s = (first as usize) & (VIEW_CACHE_SHARDS - 1);
         let mut shard = VIEW_CACHE[s].write().unwrap_or_else(|e| e.into_inner());
@@ -491,7 +546,7 @@ fn insert_placed_cache_batch(entries: &mut Vec<(u64, CachedMetalView)>) {
         return;
     }
     entries.sort_unstable_by_key(|(k, _)| placed_shard(*k));
-    let mut it = std::mem::take(entries).into_iter().peekable();
+    let mut it = entries.drain(..).peekable();
     while let Some(&(first, _)) = it.peek() {
         let s = placed_shard(first);
         let mut shard = PLACED_CACHE[s].write().unwrap_or_else(|e| e.into_inner());
@@ -885,7 +940,8 @@ impl MetalHeap {
     /// and sharded `USES` updates across all ranges.
     pub(crate) fn sync_ranges(&self, ranges: &[(u32, u32)], start: u64, step: u64) {
         let _timed = SyncTimer::start(0);
-        let mut changed = Vec::new();
+        let reuse = scratch_on();
+        let mut changed = if reuse { CHANGED.take() } else { Vec::new() };
         for &(first, last) in ranges {
             let end = last.min(self.count);
             for idx in first..end {
@@ -900,10 +956,13 @@ impl MetalHeap {
                 changed.push((idx, handle));
             }
         }
-        if changed.is_empty() {
-            return;
+        if !changed.is_empty() {
+            self.sync_changed(&changed);
         }
-        self.sync_changed(&changed);
+        if reuse {
+            recycle(&mut changed);
+            CHANGED.set(changed);
+        }
     }
 
     fn sync_changed(&self, changed: &[(u32, u64)]) {
@@ -917,7 +976,7 @@ impl MetalHeap {
         if changed.len() == 1 {
             let (idx, handle) = changed[0];
             let mut drop_item = None;
-            let mut cache_insert = Vec::new();
+            let mut cache_insert = None;
             let mut forgot_before = 0;
             {
                 let _building = crate::metal::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
@@ -942,11 +1001,11 @@ impl MetalHeap {
                     let view = view_at(i, generation);
                     let (d, n, cached) = self.write_view_in_stripe(&mut stripe, idx, key, generation, view, cache);
                     drop_item = d;
-                    cache_insert.extend(cached.map(|c| (i, generation, c)));
+                    cache_insert = cached.map(|c| (i, generation, c));
                     n
                 };
                 drop(stripe);
-                keep_cached(&mut cache_insert, forgot_before);
+                keep_cached(cache_insert.into_iter(), forgot_before);
                 if let Some((wrap_id, chunk)) = noted {
                     self.note_use_chunk(wrap_id, chunk);
                 }
@@ -954,16 +1013,14 @@ impl MetalHeap {
             drop(drop_item);
             return;
         }
-        let mut drops = Vec::new();
+        let reuse = scratch_on();
+        let mut batch = if reuse { BATCH.take() } else { BatchScratch::default() };
+        let BatchScratch { drops, noted, live: stripe_live, keys: batch_keys, pins, inserts: cache_inserts } = &mut batch;
         {
             let t = SyncTimer::start(5);
             let _building = crate::metal::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
             let _wrap_cache = crate::metal::memory::WrapCacheGuard::enter();
             drop(t);
-            let mut noted: Vec<(u64, u32)> = Vec::new();
-            let mut stripe_live: Vec<(u32, u64)> = Vec::new();
-            let mut batch_keys: Vec<(u32, u32)> = Vec::new();
-            let mut cache_inserts: Vec<(u32, u32, CachedMetalView)> = Vec::new();
             let mut pos = 0usize;
             while pos < changed.len() {
                 let sid = (changed[pos].0 as usize >> 8) & (SLOT_LOCKS - 1);
@@ -1005,9 +1062,10 @@ impl MetalHeap {
                 if !batch_keys.is_empty() {
                     let forgot_before = super::views_forgot();
                     let t = SyncTimer::start(7);
-                    let pins = super::views_at_batch(&batch_keys);
+                    super::views_at_batch(batch_keys, pins);
                     drop(t);
-                    for (((idx, key), (i, generation)), pin) in stripe_live.iter().copied().zip(batch_keys.iter().copied()).zip(pins) {
+                    let records = stripe_live.iter().copied().zip(batch_keys.iter().copied());
+                    for (((idx, key), (i, generation)), pin) in records.zip(pins.drain(..)) {
                         let (drop_item, use_item, cached) = self.write_view_in_stripe(&mut stripe, idx, key, generation, pin, cache);
                         if let Some(d) = drop_item {
                             drops.push(d);
@@ -1019,14 +1077,14 @@ impl MetalHeap {
                     }
                     drop(stripe);
                     let t = SyncTimer::start(8);
-                    keep_cached(&mut cache_inserts, forgot_before);
+                    keep_cached(cache_inserts.drain(..), forgot_before);
                     drop(t);
                 }
                 pos = end_pos;
             }
             if !noted.is_empty() {
                 let t = SyncTimer::start(9);
-                self.note_uses_batch(&mut noted);
+                self.note_uses_batch(noted);
                 drop(t);
             }
             let t = SyncTimer::start(10);
@@ -1035,7 +1093,19 @@ impl MetalHeap {
             drop(t);
         }
         let t = SyncTimer::start(10);
-        drop(drops);
+        // Pins and displaced textures must be released only after BUILDING
+        // and the stripe locks are gone, even when reusing the allocation.
+        if reuse {
+            recycle(drops);
+            recycle(noted);
+            recycle(stripe_live);
+            recycle(batch_keys);
+            recycle(pins);
+            recycle(cache_inserts);
+            BATCH.set(batch);
+        } else {
+            drop(batch);
+        }
         drop(t);
     }
 
@@ -1071,11 +1141,7 @@ impl MetalHeap {
         &self,
         stripe: &mut HashMap<u32, Arc<crate::metal::texture::MetalTexture>>,
         index: u32,
-    ) -> Option<(
-        Option<super::ViewPin>,
-        Option<Arc<crate::metal::texture::MetalTexture>>,
-        Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
-    )> {
+    ) -> Option<DeferredDrop> {
         let idx_u = index as usize;
         let bit = 1u64 << (idx_u & 63);
         let mut old_tex = None;
@@ -1124,11 +1190,7 @@ impl MetalHeap {
         view: Option<super::ViewPin>,
         cache: bool,
     ) -> (
-        Option<(
-            Option<super::ViewPin>,
-            Option<Arc<crate::metal::texture::MetalTexture>>,
-            Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
-        )>,
+        Option<DeferredDrop>,
         Option<(u64, u32)>,
         Option<CachedMetalView>,
     ) {
@@ -1403,11 +1465,7 @@ impl MetalHeap {
         key: u64,
         hit: ResolvedCachedView,
     ) -> (
-        Option<(
-            Option<super::ViewPin>,
-            Option<Arc<crate::metal::texture::MetalTexture>>,
-            Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
-        )>,
+        Option<DeferredDrop>,
         Option<(u64, u32)>,
     ) {
         let _timed = SyncTimer::start(3);
@@ -1589,9 +1647,9 @@ impl MetalHeap {
                 let forgot_before = super::views_forgot();
                 let view = view_at(i, generation);
                 let (d, n, cached) = self.write_view_in_stripe(&mut stripe, index, key, generation, view, cache);
-                let mut insert: Vec<(u32, u32, CachedMetalView)> = cached.map(|c| (i, generation, c)).into_iter().collect();
+                let insert = cached.map(|c| (i, generation, c));
                 drop(stripe);
-                keep_cached(&mut insert, forgot_before);
+                keep_cached(insert.into_iter(), forgot_before);
                 if let Some((wrap, chunk)) = n {
                     self.note_use_chunk(wrap, chunk);
                 }
@@ -3731,25 +3789,60 @@ fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
     }
 }
 
-/// Metal sampler states by D3D12 description, made once each.
-static SAMPLERS: Mutex<Option<HashMap<[u32; 13], (Handle, u64)>>> = Mutex::new(None);
+type SamplerKey = [u32; 13];
 
-/// A sampler entry for a D3D12 sampler description (as 13 words: filter,
-/// address U V W, LOD bias, anisotropy, compare, border RGBA, LOD min and
-/// max): the Metal sampler's id, and its LOD bias in the metadata.
-fn sampler_entry(words: [u32; 13]) -> Entry {
+/// The global map owns every sampler for the device's lifetime. A recording
+/// thread may therefore keep recent IDs without retaining another handle.
+static SAMPLERS: Mutex<Option<HashMap<SamplerKey, (Handle, u64)>>> = Mutex::new(None);
+
+#[derive(Default)]
+struct RecentSamplers {
+    entries: [(SamplerKey, u64); 16],
+    next: usize,
+    len: usize,
+}
+
+impl RecentSamplers {
+    fn get(&self, key: &SamplerKey) -> Option<u64> {
+        self.entries[..self.len].iter().find(|(k, _)| k == key).map(|&(_, id)| id)
+    }
+
+    fn insert(&mut self, key: SamplerKey, id: u64) {
+        self.entries[self.next] = (key, id);
+        self.next = (self.next + 1) % self.entries.len();
+        self.len = (self.len + 1).min(self.entries.len());
+    }
+}
+
+thread_local! {
+    static RECENT_SAMPLERS: std::cell::RefCell<RecentSamplers> = std::cell::RefCell::default();
+}
+
+fn shared_sampler_id(key: SamplerKey) -> Option<u64> {
     let mut map = SAMPLERS.lock().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(HashMap::new);
-    let id = match map.get(&words) {
-        Some(&(_, id)) => id,
+    if let Some(&(_, id)) = map.get(&key) {
+        return Some(id);
+    }
+    let s = crate::metal::metal()?.sampler(sampler_args(&key))?;
+    map.insert(key, (s.handle, s.resource_id));
+    Some(s.resource_id)
+}
+
+/// LOD bias is per heap entry. The Metal descriptor never consumes word 4.
+/// Keep the complete words in the static table key below, including bias.
+fn sampler_entry(mut words: SamplerKey) -> Entry {
+    let bias = std::mem::take(&mut words[4]);
+    let id = RECENT_SAMPLERS.with(|cache| cache.borrow().get(&words));
+    let gpu = match id {
+        Some(id) => id,
         None => {
-            let Some(m) = crate::metal::metal() else { return Entry::default() };
-            let Some(s) = m.sampler(sampler_args(&words)) else { return Entry::default() };
-            map.insert(words, (s.handle, s.resource_id));
-            s.resource_id
+            let Some(id) = shared_sampler_id(words) else { return Entry::default() };
+            RECENT_SAMPLERS.with(|cache| cache.borrow_mut().insert(words, id));
+            id
         }
     };
-    Entry { gpu: id, view: 0, metadata: u64::from(words[4]) }
+    Entry { gpu, view: 0, metadata: u64::from(bias) }
 }
 
 /// The table Apple's converter adds after a root signature's parameters
@@ -3887,6 +3980,122 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn scratch_releases_every_item_and_limits_retained_capacity() {
+        let held = Arc::new(());
+        let mut v = vec![held.clone(); 4];
+        let ptr = v.as_ptr();
+        recycle(&mut v);
+        assert_eq!(Arc::strong_count(&held), 1);
+        assert!(v.is_empty());
+        assert_eq!(ptr, v.as_ptr());
+        v.reserve(65537);
+        recycle(&mut v);
+        assert_eq!(v.capacity(), 0);
+    }
+
+    #[test]
+    fn scratch_handles_multiple_stripes_and_alternating_batch_sizes() {
+        let Some(h) = MetalHeap::new(false, 260) else {
+            println!("SKIPPED scratch_handles_multiple_stripes_and_alternating_batch_sizes: no Metal bridge");
+            return;
+        };
+        // SAFETY: allocate a fresh range to back the constant views.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(at, 0);
+        crate::metal::memory::wrap(at as usize, 1 << 16);
+        let mut records = [[0u32; 8]; 260];
+        let step = size_of::<[u32; 8]>() as u64;
+        for (reuse, count) in [(0, 260), (1, 260), (1, 1), (1, 7), (0, 2)] {
+            crate::ab::force(Some(crate::ab::parse(&format!("METAL_SYNC_SCRATCH={reuse}:1")).unwrap()), true);
+            assert_eq!(scratch_on(), reuse == 1);
+            for (index, r) in records.iter_mut().take(count).enumerate() {
+                // The 260-slot repeat can hit the buffer cache throughout.
+                // Use fresh addresses for the seven-slot batch to require pins.
+                let offset = index % 128 + if count == 7 { 128 } else { 0 };
+                let v = View::Constant(at + offset as u64 * 256, 256);
+                let [i, generation] = super::super::inline::words(&v, false).unwrap();
+                r[..3].copy_from_slice(&[VIEW_TAG, i, generation]);
+            }
+            h.sync_ranges(&[(0, 260)], records.as_ptr() as u64, step);
+            for (idx, r) in records.iter().enumerate() {
+                let expected = (u64::from(r[2]) << 32) | u64::from(r[1]);
+                assert_eq!(h.keys[idx].load(Ordering::Acquire), expected);
+            }
+            records.fill([0; 8]);
+            h.sync_ranges(&[(0, 260)], records.as_ptr() as u64, step);
+            assert!(h.keys.iter().all(|k| k.load(Ordering::Acquire) == 0));
+            if reuse == 1 {
+                let work = BATCH.take();
+                assert!(work.pins.is_empty());
+                if count == 7 {
+                    assert!(work.pins.capacity() >= count);
+                }
+                assert!(work.drops.is_empty() && work.inserts.is_empty() && work.noted.is_empty());
+                BATCH.set(work);
+            }
+        }
+        crate::ab::force(None, false);
+        crate::metal::memory::unwrap(at as usize, 0);
+        // SAFETY: our allocation, no longer wrapped or referenced by the heap.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// Fixed work for eight recorders, independent of camera, GPU load and frame pacing.
+    /// Two sets of constant views alternate over disjoint 256-slot stripes.
+    #[test]
+    #[ignore = "requires the Metal bridge, timings only"]
+    fn scratch_timing() {
+        const WORKERS: usize = 8;
+        const BATCHES: usize = 1024;
+        let h = MetalHeap::new(false, WORKERS as u32 * 256).expect("Metal bridge required");
+        // SAFETY: allocate one page range for our constant views.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(at, 0);
+        crate::metal::memory::wrap(at as usize, 1 << 16);
+        let records: [[u32; 8]; 256] = std::array::from_fn(|index| {
+            let v = View::Constant(at + index as u64 * 256, 256);
+            let [i, generation] = super::super::inline::words(&v, false).unwrap();
+            [VIEW_TAG, i, generation, 0, 0, 0, 0, 0]
+        });
+        let mut times = [Vec::new(), Vec::new()];
+        for i in 0..12 {
+            for reuse in [i % 2, 1 - i % 2] {
+                let start = std::sync::Barrier::new(WORKERS + 1);
+                let elapsed = std::thread::scope(|scope| {
+                    let mut threads = Vec::new();
+                    for worker in 0..WORKERS {
+                        let (start, h, records) = (&start, &h, &records);
+                        threads.push(scope.spawn(move || {
+                            crate::ab::force(Some(crate::ab::parse(&format!("METAL_SYNC_SCRATCH={reuse}:1")).unwrap()), true);
+                            start.wait();
+                            for j in 0..BATCHES {
+                                let first = j % 16 * 8;
+                                let mut slots: [_; 8] = std::array::from_fn(|k| {
+                                    let record = &records[first + k + (j / 16 % 2) * 128];
+                                    ((worker * 256 + first + k) as u32, record.as_ptr() as u64)
+                                });
+                                h.sync_indices(&mut slots);
+                            }
+                        }));
+                    }
+                    start.wait();
+                    let begin = std::time::Instant::now();
+                    for t in threads {
+                        t.join().unwrap();
+                    }
+                    begin.elapsed().as_micros()
+                });
+                times[reuse].push(elapsed);
+            }
+        }
+        let us = times.map(|mut v| { v.sort_unstable(); (v[6], v[10]) });
+        eprintln!("65536 changed slots, eight threads, median/p90 us [off, on]: {us:?}");
+        crate::metal::memory::unwrap(at as usize, 1 << 16);
+        // SAFETY: our allocation, no longer wrapped.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
 
     /// An amortized shard is swept again only after
     /// it grows past where its last sweep left it, still drops dead owners
@@ -4777,6 +4986,72 @@ mod tests {
         // A typed SRV of RGBA32F: 16 bytes an element; clipped to the buffer.
         let typed = [2, 1, 0x1688, 0, 4, 0, 1000, 0, 0, 0];
         assert_eq!(buffer_range(&typed, false, 1024), (64, 960));
+    }
+
+    #[test]
+    fn recent_samplers_compare_all_words_and_wrap() {
+        let mut cache = RecentSamplers::default();
+        let mut key = [0; 13];
+        assert_eq!(cache.get(&key), None);
+        cache.insert(key, 42);
+        for i in 0..key.len() {
+            key[i] = 1;
+            assert_eq!(cache.get(&key), None);
+            key[i] = 0;
+        }
+        for i in 1..=16 {
+            key[12] = i;
+            cache.insert(key, u64::from(i));
+        }
+        assert_eq!(cache.get(&[0; 13]), None);
+        assert_eq!(cache.get(&key), Some(16));
+    }
+
+    #[test]
+    fn sampler_bias_stays_with_each_entry_across_threads() {
+        if crate::metal::metal().is_none() {
+            println!("SKIPPED sampler bias: no Metal bridge");
+            return;
+        }
+        let mut words = [0x15, 3, 3, 3, 0, 1, 1, 0, 0, 0, 0, 0, 13.0f32.to_bits()];
+        let plain = sampler_entry(words);
+        assert_ne!(plain.gpu, 0);
+        words[4] = (-0.75f32).to_bits();
+        let biased = sampler_entry(words);
+        assert_eq!(biased, Entry { metadata: u64::from(words[4]), ..plain });
+        assert_eq!(std::thread::spawn(move || sampler_entry(words)).join().unwrap(), biased);
+        assert_eq!(plain.metadata, 0);
+    }
+
+    #[test]
+    #[ignore = "manual Metal sampler lookup benchmark"]
+    fn sampler_lookup_benchmark() {
+        if std::env::var_os("WINMAC_BENCH_SAMPLERS").is_none() {
+            return;
+        }
+        let keys: [SamplerKey; 8] = std::array::from_fn(|i| {
+            [0x15, 3, 3, 3, 0, 1, 1, 0, 0, 0, 0, 0, ((i + 1) as f32).to_bits()]
+        });
+        for key in keys {
+            assert_ne!(sampler_entry(key).gpu, 0);
+        }
+        for workers in [1, 4] {
+            for local in [false, true, false, true] {
+                let start = std::time::Instant::now();
+                std::thread::scope(|scope| {
+                    for _ in 0..workers {
+                        scope.spawn(|| {
+                            for i in 0..100_000 {
+                                let key = std::hint::black_box(keys[i % keys.len()]);
+                                let id = if local { sampler_entry(key).gpu } else { shared_sampler_id(key).unwrap() };
+                                std::hint::black_box(id);
+                            }
+                        });
+                    }
+                });
+                println!("workers={workers} local={local} elapsed={:?}", start.elapsed());
+            }
+        }
     }
 
     #[test]

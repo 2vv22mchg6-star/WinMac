@@ -396,9 +396,12 @@ pub(crate) struct Built {
     /// builds in place, with the header, the contributions and the instance array of as many
     /// instances as the number beside it; each build copies its own into it on the list.
     side: Option<(Arc<Buffer>, usize)>,
-    /// A bottom level: its geometries' triangles, index types and vertex formats: a refit takes
-    /// the same.
-    shape: Vec<[u64; 3]>,
+    /// Ordered bottom-level geometry layouts and Metal's size query result. Never
+    /// retain pointers to the call's buffers or treat a layout match as unchanged vertices.
+    shape: Vec<[u64; 6]>,
+    sizes: [u64; 3],
+    /// Consecutive eligible updates, including scheduled full builds.
+    updates: u32,
     /// A bottom level built to allow compaction: where its compacted size is written.
     compacted: Option<Arc<SizeSlot>>,
 }
@@ -582,6 +585,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, compact: bool) {
             ranges: from.ranges.clone(),
             side: from.side.clone(),
             shape: from.shape.clone(),
+            sizes: from.sizes,
+            updates: from.updates,
             compacted: from.compacted.clone(),
         })
     };
@@ -627,7 +632,7 @@ fn usage(flags: u32, top: bool) -> u64 {
 }
 
 thread_local! {
-    /// Stage 3's switches as a test sets them for its own thread (bit 0 refit, 1 copy, 2 compact).
+    /// Stage 3's switches as a test sets them for its own thread (bit 0 refit, 1 copy, 2 compact, 3 force refresh).
     static TEST_SWITCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -753,6 +758,8 @@ pub(crate) fn copy_into(m: &Metal, stream: &mut Stream, dest: u64, source: u64, 
         ranges: Vec::new(),
         side: None,
         shape: from.shape.clone(),
+        sizes: from.sizes,
+        updates: from.updates,
         compacted: None,
     });
     map().insert(dest, built.clone());
@@ -1131,12 +1138,65 @@ pub(crate) fn prebuild_sizes(top: bool, flags: u32, count: u32, described: &[cra
     (m.structure_sizes(&mut desc) && desc[0].size > 0).then(|| [desc[0].size, desc[0].scratch, desc[0].refit_scratch])
 }
 
+static SIZE_HITS: AtomicU64 = AtomicU64::new(0);
+static REFRESHES: AtomicU64 = AtomicU64::new(0);
+
+/// Fields that determine the triangle descriptor in the bridge's rt_bottom.
+/// Offsets and buffer identities select data, not the size of the hierarchy.
+fn layout(w: &RtGeometry) -> [u64; 6] {
+    [w[7], w[6], w[3], w[2], w[8], u64::from(w[9] != 0)]
+}
+
+fn size_reuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("WINMAC_METAL_RT_REUSE_SIZES").is_ok_and(|v| v.trim() == "0"))
+}
+
+fn refresh_interval() -> u32 {
+    if test_switch(1) {
+        return u32::from(test_switch(8));
+    }
+    static EVERY: OnceLock<u32> = OnceLock::new();
+    *EVERY.get_or_init(|| std::env::var("WINMAC_METAL_RT_REBUILD_EVERY").ok()
+        .and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// Spread the first rebuild over the interval, then rebuild every N eligible
+/// updates. An address only chooses the phase. Every update still reads fresh data.
+fn refresh_due(dest: u64, previous: u32, interval: u32) -> bool {
+    if interval == 0 {
+        return false;
+    }
+    let phase = ((dest >> 8).wrapping_mul(0x9e3779b97f4a7c15) >> 32) as u32 % interval;
+    (u64::from(previous) + u64::from(phase) + 1) % u64::from(interval) == 0
+}
+
 /// A job placed: its geometries' words and their fix-ups, its triangles.
 struct Placed {
     job: Job,
     words: Vec<RtGeometry>,
     fixes: Vec<(usize, u64, u64)>,
     triangles: u64,
+}
+
+/// Query only layouts without a previous result, keeping the build order intact.
+fn query_missing(descs: &mut [RtDesc], query: impl FnOnce(&mut [RtDesc]) -> bool) -> bool {
+    let hits = descs.iter().filter(|d| d.size != 0).count();
+    if hits == 0 {
+        return descs.is_empty() || query(descs);
+    }
+    SIZE_HITS.fetch_add(hits as u64, Ordering::Relaxed);
+    if hits == descs.len() {
+        return true;
+    }
+    let mut pending: Vec<_> = descs.iter().copied().filter(|d| d.size == 0).collect();
+    if !query(&mut pending) {
+        return false;
+    }
+    for (d, result) in descs.iter_mut().filter(|d| d.size == 0).zip(pending) {
+        *d = result;
+    }
+    true
 }
 
 /// Records `jobs` into `stream` in their order, and maps what they build. Returns what the
@@ -1242,15 +1302,26 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
     let mut descs: Vec<RtDesc> = placed
         .iter()
         .filter(|p| p.job.top || p.triangles > 0)
-        .map(|p| RtDesc {
-            top: u64::from(p.job.top),
-            count: if p.job.top { p.job.instances.len().max(1) as u64 } else { p.words.len() as u64 },
-            geometries: p.words.as_ptr() as u64,
-            usage: usage(p.job.flags, p.job.top),
-            ..Default::default()
+        .map(|p| {
+            let usage = usage(p.job.flags, p.job.top);
+            let mut desc = RtDesc {
+                top: u64::from(p.job.top),
+                count: if p.job.top { p.job.instances.len().max(1) as u64 } else { p.words.len() as u64 },
+                geometries: p.words.as_ptr() as u64,
+                usage,
+                ..Default::default()
+            };
+            if !p.job.top && usage & 1 != 0 && p.job.flags & 0x20 != 0 && size_reuse()
+                && let Some(s) = structure(p.job.dest)
+                && !s.top && s.usage == usage && s.sizes[0] > 0
+                && s.shape.iter().copied().eq(p.words.iter().map(layout))
+            {
+                [desc.size, desc.scratch, desc.refit_scratch] = s.sizes;
+            }
+            desc
         })
         .collect();
-    if !descs.is_empty() && !m.structure_sizes(&mut descs) {
+    if !query_missing(&mut descs, |pending| m.structure_sizes(pending)) {
         refuse_all(&placed.into_iter().map(|p| p.job).collect::<Vec<_>>());
         return kept;
     }
@@ -1301,6 +1372,8 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
                 ranges: Vec::new(),
                 side: None,
                 shape: Vec::new(),
+                sizes: [0; 3],
+                updates: 0,
                 compacted: None,
             });
             map().insert(job.dest, built);
@@ -1316,11 +1389,18 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             .filter(|s| !ordered || s.side.as_ref().is_some_and(|(_, capacity)| *capacity >= job.instances.len()));
         let mut side = standing.as_ref().and_then(|s| s.side.clone()).filter(|_| ordered);
         // Stage 3: an update where the structure stands, built to be refitted, of the same geometries.
-        let shape: Vec<[u64; 3]> = if job.top { Vec::new() } else { words.iter().map(|w| [w[7], w[6], w[3]]).collect() };
-        let refit = job.flags & 0x20 != 0 && standing.as_ref().is_some_and(|s| s.usage & 1 != 0 && s.shape == shape);
+        let shape: Vec<_> = words.iter().map(layout).collect();
+        let eligible = job.flags & 0x20 != 0 && standing.as_ref().is_some_and(|s| s.usage & 1 != 0 && s.shape == shape);
+        let previous = standing.as_ref().map_or(0, |s| s.updates);
+        let refresh = eligible && refresh_due(job.dest, previous, refresh_interval());
+        let refit = eligible && !refresh;
+        let updates = if eligible { previous.wrapping_add(1) } else { 0 };
         if job.flags & 0x20 != 0 {
             if refit {
                 STAGE3[0].fetch_add(1, Ordering::Relaxed);
+            } else if refresh {
+                REFRESHES.fetch_add(1, Ordering::Relaxed);
+                count(C_UPDATES, 1);
             } else {
                 STAGE3[1].fetch_add(1, Ordering::Relaxed);
                 count(C_UPDATES, 1);
@@ -1368,7 +1448,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             }
             stream.build_top(object.handle, desc.usage, desc.scratch, (data.handle, records_at(n as usize) as u64), (data.handle, COUNT_AT as u64), n.max(1));
             count(C_TOPS, 1);
-            let built = Arc::new(Built { object, top: true, empty: false, shared: false, usage: desc.usage, data: Some(data), holds, members: n, positions: None, ranges, side, shape: Vec::new(), compacted: None });
+            let built = Arc::new(Built { object, top: true, empty: false, shared: false, usage: desc.usage, data: Some(data), holds, members: n, positions: None, ranges, side, shape: Vec::new(), sizes: [0; 3], updates: 0, compacted: None });
             if let Some(view) = view.filter(|_| crate::mac_switches::metal_rt_view()) {
                 stream.rt_view(built.object.handle, None, VIEW_SIZE, view);
             }
@@ -1392,7 +1472,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             let compacted = compacted.or_else(|| standing_slot.clone().filter(|_| refit));
             count(C_BOTTOMS, 1);
             count(C_TRIANGLES, triangles);
-            Arc::new(Built { object, top: false, empty: false, shared: false, usage: desc.usage, data: None, holds: Vec::new(), members: triangles, positions: copy, ranges: Vec::new(), side: None, shape, compacted })
+            Arc::new(Built { object, top: false, empty: false, shared: false, usage: desc.usage, data: None, holds: Vec::new(), members: triangles, positions: copy, ranges: Vec::new(), side: None, shape, sizes: [desc.size, desc.scratch, desc.refit_scratch], updates, compacted })
         };
         if rehydrate {
             count(C_REHYDRATES, 1);
@@ -1817,6 +1897,10 @@ pub(crate) fn tick() {
     let s3: [u64; 7] = std::array::from_fn(|i| STAGE3[i].load(Ordering::Relaxed));
     if s3.iter().any(|&n| n != 0) || refit_on() || copy_on() {
         tracing::info!(
+            "metal rt: size queries reused {}, periodic rebuilds {} (interval {})",
+            SIZE_HITS.load(Ordering::Relaxed), REFRESHES.load(Ordering::Relaxed), refresh_interval()
+        );
+        tracing::info!(
             "metal rt: stage 3: refits {}, updates built in full where no refit could be {}; copies as structures of their own {}, of them compacted {} \
              ({:.1} MiB saved), compacting copies cloned for want of the size {}; top levels' copies shared {}",
             s3[0], s3[1], s3[2], s3[3], s3[5] as f64 / f64::from(1u32 << 20), s3[4], s3[6]
@@ -1871,6 +1955,49 @@ pub(crate) fn held() -> (u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rt_update_layout_ignores_locations_but_checks_all_descriptor_fields() {
+        let words = [7, 16, 12, 30, 8, 4, 1, 2, 1, 0, 0, 36, 12];
+        for i in 0..words.len() {
+            let mut changed = words;
+            changed[i] += 1;
+            assert_eq!(layout(&words) != layout(&changed), matches!(i, 2 | 3 | 6 | 7 | 8 | 9), "word {i}");
+        }
+    }
+
+    #[test]
+    fn rt_update_sizes_preserve_order_and_failure() {
+        let hit = RtDesc { size: 10, scratch: 11, refit_scratch: 12, ..Default::default() };
+        let miss = RtDesc::default();
+        assert!(query_missing(&mut [], |_| panic!("empty batch")));
+        assert!(query_missing(&mut [hit], |_| panic!("already sized")));
+        assert!(!query_missing(&mut [miss], |_| false));
+        let mut batch = [miss, hit, miss];
+        assert!(!query_missing(&mut batch, |_| false));
+        assert!(query_missing(&mut batch, |pending| {
+            assert_eq!(pending.len(), 2);
+            pending[0].size = 20;
+            pending[1].size = 30;
+            true
+        }));
+        assert_eq!(batch.map(|d| d.size), [20, 10, 30]);
+        assert_eq!((batch[1].scratch, batch[1].refit_scratch), (11, 12));
+    }
+
+    #[test]
+    fn rt_update_rebuild_schedule_is_staggered_and_optional() {
+        let mut phases = HashSet::new();
+        for dest in (1..=64).map(|i| i * 256) {
+            assert!(!refresh_due(dest, 0, 0));
+            assert!(refresh_due(dest, 0, 1));
+            let due: Vec<_> = (0..96).filter(|&n| refresh_due(dest, n, 32)).collect();
+            assert_eq!(due.len(), 3);
+            assert_eq!(due, [due[0], due[0] + 32, due[0] + 64]);
+            phases.insert(due[0]);
+        }
+        assert!(phases.len() > 1);
+    }
 
     #[test]
     fn a_top_levels_records_start_on_64_bytes_after_its_contributions() {

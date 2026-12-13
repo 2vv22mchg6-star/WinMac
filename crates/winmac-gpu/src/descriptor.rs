@@ -1479,8 +1479,9 @@ fn view_at(i: u32, generation: u32) -> Option<ViewPin> {
 /// Resolves a batch of `(index, generation)` records under at most one shared
 /// [`VIEWS`] lock, dropping any partially-pinned references after releasing it.
 #[cfg(windows)]
-fn views_at_batch(records: &[(u32, u32)]) -> Vec<Option<ViewPin>> {
-    let mut out: Vec<Option<ViewPin>> = Vec::with_capacity(records.len());
+fn views_at_batch(records: &[(u32, u32)], out: &mut Vec<Option<ViewPin>>) {
+    debug_assert!(out.is_empty());
+    out.reserve(records.len());
     let mut failed: Vec<ViewPin> = Vec::new();
     let mut views = None;
     for &(i, generation) in records {
@@ -1520,7 +1521,6 @@ fn views_at_batch(records: &[(u32, u32)]) -> Vec<Option<ViewPin>> {
     }
     drop(views);
     drop(failed);
-    out
 }
 
 /// For each record (tag, index, generation): whether it names a view that

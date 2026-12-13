@@ -292,6 +292,20 @@ fn big_clear_log() -> bool {
     *ON
 }
 
+/// Reserve zeroed root constants directly in the stage's argument bytes.
+/// Four-byte arrays work at any alignment and leave unassigned words zero.
+fn append_constants(out: &mut Vec<u8>, dwords: u32) -> &mut [[u8; 4]] {
+    let base = out.len();
+    let len = dwords as usize * 4;
+    // Copy just the requested prefix for common blocks, including sparse bindings.
+    if len <= 256 {
+        out.extend_from_slice(&[0u8; 256][..len]);
+    } else {
+        out.resize(base + len, 0);
+    }
+    out[base..].as_chunks_mut::<4>().0
+}
+
 /// One list's recording.
 #[derive(Default)]
 pub(crate) struct Recording {
@@ -309,6 +323,8 @@ pub(crate) struct Recording {
     heap_spans: [Option<(u64, u64, u64, &'static crate::descriptor::metal::MetalHeap)>; 2],
     /// Reusable scratch buffers for `arguments_into` (avoiding per-draw/dispatch Vec allocs).
     arg_buf: Vec<u8>,
+    // Cleared for each user-data block. Retain only the allocation across recordings.
+    arg_places: Vec<(u64, Option<crate::metal::memory::Place>)>,
     stage_args: Vec<(RenderStage, Vec<u8>, ArgFixes)>,
     colors: Vec<Option<RtvRecord>>,
     depth: Option<RtvRecord>,
@@ -740,19 +756,9 @@ impl Recording {
             match param.kind {
                 ParamKind::Constants { dwords } => {
                     let base = out.len();
-                    let n = dwords as usize;
-                    let mut values_stack = [0u32; 64];
-                    let mut values_heap = Vec::new();
-                    let values: &mut [u32] = if n <= values_stack.len() {
-                        &mut values_stack[..n]
-                    } else {
-                        values_heap.resize(n, 0);
-                        &mut values_heap
-                    };
+                    let values = append_constants(out, dwords);
                     if binding.user_data.is_some_and(|(at, _)| at == index) {
-                        let mut rp_stack = [(0u64, None); 16];
-                        let mut rp_len = 0usize;
-                        let mut rp_heap: Vec<(u64, Option<crate::metal::memory::Place>)> = Vec::new();
+                        self.arg_places.clear();
                         for u in &t.user_data {
                             let root_addr = if u.root == RootType::Descriptor
                                 && matches!(
@@ -769,21 +775,16 @@ impl Recording {
                                 None
                             };
                             let cached_place = if let Some(address) = root_addr {
-                                if let Some(&(_, p)) = rp_stack[..rp_len]
+                                if let Some(&(_, p)) = self
+                                    .arg_places
                                     .iter()
-                                    .chain(rp_heap.iter())
                                     .find(|&&(a, _)| a == address)
                                 {
                                     Some(p)
                                 } else {
                                     crate::metal::pages::name_holding(address, 1);
                                     let p = self.translate_root_view_cached(address);
-                                    if rp_len < rp_stack.len() {
-                                        rp_stack[rp_len] = (address, p);
-                                        rp_len += 1;
-                                    } else {
-                                        rp_heap.push((address, p));
-                                    }
+                                    self.arg_places.push((address, p));
                                     Some(p)
                                 }
                             } else {
@@ -795,7 +796,7 @@ impl Recording {
                             };
                             if let Some(v) = values.get_mut(u.index as usize) {
                                 let Some(val) = value else { return false };
-                                *v = val;
+                                *v = val.to_le_bytes();
                                 if let Some(address) = root_addr {
                                     let byte = base + u.index as usize * 4;
                                     if u.dword == winmac_shader::emit::ROOT_VIEW_OFFSET {
@@ -816,7 +817,6 @@ impl Recording {
                             }
                         }
                     }
-                    out.extend(values.iter().flat_map(|v| v.to_le_bytes()));
                 }
                 _ => {
                     let title_slot = binding
@@ -1727,7 +1727,9 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
     with_state(this, |r| {
         let arg_buf = std::mem::take(&mut r.arg_buf);
         let stage_args = std::mem::take(&mut r.stage_args);
-        *r = Recording { pipeline: pipeline as usize, arg_buf, stage_args, ..Default::default() };
+        let mut arg_places = std::mem::take(&mut r.arg_places);
+        arg_places.clear();
+        *r = Recording { pipeline: pipeline as usize, arg_buf, arg_places, stage_args, ..Default::default() };
     });
     drop(old);
     crate::object::S_OK
@@ -3826,6 +3828,25 @@ mod tests {
     use super::*;
     use super::super::CopyLocation;
     use crate::resource::{PlacedFootprint, buffer_bytes, test_buffer, test_texture, texture_memory};
+
+    #[test]
+    fn stage_constants_keep_offsets_and_clear_reused_words() {
+        let mut out = vec![0xff; 512];
+        for n in [0, 1, 3, 16, 64, 65, 128] {
+            out.truncate(3);
+            let words = append_constants(&mut out, n);
+            assert_eq!(words.len(), n as usize);
+            assert!(words.iter().all(|word| *word == [0; 4]));
+            if let Some(last) = words.last_mut() {
+                *last = 0x12345678u32.to_le_bytes();
+            }
+            assert_eq!(&out[..3], &[0xff; 3]);
+            assert_eq!(out.len(), 3 + n as usize * 4);
+            if n > 0 {
+                assert_eq!(&out[out.len() - 4..], &[0x78, 0x56, 0x34, 0x12]);
+            }
+        }
+    }
 
     /// Barrier groups as the title builds them: the textures named, once each; a buffer record names no
     /// texture; a global group or a record without a resource is about everything.
