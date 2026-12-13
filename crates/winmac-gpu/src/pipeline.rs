@@ -416,7 +416,7 @@ fn gather_options(stage: &str, hash: &str) -> Option<winmac_shader::emit::Option
     }
     static ENABLED: OnceLock<bool> = OnceLock::new();
     let enabled = ENABLED.get_or_init(|| {
-        std::env::var("WINMAC_METAL_LIGHTING_OPT").is_ok_and(|v| v.trim() == "1")
+        std::env::var("WINMAC_METAL_LIGHTING_OPT").map_or(true, |v| v.trim() != "0")
     });
     if !*enabled {
         return None;
