@@ -374,11 +374,19 @@ impl Stream {
         let at = self.bytes.len();
         self.last_kept = at;
         let units = arguments.len().div_ceil(16);
-        self.bytes.resize(at + units, 0);
-        // SAFETY: `bytes` has `units * 16` bytes from `at`; u128 has no
-        // invalid bit patterns.
+        self.bytes.reserve(units);
+        // SAFETY: reserve provides units * 16 spare bytes. The copy and
+        // zero padding initialize all of them before set_len. The source
+        // cannot alias this exclusively borrowed vector, and every bit
+        // pattern is valid for u128.
         unsafe {
-            std::ptr::copy_nonoverlapping(arguments.as_ptr(), self.bytes.as_mut_ptr().add(at).cast::<u8>(), arguments.len());
+            let dst = self.bytes.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+            std::ptr::copy_nonoverlapping(arguments.as_ptr(), dst, arguments.len());
+            let padding = units * 16 - arguments.len();
+            if padding != 0 {
+                dst.add(arguments.len()).write_bytes(0, padding);
+            }
+            self.bytes.set_len(at + units);
         }
         at
     }
@@ -936,6 +944,27 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn argument_copies_clear_only_padding_and_preserve_earlier_blocks() {
+        let mut stream = Stream::default();
+        // Reuse nonzero capacity so missing padding writes cannot pass by chance.
+        stream.bytes.resize(64, u128::MAX);
+        stream.bytes.clear();
+        let mut expected = Vec::new();
+        for len in (0..=65).chain([127, 128, 129, 4095, 4096, 4097, 0]) {
+            let args: Vec<u8> = (0..len).map(|i| (i + len) as u8).collect();
+            let at = stream.keep(&args);
+            assert_eq!(at, expected.len());
+            assert_eq!(stream.last_kept, at);
+            for chunk in args.chunks(16) {
+                let mut block = [0; 16];
+                block[..chunk.len()].copy_from_slice(chunk);
+                expected.push(u128::from_ne_bytes(block));
+            }
+            assert_eq!(stream.bytes, expected);
+        }
+    }
 
     #[test]
     fn title_addresses_resolve_again_at_submission() {
