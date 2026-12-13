@@ -82,3 +82,4 @@ HANDOFF.md
 
 # Game logs and memory records from the Mac tools (bench-native.sh, memwatch.sh): they come from the game.
 /bench-logs/
+/WinMac.app/
