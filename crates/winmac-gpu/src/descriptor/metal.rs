@@ -2508,13 +2508,21 @@ fn note_placed_miss(resource: &[u32; 14], desc: &[u32; 16]) {
     }
 }
 
+/// Whether a shader view of console format `viewed` kept as Metal `format` reads alpha as one: the
+/// B8G8R8X8 formats (88, its typeless 92 and sRGB 93), which have no alpha channel.
+fn no_alpha(viewed: u32, format: u64) -> bool {
+    use crate::metal::format::mtl;
+    matches!(crate::resource::pc_format(viewed), 88 | 92 | 93) && matches!(format, mtl::BGRA8_UNORM | mtl::BGRA8_UNORM_SRGB)
+}
+
 /// D3D12 `Shader4ComponentMapping` plus format channel-order differences as
 /// Metal's packed `ViewArgs.swizzle` (0 for identity; bit 32 marks a non-identity
-/// swizzle so an all-zero channel map is not mistaken for identity).
-fn srv_swizzle(format: u64, mapping: u32) -> u64 {
+/// swizzle so an all-zero channel map is not mistaken for identity). `opaque`: alpha reads as
+/// one ([`no_alpha`]).
+fn srv_swizzle(format: u64, mapping: u32, opaque: bool) -> u64 {
     use crate::metal::format::mtl;
     // MTLTextureSwizzle: Zero=0, One=1, Red=2, Green=3, Blue=4, Alpha=5.
-    let base: [u8; 4] = match format {
+    let mut base: [u8; 4] = match format {
         // D3D12 X32_TYPELESS_G8X24_UINT / X24_TYPELESS_G8_UINT places stencil in G;
         // Metal X32_Stencil8 places stencil in R.
         mtl::X32_STENCIL8 => [0, 2, 0, 1],
@@ -2522,6 +2530,10 @@ fn srv_swizzle(format: u64, mapping: u32) -> u64 {
         mtl::ABGR4_UNORM => [3, 4, 5, 2],
         _ => [2, 3, 4, 5],
     };
+    // B8G8R8X8: its texels are kept as BGRA8, whose fourth byte Metal reads as alpha; D3D12 reads one.
+    if opaque {
+        base[3] = 1;
+    }
     let m = if mapping == 0 { 0x1688 } else { mapping };
     let mut ch = [0u8; 4];
     for (c, out) in ch.iter_mut().enumerate() {
@@ -2647,7 +2659,7 @@ fn texture_entry_of(
         crate::metal::texture::note_viewed_mip(&t, 0);
         crate::metal::texture::note_view_made(&t, None);
         let format = if rgb9e5_default(resource) { format::mtl::RGB9E5_FLOAT } else { t.format };
-        let swizzle = if unordered { 0 } else { srv_swizzle(format, 0x1688) };
+        let swizzle = if unordered { 0 } else { srv_swizzle(format, 0x1688, no_alpha(t.console_format, format)) };
         if format != t.format || swizzle != 0 {
             let slices = if t.kind == 7 { 1 } else { t.depth_or_layers.max(1) };
             let view = t.view((format, t.kind, 0, t.mips, 0, slices, swizzle))?;
@@ -2733,7 +2745,8 @@ fn texture_entry_of(
     } else {
         requested
     };
-    let swizzle = if unordered { 0 } else { srv_swizzle(format, d[2]) };
+    let viewed = if dxgi == 0 { t.console_format } else { dxgi };
+    let swizzle = if unordered { 0 } else { srv_swizzle(format, d[2], no_alpha(viewed, format)) };
     let Some(view) = t.view((format, kind, level, levels, slice, slices, swizzle)) else {
         static VIEW_FAILS: AtomicU64 = AtomicU64::new(0);
         if VIEW_FAILS.fetch_add(1, Ordering::Relaxed) < 12 {
@@ -3972,6 +3985,28 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
 #[cfg(test)]
 mod tests {
     use super::keeps_level_set;
+
+    /// B8G8R8X8 textures (88, typeless 92, sRGB 93) are kept as BGRA8, whose fourth byte is not alpha:
+    /// a shader view reads one there, as D3D12 does, also through a mapping that moves alpha.
+    #[test]
+    fn views_of_formats_with_no_alpha_read_alpha_as_one() {
+        use crate::metal::format::mtl;
+        use super::{no_alpha, srv_swizzle};
+        // `MTLTextureSwizzle`: zero 0, one 1, red 2, green 3, blue 4, alpha 5; bit 32: not the identity.
+        let packed = |c: [u64; 4]| c[0] | c[1] << 8 | c[2] << 16 | c[3] << 24 | 1 << 32;
+        for (viewed, format) in [(88, mtl::BGRA8_UNORM), (92, mtl::BGRA8_UNORM), (93, mtl::BGRA8_UNORM_SRGB)] {
+            assert!(no_alpha(viewed, format), "format {viewed}");
+            assert_eq!(srv_swizzle(format, 0x1688, true), packed([2, 3, 4, 1]), "format {viewed}");
+        }
+        // B8G8R8A8 keeps its alpha, and so does a no-alpha format kept as other texels.
+        assert!(!no_alpha(87, mtl::BGRA8_UNORM) && !no_alpha(91, mtl::BGRA8_UNORM_SRGB));
+        assert!(!no_alpha(88, mtl::RGBA8_UNORM));
+        assert_eq!(srv_swizzle(mtl::BGRA8_UNORM, 0x1688, false), 0);
+        // Alpha in every channel (component 3 four times): one in each.
+        let all_alpha = 3 | 3 << 3 | 3 << 6 | 3 << 9 | 1 << 12;
+        assert_eq!(srv_swizzle(mtl::BGRA8_UNORM, all_alpha, true), packed([1, 1, 1, 1]));
+        assert_eq!(srv_swizzle(mtl::BGRA8_UNORM, all_alpha, false), packed([5, 5, 5, 5]));
+    }
 
     /// mac: a slot keeps its texture for a mip handle with none yet only when it shows the same texture of the
     /// title's, and has no late entry to write.
