@@ -256,7 +256,7 @@ impl Shader {
                     }
                     let _ = winmac_shader::emit::code_table_loads();
                     let _ = winmac_shader::emit::halves_order_sites();
-                    let options = self.options.or_else(|| gather_options(self.stage, &self.hash));
+                    let options = self.options.or_else(|| lighting_options(self.stage, &self.hash));
                     let done = translate(self.stage, &container, options);
                     note_code_table_loads(&self.hash, &done);
                     note_halves_order(&self.hash, &done);
@@ -409,16 +409,37 @@ fn lighting_gather(stage: &str, hash: &str) -> bool {
     stage == "compute" && matches!(hash, "8bbcbda6008eaa37" | "776d835da5ffa646")
 }
 
+/// The most expensive CS_RaytracingResolve variants across four M5 profiles.
+/// Restrict by container hash: a material name can cover many binaries, and
+/// enabling cleanup for every permutation would invalidate ~1,000 entries.
+#[cfg(any(windows, test))]
+fn reflection_resolve(stage: &str, hash: &str) -> bool {
+    const MATERIALS: [&str; 16] = [
+        "ccb2ef0f61223a15", "44dfb4c9f4f58355", "46539424133f9b74", "230256e20bfd61ab",
+        "9a6eb0b35e956927", "3d547602bdedb4eb", "b74ef432b1989b12", "6c86597c4a6c9c5a",
+        "0bb64e3e583c4899", "efdb8133aabc37fe", "a3f168d1790bbff9", "8b566eecfb71cacc",
+        "479975ca9ff7e370", "a2352b9e2e9687eb", "a5dcdb5ab74beaeb", "2c3c2602cf51d780",
+    ];
+    stage == "compute" && MATERIALS.contains(&hash)
+}
+
 #[cfg(windows)]
-fn gather_options(stage: &str, hash: &str) -> Option<winmac_shader::emit::Options> {
-    if !lighting_gather(stage, hash) || !crate::metal::on() {
+fn lighting_options(stage: &str, hash: &str) -> Option<winmac_shader::emit::Options> {
+    static GATHER: OnceLock<bool> = OnceLock::new();
+    static REFLECTION: OnceLock<bool> = OnceLock::new();
+    let gather = lighting_gather(stage, hash);
+    let enabled = if gather {
+        GATHER.get_or_init(|| {
+            std::env::var("WINMAC_METAL_LIGHTING_OPT").map_or(true, |v| v.trim() != "0")
+        })
+    } else if reflection_resolve(stage, hash) {
+        REFLECTION.get_or_init(|| {
+            std::env::var("WINMAC_METAL_REFLECTION_OPT").is_ok_and(|v| v.trim() == "1")
+        })
+    } else {
         return None;
-    }
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    let enabled = ENABLED.get_or_init(|| {
-        std::env::var("WINMAC_METAL_LIGHTING_OPT").map_or(true, |v| v.trim() != "0")
-    });
-    if !*enabled {
+    };
+    if !*enabled || !crate::metal::on() {
         return None;
     }
     let mut options = crate::shader_cache::runtime_options();
@@ -429,7 +450,11 @@ fn gather_options(stage: &str, hash: &str) -> Option<winmac_shader::emit::Option
     // cache keys on these flags and the cleanup mask.
     options.fast_math = true;
     options.fast_flush = true;
-    tracing::info!(hash, passes = options.shader_clean, "WINMAC_METAL_LIGHTING_OPT");
+    if gather {
+        tracing::info!(hash, passes = options.shader_clean, "WINMAC_METAL_LIGHTING_OPT");
+    } else {
+        tracing::info!(hash, passes = options.shader_clean, "WINMAC_METAL_REFLECTION_OPT");
+    }
     Some(options)
 }
 
@@ -1562,6 +1587,19 @@ mod tests {
         assert!(!lighting_gather("pixel", "8bbcbda6008eaa37"));
         assert!(!lighting_gather("compute", "be6ce5d849d51127"));
         assert!(!lighting_gather("compute", "a53a7977fe762268"));
+    }
+
+    #[test]
+    fn reflection_cleanup_is_limited_to_profiled_compute_materials() {
+        use super::{lighting_gather, reflection_resolve};
+        for hash in ["ccb2ef0f61223a15", "2c3c2602cf51d780"] {
+            assert!(reflection_resolve("compute", hash));
+            assert!(!reflection_resolve("pixel", hash));
+            assert!(!lighting_gather("compute", hash));
+        }
+        assert!(!reflection_resolve("compute", "8bbcbda6008eaa37"));
+        assert!(!reflection_resolve("compute", "ccb2ef0f61223a16"));
+        assert!(!reflection_resolve("compute", "ccb2ef0f"));
     }
 
     #[test]
