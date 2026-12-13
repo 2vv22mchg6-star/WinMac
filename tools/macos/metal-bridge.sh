@@ -4767,6 +4767,38 @@ static id<MTLTexture> rt_view_texture(NSUInteger w, NSUInteger h, NSMutableArray
     return rt_view_tex;
 }
 
+// rt.rs allocates a private decode buffer per build call and a separate
+// position pool. Only consecutive writes to the same private output can
+// overlap in time. Keep a bounding interval for ALL writes since the last
+// barrier, so a backwards allocation cannot overlap an earlier dispatch.
+struct rt_write_run { u64 pass, buffer, lo, hi; };
+static inline int rt_independent(struct rt_write_run *run, u64 pass, u64 buffer,
+                                 u64 start, u64 end, int aliases)
+{
+    if (aliases || end <= start) {
+        run->buffer = 0;
+        return 0;
+    }
+    if (run->buffer == buffer && run->pass == pass && (start >= run->hi || end <= run->lo)) {
+        if (start < run->lo) run->lo = start;
+        if (end > run->hi) run->hi = end;
+        return 1;
+    }
+    *run = (struct rt_write_run){pass, buffer, start, end};
+    return 0;
+}
+
+static int rt_overlap_on(void)
+{
+    static int enabled;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *v = getenv("WINMAC_METAL_RT_OVERLAP");
+        enabled = !v || strcmp(v, "0") != 0;
+    });
+    return enabled;
+}
+
 // WINMAC_METAL_RT_DECODE: the console's two input formats no Metal build takes, decoded by a compute pass ahead of the
 // build (K_RT_DECODE). The kernels are the HLSL passes DECODE and POSITIONS of a D3D12 builder in Metal shading
 // language, thread for thread and store for store. Added here: a read past the source's `limit` words gives
@@ -5092,6 +5124,8 @@ static NTSTATUS submit(void *p)
         // WINMAC_METAL_ERROR_ENCODERS: the encoders' states kept for an error, and what is noted for a labelled one.
         NSMutableDictionary<NSString *, NSMutableString *> *enc_notes = nil;
         NSMutableString *enc_note = nil;
+        struct rt_write_run rt_run = {0};
+        const int rt_overlap = rt_overlap_on();
         int enc_is_decode = 0;
         if (error_encoders()) {
             MTLCommandBufferDescriptor *cd = [MTLCommandBufferDescriptor new];
@@ -5181,7 +5215,7 @@ static NTSTATUS submit(void *p)
         u64 pass_w = 0, pass_h = 0;
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
 #define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; } while (0)
-#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; enc_is_decode = 0; compute_dirty = 0; compute_conc = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; RESET_COMPUTE_CACHE(); }
+#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; rt_run.buffer = 0; enc_is_decode = 0; compute_dirty = 0; compute_conc = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; }
 #define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
 #define COMPUTE if (compute && compute_conc != want_conc) { END_COMPUTE } \
@@ -5402,6 +5436,7 @@ static NTSTATUS submit(void *p)
             if (gt_cur && gt_cur->kind == 1 && render
                 && (kind == K_DRAW || kind == K_DRAW_INDEXED || kind == K_DRAW_MESH || kind == K_DRAW_GEOMETRY))
                 gt_cur->calls++;
+            if (kind != K_RT_DECODE && kind != K_RT_POSITIONS) rt_run.buffer = 0;
             switch (kind) {
             case K_INDIRECT: {
                 if (len != 17) { ok = 0; break; }
@@ -6782,9 +6817,13 @@ static NTSTATUS submit(void *p)
                 GT_OWNED(GT_DECODE + o[0])
                 if (enc_notes && !enc_is_decode) { ENC_NOTED(compute, 'D') enc_is_decode = 1; }
                 if (enc_note && enc_is_decode) [enc_note appendFormat:@" [%s at %llu: %llu from %llu (bound at %llu, %llu words) of %lu%s, to %llu of %lu, argument %llu, most %llu]", o[0] ? "positions" : "indices", at, o[5], o[2], dat, dlimit, (unsigned long)dsrc.length, dlimit ? "" : " UNMAPPED", o[4], (unsigned long)dout.length, o[6], o[7]];
-                if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-                [compute setComputePipelineState:dp];
-                RESET_COMPUTE_CACHE();
+                int independent = rt_overlap && rt_independent(&rt_run, GT_DECODE + o[0], o[3],
+                    o[4], o[4] + 12 * dthreads, o[1] == o[3]);
+                if (!independent) {
+                    if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                    [compute setComputePipelineState:dp];
+                    RESET_COMPUTE_CACHE();
+                }
                 [compute setBuffer:dsrc offset:dat atIndex:0];
                 [compute setBuffer:dout offset:o[4] atIndex:1];
                 [compute setBytes:&da length:sizeof da atIndex:2];
@@ -6836,9 +6875,14 @@ static NTSTATUS submit(void *p)
                 GT_OWN(GT_POSITIONS)
                 COMPUTE
                 GT_OWNED(GT_POSITIONS)
-                if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-                [compute setComputePipelineState:pp];
-                RESET_COMPUTE_CACHE();
+                int independent = rt_overlap && rt_independent(&rt_run, GT_POSITIONS, o[0],
+                    o[1] + o[2] + 36 * o[3], o[1] + o[2] + 36 * (o[3] + ptriangles),
+                    g[0] == o[0] || g[4] == o[0] || g[9] == o[0]);
+                if (!independent) {
+                    if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                    [compute setComputePipelineState:pp];
+                    RESET_COMPUTE_CACHE();
+                }
                 [compute setBuffer:pvb offset:pvat atIndex:0];
                 [compute setBuffer:pib ? pib : pvb offset:pib ? piat : pvat atIndex:1];
                 [compute setBuffer:g[9] ? OBJ(g[9]) : pvb offset:g[9] ? g[10] : pvat atIndex:2];
