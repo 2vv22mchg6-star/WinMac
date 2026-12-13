@@ -17,7 +17,7 @@ version=$(awk -F'"' '/^version = "/ {print $2; exit}' Cargo.toml)
 bash "./Build Launcher.command"
 mv target "$work/build"
 [[ $(plutil -extract CFBundleShortVersionString raw WinMac.app/Contents/Info.plist) == "$version" ]]
-lipo -verify_arch arm64 WinMac.app/Contents/MacOS/WinMac
+lipo WinMac.app/Contents/MacOS/WinMac -verify_arch arm64
 cd "$work"
 zip="WinMac-$tag-macOS-arm64.zip"
 ditto -c -k --norsrc --noextattr --noqtn --keepParent WinMac "$zip"
