@@ -2860,6 +2860,22 @@ fn a_refit_moves_the_hits_a_compacted_copy_traces_the_same_and_an_end_in_flight_
     let whole = run(&mut s);
     assert!(near(whole, 65536 / 4), "the unit square: {whole} hits");
     let first = rt::structure(bottom).expect("the bottom level").object.handle;
+    // A matching instance count can reuse the sizes, but must still upload
+    // a changed transform. Then grow the instance list and restore the first
+    // square at a different index, with a masked-out instance between them.
+    let mut shifted = over(top, bottom);
+    shifted.instances[0][3] = 3.0f32.to_bits();
+    let outside = shifted.instances[0];
+    kept.extend(rt::record_jobs(m, &mut s, vec![shifted], false));
+    trace(&mut s, top);
+    assert_eq!(run(&mut s), 0, "the translated square is outside the view");
+    let mut grown = over(top, bottom);
+    grown.instances.insert(0, [0; 16]);
+    grown.instances.insert(0, outside);
+    grown.count = 3;
+    kept.extend(rt::record_jobs(m, &mut s, vec![grown], false));
+    trace(&mut s, top);
+    assert_eq!(run(&mut s), whole, "the third instance is the original square");
     // The vertices move (the square is now half as wide): an update is a refit of the same object.
     place(0.5);
     let (more, _pins) = memory::collecting(|| {

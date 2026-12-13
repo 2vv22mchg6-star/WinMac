@@ -396,9 +396,9 @@ pub(crate) struct Built {
     /// builds in place, with the header, the contributions and the instance array of as many
     /// instances as the number beside it; each build copies its own into it on the list.
     side: Option<(Arc<Buffer>, usize)>,
-    /// Ordered bottom-level geometry layouts and Metal's size query result. Never
-    /// retain pointers to the call's buffers or treat a layout match as unchanged vertices.
+    /// Ordered bottom-level geometry layouts. Never retain pointers to the call's buffers.
     shape: Vec<[u64; 6]>,
+    /// Metal's size query result. A size match never implies unchanged geometry or instances.
     sizes: [u64; 3],
     /// Consecutive eligible updates, including scheduled full builds.
     updates: u32,
@@ -1311,10 +1311,15 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
                 usage,
                 ..Default::default()
             };
-            if !p.job.top && usage & 1 != 0 && p.job.flags & 0x20 != 0 && size_reuse()
+            // rt_top's only variable sizing inputs are maxInstanceCount and usage.
+            // The object and scratch sizes can be reused even as instances move.
+            if (p.job.top || (usage & 1 != 0 && p.job.flags & 0x20 != 0)) && size_reuse()
                 && let Some(s) = structure(p.job.dest)
-                && !s.top && s.usage == usage && s.sizes[0] > 0
-                && s.shape.iter().copied().eq(p.words.iter().map(layout))
+                && s.top == p.job.top && s.usage == usage && s.sizes[0] > 0
+                && match s.top {
+                    true => s.members.max(1) == desc.count,
+                    false => s.shape.iter().copied().eq(p.words.iter().map(layout)),
+                }
             {
                 [desc.size, desc.scratch, desc.refit_scratch] = s.sizes;
             }
@@ -1448,8 +1453,13 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             }
             stream.build_top(object.handle, desc.usage, desc.scratch, (data.handle, records_at(n as usize) as u64), (data.handle, COUNT_AT as u64), n.max(1));
             count(C_TOPS, 1);
-            let built = Arc::new(Built { object, top: true, empty: false, shared: false, usage: desc.usage, data: Some(data), holds, members: n, positions: None, ranges, side, shape: Vec::new(), sizes: [0; 3], updates: 0, compacted: None });
-            if let Some(view) = view.filter(|_| crate::mac_switches::metal_rt_view()) {
+            let built = Arc::new(Built {
+                object, top: true, empty: false, shared: false, usage: desc.usage,
+                data: Some(data), holds, members: n, positions: None, ranges, side,
+                shape: Vec::new(), sizes: [desc.size, desc.scratch, desc.refit_scratch],
+                updates: 0, compacted: None,
+            });
+            if let Some(view) = view {
                 stream.rt_view(built.object.handle, None, VIEW_SIZE, view);
             }
             built
@@ -1525,20 +1535,21 @@ const _: () = assert!(size_of::<Record>() == 72);
 fn instances(m: &Metal, job: &Job, top: &Object, stand: &StandIn) -> Option<(Arc<Buffer>, Vec<Arc<Object>>, Option<[f32; 6]>, Vec<Arc<Range>>)> {
     let n = job.instances.len();
     let records = records_at(n);
-    let data = Buffer::new(m, array_at(n) + 4 * n.max(1))?;
-    let mut array = Vec::with_capacity(n);
+    let array = array_at(n);
+    let data = Buffer::new(m, array + 4 * n.max(1))?;
     let mut ranges: Vec<Arc<Range>> = Vec::new();
     data.write(0, &[top.id, data.gpu + CONTRIBUTIONS_AT as u64]);
     data.write(COUNT_AT, &[n as u32]);
-    let mut contributions = Vec::with_capacity(n);
-    let mut written = Vec::with_capacity(n);
+    // Fill the new shared buffer directly, before publishing it to any command.
+    // Each record, contribution and position offset has its own aligned region.
     let mut holds: Vec<Arc<Object>> = vec![stand.object.clone()];
-    let mut held: HashSet<Handle> = HashSet::new();
-    let mut positions = Vec::new();
+    let mut held: HashSet<Handle> = HashSet::with_capacity(n);
+    let mut stats = InstanceStats::default();
+    let mut positions = crate::mac_switches::metal_rt_view().then(|| Vec::with_capacity(n));
     let (mut unbuilt, mut null) = (0u64, 0u64);
     {
         let map = map_read();
-        for d in &job.instances {
+        for (i, d) in job.instances.iter().enumerate() {
             let bottom = u64::from(d[14]) | u64::from(d[15]) << 32;
             let mut copy = NONE;
             let named = match bottom {
@@ -1548,13 +1559,15 @@ fn instances(m: &Metal, job: &Job, top: &Object, stand: &StandIn) -> Option<(Arc
                 }
                 at => match map.get(&at) {
                     Some(b) if !b.top && !b.empty => {
-                        WITHOUT[0].fetch_add(1, Ordering::Relaxed);
-                        if b.positions.is_none() {
-                            WITHOUT[if b.shared { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
-                        }
+                        stats.named += 1;
                         if let Some(r) = &b.positions {
                             copy = r.at as u32;
-                            if !held.contains(&b.object.handle) {
+                        } else {
+                            stats.missing[usize::from(!b.shared)] += 1;
+                        }
+                        if held.insert(b.object.handle) {
+                            holds.push(b.object.clone());
+                            if let Some(r) = &b.positions {
                                 ranges.push(r.clone());
                             }
                         }
@@ -1569,32 +1582,31 @@ fn instances(m: &Metal, job: &Job, top: &Object, stand: &StandIn) -> Option<(Arc
             };
             let (id, mask) = match named {
                 Some(object) => {
-                    if held.insert(object.handle) {
-                        holds.push(object.clone());
+                    let p = [f32::from_bits(d[3]), f32::from_bits(d[7]), f32::from_bits(d[11])];
+                    stats.include(p);
+                    if let Some(v) = &mut positions {
+                        v.push(p);
                     }
-                    positions.push([f32::from_bits(d[3]), f32::from_bits(d[7]), f32::from_bits(d[11])]);
                     (object.id, d[12] >> 24)
                 }
                 None => (stand.object.id, 0),
             };
             let mut transform = [0u32; 12];
             transform.copy_from_slice(&d[..12]);
-            written.push(Record { transform, options: (d[13] >> 24) & 0xF, mask, table: 0, user: d[12] & 0x00FF_FFFF, bottom: id });
-            contributions.push(d[13] & 0x00FF_FFFF);
-            array.push(copy);
+            let record = Record { transform, options: (d[13] >> 24) & 0xF, mask, table: 0, user: d[12] & 0x00FF_FFFF, bottom: id };
+            data.write(records + i * size_of::<Record>(), &[record]);
+            data.write(CONTRIBUTIONS_AT + 4 * i, &[d[13] & 0x00FF_FFFF]);
+            data.write(array + 4 * i, &[copy]);
         }
     }
-    data.write(CONTRIBUTIONS_AT, &contributions);
-    data.write(records, &written);
-    data.write(array_at(n), &array);
-    seen_top(job.dest, n as u64, positions.len() as u64, &positions);
+    stats.publish(job.dest, n as u64);
     // The view shows the scene's top level: the title builds several a frame (in the night
     // scene five: two of the scene, of 2,887 and 851 instances, one whose 70 instances are
     // all of packed geometry, and last two of one instance each), so the newest is not it.
     // The one with the most instances that name a built bottom level, as of the last line.
-    let most = VIEW_MOST.load(Ordering::Relaxed);
-    let shown = positions.len() as u64 * 10 >= most * 9;
-    let view = if shown { view_of(&mut positions) } else { None };
+    let view = positions.as_mut()
+        .filter(|_| stats.named * 10 >= VIEW_MOST.load(Ordering::Relaxed) * 9)
+        .and_then(view_of);
     count(C_INSTANCES, n as u64);
     count(C_UNBUILT, unbuilt);
     count(C_NULL, null);
@@ -1610,17 +1622,41 @@ type Seen = (u64, u64, u64, [f32; 3], [f32; 3]);
 static VIEW_MOST: AtomicU64 = AtomicU64::new(0);
 static TOPS: Mutex<BTreeMap<u64, Seen>> = Mutex::new(BTreeMap::new());
 
-fn seen_top(at: u64, instances: u64, named: u64, positions: &[[f32; 3]]) {
-    let (mut low, mut high) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-    for p in positions.iter().filter(|p| p.iter().all(|c| c.is_finite())) {
-        for k in 0..3 {
-            low[k] = low[k].min(p[k]);
-            high[k] = high[k].max(p[k]);
+// Aggregate the counters locally instead of taking an atomic operation
+// for each instance while holding the structure table's read lock.
+struct InstanceStats {
+    named: u64,
+    missing: [u64; 2],
+    low: [f32; 3],
+    high: [f32; 3],
+}
+
+impl Default for InstanceStats {
+    fn default() -> Self {
+        Self { named: 0, missing: [0; 2], low: [f32::INFINITY; 3], high: [f32::NEG_INFINITY; 3] }
+    }
+}
+
+impl InstanceStats {
+    fn include(&mut self, p: [f32; 3]) {
+        if p.iter().all(|c| c.is_finite()) {
+            for (k, c) in p.into_iter().enumerate() {
+                self.low[k] = self.low[k].min(c);
+                self.high[k] = self.high[k].max(c);
+            }
         }
     }
-    let mut tops = TOPS.lock().unwrap_or_else(|e| e.into_inner());
-    let builds = tops.get(&at).map_or(0, |t| t.0) + 1;
-    tops.insert(at, (builds, instances, named, low, high));
+
+    fn publish(&self, at: u64, instances: u64) {
+        for (counter, n) in WITHOUT.iter().zip([self.named, self.missing[0], self.missing[1]]) {
+            if n != 0 {
+                counter.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+        let mut tops = TOPS.lock().unwrap_or_else(|e| e.into_inner());
+        let builds = tops.get(&at).map_or(0, |t| t.0) + 1;
+        tops.insert(at, (builds, instances, self.named, self.low, self.high));
+    }
 }
 
 /// The view's texture, in texels.
@@ -1955,6 +1991,17 @@ pub(crate) fn held() -> (u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instance_bounds_ignore_nonfinite_transforms() {
+        let mut stats = InstanceStats::default();
+        stats.include([2., -4., 6.]);
+        stats.include([-10., f32::NAN, 99.]);
+        stats.include([f32::INFINITY, -100., 9.]);
+        stats.include([1., 8., -5.]);
+        assert_eq!(stats.low, [1., -4., -5.]);
+        assert_eq!(stats.high, [2., 8., 6.]);
+    }
 
     #[test]
     fn rt_update_layout_ignores_locations_but_checks_all_descriptor_fields() {

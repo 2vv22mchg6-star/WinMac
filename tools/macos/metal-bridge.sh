@@ -6755,7 +6755,10 @@ static NTSTATUS submit(void *p)
                 }
                 // Usage bit 8 (RT_REFIT): the structure is refitted where it stands from the same geometries moved.
                 if (o[1] & 0x100)
-                    [accel refitAccelerationStructure:OBJ(o[0]) descriptor:rt_bottom(o + 5, o[3], o[1], o[4]) destination:nil scratchBuffer:rt_scratch scratchBufferOffset:rt_at];
+                    // rt_bottom supplies triangle vertices and no per-primitive payload.
+                    [accel refitAccelerationStructure:OBJ(o[0]) descriptor:rt_bottom(o + 5, o[3], o[1], o[4])
+                        destination:nil scratchBuffer:rt_scratch scratchBufferOffset:rt_at
+                        options:MTLAccelerationStructureRefitOptionVertexData];
                 else
                     [accel buildAccelerationStructure:OBJ(o[0]) descriptor:rt_bottom(o + 5, o[3], o[1], o[4]) scratchBuffer:rt_scratch scratchBufferOffset:rt_at];
                 END_ACCEL_RUN
