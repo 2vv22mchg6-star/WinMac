@@ -2624,6 +2624,16 @@ fn int_clears() -> bool {
     *ON.get_or_init(|| crate::switch::on("WINMAC_METAL_INT_CLEARS"))
 }
 
+/// A clear colour as the four words a clear program of kind `type_off` ([`int_type_off`]) writes: float
+/// bits, or integers as D3D converts a clear colour (saturating, NaN as 0).
+fn clear_words(colour: [f32; 4], type_off: u64) -> [u32; 4] {
+    match type_off {
+        1 => colour.map(|c| c as u32),
+        2 => colour.map(|c| (c as i32) as u32),
+        _ => colour.map(f32::to_bits),
+    }
+}
+
 /// Which of the bridge's clear programs writes a view of `view_format`: 0 float, 1 unsigned, 2 signed.
 fn int_type_off(view_format: u64) -> u64 {
     match view_format {
@@ -2688,12 +2698,7 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                         crate::metal::texture::kind::THREE => 7,
                         _ => 1,
                     };
-                    // Float to integer as D3D converts a clear colour: saturating, NaN as 0.
-                    let vals = match type_off {
-                        1 => colour.map(|c| c as u32),
-                        2 => colour.map(|c| (c as i32) as u32),
-                        _ => colour.map(f32::to_bits),
-                    };
+                    let vals = clear_words(colour, type_off);
                     for rc in rects {
                         let x0 = rc.left.max(0) as u32;
                         let y0 = rc.top.max(0) as u32;
@@ -2716,6 +2721,30 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                     r.current.keep.push(t);
                     return;
                 }
+            }
+            // Rectangles of a target the compute clear cannot write (made without shader write, as
+            // `WINMAC_METAL_RT_COMPRESS` makes them, or of a format shaders cannot write, sRGB among them):
+            // drawn, so the texels outside them stay. Before, the whole target was cleared.
+            if !full_clear {
+                r.flush_clears_for(record.resource);
+                // The words as the target's format takes them, whatever `WINMAC_METAL_INT_CLEARS` says:
+                // a float written into an integer target is undefined.
+                let kind = int_type_off(view_format);
+                let vals = clear_words(colour, kind);
+                let place = (u32::from(a.level), u32::from(a.slice), slice_count);
+                r.current.stream.barrier();
+                for rc in rects {
+                    let x0 = rc.left.max(0) as u32;
+                    let y0 = rc.top.max(0) as u32;
+                    let x1 = (rc.right.max(0) as u32).min(size.0);
+                    let y1 = (rc.bottom.max(0) as u32).min(size.1);
+                    if x1 > x0 && y1 > y0 {
+                        r.current.stream.clear_rect(a.texture, place, kind, [x0, y0, x1 - x0, y1 - y0], vals);
+                    }
+                }
+                r.current.stream.barrier();
+                r.current.keep.push(t);
+                return;
             }
             // Defer full-target clear so the next render pass can merge it into MTLLoadActionClear.
             r.pending_clears.retain(|c| {

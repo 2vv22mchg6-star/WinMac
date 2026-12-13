@@ -343,6 +343,59 @@ fn draw_triangle(name: &str, mesh: bool) {
     }
 }
 
+/// `ClearRenderTargetView` of a rectangle of a target made without shader write (`Stream::clear_rect`):
+/// the rectangle takes the colour and every texel outside it keeps the one it had. Float, sRGB and
+/// integer targets, whose colours a float program, the sRGB encoding and an integer program write. Built with
+/// the tests that read textures back (`WINMAC_HELPER_DXC`).
+#[cfg(winmac_dxc_metal)]
+#[test]
+fn a_rectangle_clear_of_a_target_with_no_shader_write_keeps_the_texels_outside() {
+    let name = "a_rectangle_clear_of_a_target_with_no_shader_write_keeps_the_texels_outside";
+    let Some(m) = bridge(name) else { return };
+    const RGBA8_UNORM: u64 = 70;
+    const RGBA8_UNORM_SRGB: u64 = 71;
+    const RGBA8_UINT: u64 = 73;
+    let (x, y, w, h) = (8usize, 16usize, 24usize, 32usize);
+    // Format, the colour the whole target is cleared to and its bytes, the clear program's kind and
+    // words for the rectangle, and the rectangle's bytes.
+    let cases = [
+        (RGBA8_UNORM, [0.0f32, 0.0, 1.0, 1.0], [0u8, 0, 255, 255], 0u64, [1.0f32, 0.5, 0.0, 1.0].map(f32::to_bits), [255u8, 128, 0, 255]),
+        // 0.5 in linear light is 188 of 255 as sRGB; alpha is not encoded.
+        (RGBA8_UNORM_SRGB, [0.0, 0.0, 0.0, 1.0], [0, 0, 0, 255], 0, [0.5f32, 0.5, 0.5, 0.5].map(f32::to_bits), [188, 188, 188, 128]),
+        (RGBA8_UINT, [9.0, 8.0, 7.0, 6.0], [9, 8, 7, 6], 1, [1, 2, 3, 4], [1, 2, 3, 4]),
+    ];
+    for (format, whole, whole_bytes, kind, words, rect_bytes) in cases {
+        // Shader read and render target, no shader write; shared, so the CPU reads it back.
+        let target = m
+            .texture(TextureArgs { kind: 2, format, width: 64, height: 64, usage: 1 | 4, storage: 0, ..Default::default() })
+            .expect("target");
+        let mut s = Stream::default();
+        let attachment = stream::Attachment { texture: target.handle, load: 1, ..Default::default() };
+        s.pass(&[(attachment, whole)], None, None, (64, 64), 1, 1);
+        s.end_pass();
+        s.clear_rect(target.handle, (0, 0, 1), kind, [x as u32, y as u32, w as u32, h as u32], words);
+        // One that reaches past the target is cut to it; one outside it clears nothing.
+        s.clear_rect(target.handle, (0, 0, 1), kind, [60, 60, 100, 100], words);
+        s.clear_rect(target.handle, (0, 0, 1), kind, [64, 0, 8, 8], words);
+        let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("format {format}: the stream stopped at word {bad}"));
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        let mut pixels = vec![0u8; 64 * 64 * 4];
+        m.texture_region(target.handle, false, (64, 64), pixels.as_mut_ptr(), 256);
+        let mut wrong = Vec::new();
+        for (i, p) in pixels.chunks(4).enumerate() {
+            let (px, py) = (i % 64, i / 64);
+            let inside = (px >= x && px < x + w && py >= y && py < y + h) || (px >= 60 && py >= 60);
+            let want = if inside { rect_bytes } else { whole_bytes };
+            if p.iter().zip(want).any(|(&a, b)| a.abs_diff(b) > 1) && wrong.len() < 4 {
+                wrong.push((px, py, [p[0], p[1], p[2], p[3]], want));
+            }
+        }
+        assert!(wrong.is_empty(), "format {format}: (x, y, read, wanted) {wrong:?}");
+        m.release(target.handle);
+    }
+}
+
 #[cfg(winmac_dxc_metal)]
 #[test]
 fn a_vertex_and_pixel_pipeline_draws_with_its_own_root_signatures() {

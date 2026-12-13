@@ -63,7 +63,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 29
+#define ABI 30
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -3569,6 +3569,7 @@ enum {
                          // geometry's 13 words as the build has them (rt_bottom): its triangles' positions into the copy
     K_DRAIN = 42,    // WINMAC_DRAIN_BEFORE: commit the command buffer here; 1: and wait until the GPU has run it
     K_RESOLVE = 43,  // ResolveSubresource: multisample texture, slice, level, single-sample texture, slice, level
+    K_CLEAR_RECT = 44, // target, first slice, level, slices, type (0 float, 1 unsigned, 2 signed), x|y, w|h, v0|v1, v2|v3
  // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
 };
 
@@ -4021,6 +4022,60 @@ static id<MTLComputePipelineState> clear_uav_pipeline(u64 mode)
         }
     });
     return mode < 11 ? made[mode] : nil;
+}
+
+// K_CLEAR_RECT: ClearRenderTargetView of a rectangle of a target no compute clear can write (made without
+// shader write, or of a format shaders cannot write, sRGB among them). One triangle over the scissor
+// rectangle writes the colour: as floats, or as the integers the caller converted them to.
+static const char *CLEAR_RECT_SOURCE =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct ClearRectOut { float4 position [[position]]; };\n"
+    "vertex ClearRectOut clear_rect_v(uint i [[vertex_id]]) {\n"
+    "    ClearRectOut o;\n"
+    "    o.position = float4(float((i << 1) & 2u) * 2.0 - 1.0, float(i & 2u) * 2.0 - 1.0, 0.0, 1.0);\n"
+    "    return o;\n"
+    "}\n"
+    "fragment float4 clear_rect_f(constant float4 &c [[buffer(0)]]) { return c; }\n"
+    "fragment uint4 clear_rect_u(constant uint4 &c [[buffer(0)]]) { return c; }\n"
+    "fragment int4 clear_rect_i(constant int4 &c [[buffer(0)]]) { return c; }\n";
+
+// The pipeline that clears a rectangle of a target of `format` with `samples` samples; nil (said once for
+// each) where Metal makes none. Kept for the run: a title clears rectangles of few kinds of target.
+static id<MTLRenderPipelineState> clear_rect_pipeline(MTLPixelFormat format, NSUInteger samples, u64 type)
+{
+    enum { CAP = 32 };
+    static struct { MTLPixelFormat format; NSUInteger samples; u64 type; __strong id<MTLRenderPipelineState> state; } made[CAP];
+    static int used;
+    static id<MTLLibrary> library;
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    if (type > 2) return nil;
+    id<MTLRenderPipelineState> state = nil;
+    os_unfair_lock_lock(&lock);
+    int i = 0;
+    while (i < used && !(made[i].format == format && made[i].samples == samples && made[i].type == type)) i++;
+    if (i < used) {
+        state = made[i].state;
+    } else if (used < CAP) {
+        NSError *e = nil;
+        if (!library) library = [device newLibraryWithSource:[NSString stringWithUTF8String:CLEAR_RECT_SOURCE] options:nil error:&e];
+        if (library) {
+            static NSString *names[3] = { @"clear_rect_f", @"clear_rect_u", @"clear_rect_i" };
+            MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+            d.vertexFunction = [library newFunctionWithName:@"clear_rect_v"];
+            d.fragmentFunction = [library newFunctionWithName:names[type]];
+            d.colorAttachments[0].pixelFormat = format;
+            d.rasterSampleCount = samples ? samples : 1;
+            state = [device newRenderPipelineStateWithDescriptor:d error:&e];
+        }
+        if (!state)
+            fprintf(stderr, "winmac_metal: no pipeline to clear a rectangle of format %lu, %lu samples, type %llu: %s\n",
+                    (unsigned long)format, (unsigned long)samples, type, e.localizedDescription.UTF8String ?: "?");
+        made[used].format = format; made[used].samples = samples; made[used].type = type; made[used].state = state;
+        used++;
+    }
+    os_unfair_lock_unlock(&lock);
+    return state;
 }
 
 // Compute kernels for GPU-side indirect RECTANGLE_LIST vertex expansion (3 corners -> 6 triangle vertices).
@@ -6443,6 +6498,43 @@ static NTSTATUS submit(void *p)
                 RESET_RENDER_CACHE();
                 [render waitForFence:fence beforeStages:ALL_RENDER];
                 END_RENDER
+                break;
+            }
+            case K_CLEAR_RECT: {
+                // A pass on each slice that loads it and draws the colour over the scissor rectangle; the
+                // texels outside the rectangle stay.
+                if (len != 10 || !o[0] || o[4] > 2) { ok = 0; break; }
+                __unsafe_unretained id<MTLTexture> ct = OBJ(o[0]);
+                if (o[2] >= ct.mipmapLevelCount) { ok = 0; break; }
+                u64 cw = MAX(ct.width >> o[2], 1), ch = MAX(ct.height >> o[2], 1);
+                u64 cx = o[5] & 0xffffffff, cy = o[5] >> 32, rw = o[6] & 0xffffffff, rh = o[6] >> 32;
+                if (cx >= cw || cy >= ch || !rw || !rh) break;
+                if (rw > cw - cx) rw = cw - cx;
+                if (rh > ch - cy) rh = ch - cy;
+                id<MTLRenderPipelineState> cp = clear_rect_pipeline(ct.pixelFormat, ct.sampleCount, o[4]);
+                if (!cp) break;
+                uint32_t cv[4] = { (uint32_t)o[7], (uint32_t)(o[7] >> 32), (uint32_t)o[8], (uint32_t)(o[8] >> 32) };
+                END_COMPUTE END_BLIT END_RENDER
+                for (u64 cs = 0; cs < (o[3] ? o[3] : 1); cs++) {
+                    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+                    __unsafe_unretained MTLRenderPassColorAttachmentDescriptor *ra = pass.colorAttachments[0];
+                    ra.texture = ct;
+                    ra.level = o[2];
+                    if (ct.textureType == MTLTextureType3D) ra.depthPlane = o[1] + cs;
+                    else ra.slice = o[1] + cs;
+                    ra.loadAction = MTLLoadActionLoad;
+                    ra.storeAction = MTLStoreActionStore;
+                    render = [commands renderCommandEncoderWithDescriptor:pass];
+                    ENC_LABEL(render, 'R')
+                    if (!render) { ok = 0; break; }
+                    RESET_RENDER_CACHE();
+                    [render waitForFence:fence beforeStages:ALL_RENDER];
+                    [render setRenderPipelineState:cp];
+                    [render setScissorRect:(MTLScissorRect){ cx, cy, rw, rh }];
+                    [render setFragmentBytes:cv length:sizeof(cv) atIndex:0];
+                    [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    END_RENDER
+                }
                 break;
             }
             case K_DOWNLOAD:
