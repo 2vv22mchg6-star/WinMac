@@ -65,8 +65,13 @@ struct Launcher: View {
                     }.buttonStyle(.plain).foregroundStyle(item == page ? mint : .white.opacity(0.78))
                 }
                 Divider().padding(.vertical, 12)
-                Label(s.status, systemImage: "circle.fill").font(.caption).foregroundStyle(s.running ? mint : .secondary)
-                    .padding(.leading, 12)
+                HStack {
+                    Label(s.status, systemImage: "circle.fill").foregroundStyle(s.running ? mint : .secondary)
+                    Spacer()
+                    if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
+                        Text("v" + version).foregroundStyle(.secondary)
+                    }
+                }.font(.caption).padding(.horizontal, 12)
             }.padding(.horizontal, 14).padding(.top, 42).padding(.bottom, 24).frame(width: 195).background(slate.opacity(0.6))
             VStack(spacing: 0) {
                 HStack {

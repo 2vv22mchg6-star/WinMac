@@ -4,7 +4,7 @@ WinMac for Apple Silicon • First launch
    setup.sh and the other files. Double-click WinMac.app.
 
 2. If macOS says it cannot verify the developer, dismiss the alert.
-   This preview is not notarized. Only continue if you trust the source
+   This build is not notarized. Only continue if you trust the source
    and are confident the download has not been changed. If macOS reports
    malware or says the app is damaged, stop and do not override the warning.
 

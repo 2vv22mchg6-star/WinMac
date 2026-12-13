@@ -3,6 +3,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 src=tools/macos/launcher
+version=$(awk -F'"' '/^version = "/ {print $2; exit}' Cargo.toml)
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid Cargo workspace version" >&2; exit 1; }
 bundle=WinMac.app/Contents
 work=target/launcher
 mkdir -p "$bundle/MacOS" "$bundle/Resources" "$work/WinMac.iconset"
@@ -16,6 +18,7 @@ LC_ALL=C grep -Eoh 'WINMAC_[A-Z0-9_]+|WINEMSYNC' \
     tools/macos/sets/16gb.txt docs/{tuning,macos}.md winmac.example.toml |
     LC_ALL=C sort -u > "$bundle/Resources/switches.txt"
 cp "$src/Info.plist" "$bundle/"
+plutil -replace CFBundleShortVersionString -string "$version" "$bundle/Info.plist"
 mv -f "$work/WinMac" "$bundle/MacOS/"
 codesign --force --sign - WinMac.app
 echo "Open WinMac.app next to setup.sh to play."

@@ -31,3 +31,20 @@ Rebuild the Metal bridge after any change to `tools/macos/metal-bridge.sh`, incl
 - **Do not build while the game boots**: background builds slow the start several times over.
 - **Use frame replay for GPU changes** ([docs/replay.md](docs/replay.md), `tools/macos/replay.sh`). Recordings contain game shaders: keep them local, never commit them.
 - **Look at the picture first, speed second.** A change that passes every test can still draw wrong pictures in the game.
+
+## Release the Mac launcher
+
+The release workflow runs for tags such as `v0.1.0`. Ordinary pushes to main run CI only.
+Set the workspace version in `Cargo.toml`, update `Cargo.lock` with `cargo check`, and commit the release changes.
+The launcher reads the workspace version at build time. Use the matching tag in the commands below.
+
+```bash
+tools/macos/package-release.sh v0.1.0
+git tag -a v0.1.0 -m "WinMac v0.1.0"
+git push origin main
+git push origin v0.1.0
+```
+
+The packaging script uses committed files from HEAD. It builds an ad-hoc signed app, tests the extracted ZIP,
+and writes the archive and SHA-256 checksum to `target/release-assets/`. GitHub Actions repeats the build after
+CI passes and publishes both assets with generated notes. The hosted build requires no game files or Apple credentials.
