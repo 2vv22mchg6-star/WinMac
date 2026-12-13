@@ -90,7 +90,8 @@ After preparation select **Off** or launch normally to reuse the cache without a
 Choose **Before launch** (`WINMAC_PREWARM=1`) to scan before every game session.
 Use the same graphics switches for preparation and play. The default Metal archive
 folder is target/metal-cache. A new pass reopens completed batches and reports
-hits, additions, write failures and skipped records. Unsupported records and runtime
+hits, additions, write failures and skipped records. Gameplay opens prepared
+archives read-only. Run preparation again to add entries. Unsupported records and runtime
 variants can still require work during play. The Pipelines counter includes creation
 of live pipeline objects even for archive hits.
 
