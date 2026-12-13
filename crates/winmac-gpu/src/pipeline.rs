@@ -256,7 +256,8 @@ impl Shader {
                     }
                     let _ = winmac_shader::emit::code_table_loads();
                     let _ = winmac_shader::emit::halves_order_sites();
-                    let done = translate(self.stage, &container, self.options);
+                    let options = self.options.or_else(|| gather_options(self.stage, &self.hash));
+                    let done = translate(self.stage, &container, options);
                     note_code_table_loads(&self.hash, &done);
                     note_halves_order(&self.hash, &done);
                     // After the translation, not before: if it panics, the
@@ -399,6 +400,37 @@ fn clean_ray_program(mode: &str, name: &str) -> bool {
         && (name.starts_with("CS_ScreenProbes_TraceRays_BVH_")
             || name.starts_with("CS_ScreenProbes_TraceRays_RayBinning_BVH_")))
         || (matches!(mode, "primary" | "both") && name.starts_with("CS_Primary_GatherVBuffer_"))
+}
+
+/// CS_Gather_Classified_2 and _18. Reuse the container hash already
+/// computed at registration, without scanning every program for its name.
+#[cfg(any(windows, test))]
+fn lighting_gather(stage: &str, hash: &str) -> bool {
+    stage == "compute" && matches!(hash, "8bbcbda6008eaa37" | "776d835da5ffa646")
+}
+
+#[cfg(windows)]
+fn gather_options(stage: &str, hash: &str) -> Option<winmac_shader::emit::Options> {
+    if !lighting_gather(stage, hash) || !crate::metal::on() {
+        return None;
+    }
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    let enabled = ENABLED.get_or_init(|| {
+        std::env::var("WINMAC_METAL_LIGHTING_OPT").is_ok_and(|v| v.trim() == "1")
+    });
+    if !*enabled {
+        return None;
+    }
+    let mut options = crate::shader_cache::runtime_options();
+    if options.shader_clean == 0 {
+        options.shader_clean = winmac_shader::emit::clean::ALL;
+    }
+    // Both shortcuts retain the original float results. The translation
+    // cache keys on these flags and the cleanup mask.
+    options.fast_math = true;
+    options.fast_flush = true;
+    tracing::info!(hash, passes = options.shader_clean, "WINMAC_METAL_LIGHTING_OPT");
+    Some(options)
 }
 
 /// Select before the cache lookup so the existing shader_clean key covers
@@ -1522,6 +1554,16 @@ pub fn wanted_early(key: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lighting_gather_selects_only_the_profiled_compute_variants() {
+        use super::lighting_gather;
+        assert!(lighting_gather("compute", "8bbcbda6008eaa37"));
+        assert!(lighting_gather("compute", "776d835da5ffa646"));
+        assert!(!lighting_gather("pixel", "8bbcbda6008eaa37"));
+        assert!(!lighting_gather("compute", "be6ce5d849d51127"));
+        assert!(!lighting_gather("compute", "a53a7977fe762268"));
+    }
+
     #[test]
     fn ray_clean_only_selects_requested_traversal_programs() {
         use super::clean_ray_program;
