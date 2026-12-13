@@ -2872,34 +2872,43 @@ fn verify_page_hash(bytes: &[u8], previous: u64, fast: bool, hits: &mut u64) -> 
 }
 
 /// Fast content hash of a subresource's tiled bytes: `1` if every byte is 0,
-/// else `(hash | 2)` (never 0 or 1).
+/// else `(hash | 4)` (never 0, 1 or 2, the hashes' markers).
+///
+/// Eight lanes, a word each per 64 bytes: a lane's step is a multiply that
+/// must finish before its next, so eight lanes keep twice as many going as
+/// four did, which hashed 64 KiB pages about 1.6 times slower under Wine.
 fn hash_bytes(bytes: &[u8]) -> u64 {
     const PRIME: u64 = 0x0100_0000_01b3;
-    let mut h0 = 0xcbf2_9ce4_8422_2325u64;
-    let mut h1 = 0xaf63_dc4c_8601_ec8cu64;
-    let mut h2 = 0x9e37_79b9_7f4a_7c15u64;
-    let mut h3 = 0x517c_c1b7_2722_0a95u64;
+    let mut lanes = [
+        0xcbf2_9ce4_8422_2325u64,
+        0xaf63_dc4c_8601_ec8c,
+        0x9e37_79b9_7f4a_7c15,
+        0x517c_c1b7_2722_0a95,
+        0x2545_f491_4f6c_dd1d,
+        0x6a09_e667_f3bc_c908,
+        0xbb67_ae85_84ca_a73b,
+        0x3c6e_f372_fe94_f82b,
+    ];
     let mut nz = 0u64;
-    let mut blocks = bytes.chunks_exact(32);
-    for b in &mut blocks {
-        let w0 = u64::from_le_bytes(b[0..8].try_into().unwrap());
-        let w1 = u64::from_le_bytes(b[8..16].try_into().unwrap());
-        let w2 = u64::from_le_bytes(b[16..24].try_into().unwrap());
-        let w3 = u64::from_le_bytes(b[24..32].try_into().unwrap());
-        nz |= w0 | w1 | w2 | w3;
-        h0 = (h0 ^ w0).wrapping_mul(PRIME);
-        h1 = (h1 ^ w1).wrapping_mul(PRIME);
-        h2 = (h2 ^ w2).wrapping_mul(PRIME);
-        h3 = (h3 ^ w3).wrapping_mul(PRIME);
+    let (blocks, rest) = bytes.as_chunks::<64>();
+    for b in blocks {
+        for (i, lane) in lanes.iter_mut().enumerate() {
+            let w = u64::from_le_bytes(b[i * 8..][..8].try_into().unwrap());
+            nz |= w;
+            *lane = (*lane ^ w).wrapping_mul(PRIME);
+        }
     }
-    let mut h = ((h0 ^ h1.rotate_left(17)).wrapping_mul(PRIME) ^ h2.rotate_left(31)).wrapping_mul(PRIME) ^ h3.rotate_left(47);
-    let mut tail = blocks.remainder().chunks_exact(8);
-    for c in &mut tail {
-        let w = u64::from_le_bytes(c.try_into().unwrap());
+    let mut h = lanes[0];
+    for (i, &lane) in lanes.iter().enumerate().skip(1) {
+        h = (h ^ lane.rotate_left(7 * i as u32)).wrapping_mul(PRIME);
+    }
+    let (words, bytes) = rest.as_chunks::<8>();
+    for &c in words {
+        let w = u64::from_le_bytes(c);
         nz |= w;
         h = (h ^ w).wrapping_mul(PRIME);
     }
-    for &b in tail.remainder() {
+    for &b in bytes {
         nz |= u64::from(b);
         h = (h ^ u64::from(b)).wrapping_mul(PRIME);
     }
@@ -3896,6 +3905,45 @@ mod tests {
             }
             assert_eq!(hits, u64::from(n <= page));
         }
+    }
+
+    /// The page hash keeps its markers free (all zeros give 1, anything else
+    /// a value with bit 2 set, so never 0, 1 or 2), gives equal bytes one
+    /// hash, and changes with one byte changed in any lane of a block, in
+    /// the 8-byte words after the last block or in the bytes after those.
+    #[test]
+    fn page_hash_keeps_its_markers_and_sees_a_byte_change_anywhere() {
+        for n in [1, 7, 8, 63, 64, 65, 71, 72, 127, 128, 4096, crate::watch::PAGE] {
+            assert_eq!(hash_bytes(&vec![0u8; n]), 1);
+            let data: Vec<u8> = (0..n).map(|i| (i % 251) as u8 | 1).collect();
+            let h = hash_bytes(&data);
+            assert!(h & 4 != 0, "{n}");
+            assert_eq!(h, hash_bytes(&data.clone()));
+            let mut changed = data.clone();
+            for at in (0..n).step_by(n.div_ceil(97).max(1)).chain([n - 1]) {
+                changed[at] ^= 0x10;
+                assert_ne!(hash_bytes(&changed), h, "{n} {at}");
+                changed[at] ^= 0x10;
+            }
+        }
+    }
+
+    /// Time the page hash as the refresh runs it on dirty pages: an 89 MB
+    /// memory in 64 KiB pages (a 4096x4096 RGBA8 texture with its mips).
+    /// `tools/macos/test-wine.sh --release -p winmac-gpu --lib page_hash_throughput -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a timing"]
+    fn page_hash_throughput() {
+        let data: Vec<u8> = (0..89_478_480usize).map(|i| (i % 251) as u8).collect();
+        let mut times = Vec::new();
+        for _ in 0..11 {
+            let started = std::time::Instant::now();
+            let sum = data.chunks(crate::watch::PAGE).fold(0u64, |s, p| s.wrapping_add(hash_bytes(std::hint::black_box(p))));
+            times.push(started.elapsed());
+            std::hint::black_box(sum);
+        }
+        times.sort();
+        eprintln!("page hash: {:?} for 89 MB (median of 11)", times[5]);
     }
 
     /// `WINMAC_METAL_TRACK_LEVELS`: a tracker is for the levels that are
