@@ -78,6 +78,7 @@ Everything below has a working default; change it only if your Mac or your taste
 |---|---|---|
 | **Settings menu over the game** | **F10** (fn+F10 on a Mac keyboard), or a pad's **View + Menu** together | on (`WINMAC_SETTINGS_MENU=0` turns it off) |
 | **Ray-traced lighting** | `RAYS=compute` before the launcher: the title's own ray programs, eight built-in compute helpers. See [Lighting modes](#lighting-modes) for every mode, its command and which to choose | off: the stand-in lighting |
+| **Aspect ratio** (native Metal) | **Graphics → Aspect ratio** in WinMac.app. Select **Stretch to fill** or set `WINMAC_METAL_ASPECT_16_9=0` to use the whole screen. | Fit 16:9 with black bars where needed |
 | **Output size** | `WINMAC_OUTPUT=1280x720` (or `1664x936`) | the title's own, 1920x1080 |
 | **Frame generation** | F10 > Frame generation (MetalFX, macOS 26 or newer), or `WINMAC_METALFX_FG=0` | on |
 | **Mouse look** | Click the window to capture the mouse; **F8** or **Option+Esc** releases it. F10 > Mouse look speed | on |
@@ -87,6 +88,12 @@ Everything below has a working default; change it only if your Mac or your taste
 Examples:
 
 ```bash
+# Keep 16:9 in fullscreen and windowed mode (default)
+WINMAC_METAL_ASPECT_16_9=1 tools/macos/repro-native.sh "/path/to/<title executable>.exe"
+
+# Stretch the image to fill the entire window or screen
+WINMAC_METAL_ASPECT_16_9=0 tools/macos/repro-native.sh "/path/to/<title executable>.exe"
+
 # A 16 GB Mac:
 WINMAC_SET=16gb tools/macos/repro-native.sh "/path/to/<title executable>.exe"
 ```

@@ -25,6 +25,20 @@ struct LauncherTests {
         let exe = temp.appendingPathComponent("Player's Game.exe")
         try Data().write(to: exe)
         var settings = Settings(exe: exe.path, folder: temp.path)
+        let aspect = "WINMAC_METAL_ASPECT_16_9"
+        precondition(settings.environment[aspect] == nil)
+        settings.extra[aspect] = "0"
+        settings.migrateAspectRatio()
+        precondition(settings.extra[aspect] == nil && settings.values[aspect] == "0")
+        precondition(settings.process(root: repo).environment?[aspect] == "0")
+        precondition(settings.command.contains("WINMAC_METAL_ASPECT_16_9='0'"))
+        settings.metal = false
+        precondition(settings.environment[aspect] == nil)
+        settings.metal = true
+        settings.values[aspect] = nil
+        settings.extra[aspect] = "1"
+        settings.migrateAspectRatio()
+        precondition(settings.extra[aspect] == nil && settings.environment[aspect] == nil)
         precondition(settings.problem(root: repo) == nil)
         settings.folder = repo.path
         precondition(settings.problem(root: repo) != nil)

@@ -27,7 +27,9 @@ final class Session: ObservableObject {
     private var timer: Timer?
 
     init() {
-        settings = (try? JSONDecoder().decode(Settings.self, from: UserDefaults.standard.data(forKey: "settings") ?? Data())) ?? Settings()
+        var saved = (try? JSONDecoder().decode(Settings.self, from: UserDefaults.standard.data(forKey: "settings") ?? Data())) ?? Settings()
+        saved.migrateAspectRatio()
+        settings = saved
     }
 
     var checks: [(String, Bool)] {

@@ -8,6 +8,7 @@ struct Option: Identifiable {
     var defaultLabel: String {
         switch id {
         case "WINMAC_CONSOLE": "Series S (default)"
+        case "WINMAC_METAL_ASPECT_16_9": "Fit 16:9 (default)"
         case "WINMAC_OUTPUT": "Game default"
         case "RAYS": "Automatic"
         case "WINMAC_KEYS": "On (default)"
@@ -35,7 +36,8 @@ let display = [
     Option("FIDELITYFX_METALFX", "Upscaler", "temporal:MetalFX temporal|spatial:MetalFX spatial|bilinear:Bilinear|0:Game"),
     Option("METALFX_FG", "Frame generation", "1:On|0:Off", "Requires macOS 26 and MetalFX temporal."),
     Option("METALFX_FG_CLEAN", "Motion clean-up"),
-    Option("METAL_PRESENT_FILTER", "Window scaling", "nearest:Nearest|linear:Linear|metalfx:MetalFX"),
+    Option("METAL_ASPECT_16_9", "Aspect ratio", "0:Stretch to fill", "Fit keeps the picture in proportion with black bars where needed. Stretch fills the window or fullscreen display."),
+    Option("METAL_PRESENT_FILTER", "Scaling filter", "nearest:Nearest|linear:Linear|metalfx:MetalFX"),
     Option("METAL_RETINA", "Retina resolution", "1:On|0:Off", "Try Off if the window stays black."),
     Option("METAL_FPS_OVERLAY", "Frame rate and shader progress"),
     Option("METAL_HUD_SCALE", "Counter size", "1|2|3|4|5|6"),
@@ -80,6 +82,14 @@ struct Settings: Codable {
     var keepLog = false
     var values: [String: String] = [:]
     var extra: [String: String] = [:]
+
+    // The switch could previously be saved as a custom Advanced override.
+    mutating func migrateAspectRatio() {
+        let key = "WINMAC_METAL_ASPECT_16_9"
+        if let old = extra.removeValue(forKey: key), values[key] == nil, old == "0" {
+            values[key] = old
+        }
+    }
 
     static func validCustomKey(_ name: String) -> Bool {
         name.range(of: #"^WINMAC_[A-Z0-9_]+$"#, options: .regularExpression) != nil && !name.contains("\n")
