@@ -160,7 +160,58 @@ pub(crate) fn pixel(dxgi: u32) -> u64 {
     }
 }
 
-/// Whether `mtl` (a Metal pixel format) has a depth component.
+/// The Metal format a texture the GPU draws or writes into is made in,
+/// for DXGI format `dxgi`: [`pixel`]'s, except B4G4R4A4 (115). Metal's only
+/// 4-bit format, ABGR4Unorm, keeps alpha in the low bits where the console
+/// keeps it in the high bits: a view's swizzle puts reads right, but nothing
+/// puts writes right (blending would take blue for alpha). So such a
+/// texture is RGBA8Unorm, each channel keeping its value with more
+/// precision, as the D3D12 path does on GPUs without the format
+/// (`crate::resource::target_format`).
+pub(crate) fn target(dxgi: u32) -> u64 {
+    match dxgi {
+        115 => mtl::RGBA8_UNORM,
+        d => pixel(d),
+    }
+}
+
+/// Bytes per texel of an uncompressed colour format; `None` for block,
+/// depth and stencil formats.
+pub(crate) fn texel_bytes(f: u64) -> Option<u64> {
+    use mtl::*;
+    Some(match f {
+        A8_UNORM | R8_UNORM | R8_SNORM | R8_UINT | R8_SINT => 1,
+        R16_UNORM | R16_SNORM | R16_UINT | R16_SINT | R16_FLOAT | RG8_UNORM | RG8_SNORM | RG8_UINT | RG8_SINT
+        | B5G6R5_UNORM | ABGR4_UNORM | BGR5A1_UNORM => 2,
+        R32_UINT | R32_SINT | R32_FLOAT | RG16_UNORM | RG16_SNORM | RG16_UINT | RG16_SINT | RG16_FLOAT
+        | RGBA8_UNORM | RGBA8_UNORM_SRGB | RGBA8_SNORM | RGBA8_UINT | RGBA8_SINT | BGRA8_UNORM | BGRA8_UNORM_SRGB
+        | RGB10A2_UNORM | RGB10A2_UINT | RG11B10_FLOAT | RGB9E5_FLOAT => 4,
+        RG32_UINT | RG32_SINT | RG32_FLOAT | RGBA16_UNORM | RGBA16_SNORM | RGBA16_UINT | RGBA16_SINT | RGBA16_FLOAT => 8,
+        RGBA32_UINT | RGBA32_SINT | RGBA32_FLOAT => 16,
+        _ => return None,
+    })
+}
+
+/// Whether a view in `view` of a texture in `of` keeps the texel size:
+/// false only for two colour formats of different sizes, which Metal makes
+/// no view between (it stops the process).
+pub(crate) fn same_texel_size(of: u64, view: u64) -> bool {
+    match (texel_bytes(of), texel_bytes(view)) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+/// Whether a Metal texture in `f` holds texels the size of the title's in
+/// DXGI format `dxgi`: false for a B4G4R4A4 target made RGBA8 ([`target`]),
+/// whose bytes no copy to or from title memory can move as they are.
+pub(crate) fn holds_title_texels(f: u64, dxgi: u32) -> bool {
+    match (texel_bytes(f), crate::resource::element(dxgi)) {
+        (Some(metal), Some((title, 1))) => metal == title,
+        _ => true,
+    }
+}
+
 /// The `MTLVertexFormat` of an input element's DXGI format, if Metal's
 /// vertex fetch reads it.
 pub(crate) fn vertex(dxgi: u32) -> Option<u64> {
@@ -241,6 +292,7 @@ pub(crate) fn view_compatible(of: u64, view: u64) -> bool {
     true
 }
 
+/// Whether `mtl` (a Metal pixel format) has a depth component.
 pub(crate) fn has_depth(mtl: u64) -> bool {
     matches!(mtl, mtl::DEPTH16_UNORM | mtl::DEPTH32_FLOAT | mtl::DEPTH32_FLOAT_STENCIL8)
 }
@@ -307,5 +359,34 @@ mod tests {
             assert_ne!(pixel(dxgi), mtl::INVALID, "DXGI {dxgi}");
         }
         assert_eq!(pixel(6), mtl::INVALID, "96-bit formats have no texture format");
+    }
+
+    #[test]
+    fn four_bit_targets_are_made_rgba8_and_other_targets_keep_their_format() {
+        assert_eq!(target(115), mtl::RGBA8_UNORM);
+        assert_eq!(pixel(115), mtl::ABGR4_UNORM, "sampled ones keep 16 bits, read through a swizzle");
+        // The 5-bit formats store their channels as the console does (checked on the GPU).
+        for dxgi in [28, 85, 86, 87, 10, 24, 26, 54, 0] {
+            assert_eq!(target(dxgi), pixel(dxgi), "DXGI {dxgi}");
+        }
+    }
+
+    #[test]
+    fn views_and_memory_copies_need_texels_of_one_size() {
+        use mtl::*;
+        assert!(!same_texel_size(RGBA8_UNORM, ABGR4_UNORM), "Metal stops the process on such a view");
+        assert!(same_texel_size(RGBA8_UNORM, R32_FLOAT));
+        assert!(same_texel_size(R32_UINT, RGB9E5_FLOAT));
+        assert!(same_texel_size(DEPTH32_FLOAT_STENCIL8, X32_STENCIL8), "depth and stencil are not judged here");
+        assert!(same_texel_size(BC7_RGBA_UNORM, BC7_RGBA_UNORM_SRGB));
+        assert!(!holds_title_texels(target(115), 115));
+        assert!(holds_title_texels(pixel(115), 115));
+        // Every colour format's Metal texels are the title's size.
+        for dxgi in 0..=200 {
+            let f = pixel(dxgi);
+            if f != INVALID && !has_depth(f) && !has_stencil(f) {
+                assert!(holds_title_texels(f, dxgi), "DXGI {dxgi} as Metal {f}");
+            }
+        }
     }
 }

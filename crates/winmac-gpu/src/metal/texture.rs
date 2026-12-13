@@ -1674,7 +1674,9 @@ static TEST_UPLOADS: AtomicU64 = AtomicU64::new(0);
 static TEST_DETILE_FAILS: AtomicU64 = AtomicU64::new(0);
 
 /// The Metal pixel format a texture of `desc` is made in: its host format's,
-/// with a depth target's typeless family as Metal's depth format.
+/// with a depth target's typeless family as Metal's depth format, and a
+/// texture the GPU draws or writes into in the format writes come out
+/// right in ([`format::target`]).
 fn pixel(desc: &ResourceDesc) -> u64 {
     let host = crate::resource::pc_format(desc.format);
     if desc.flags & DEPTH_FLAG != 0 {
@@ -1684,6 +1686,9 @@ fn pixel(desc: &ResourceDesc) -> u64 {
             19..=22 | 44..=47 => mtl::DEPTH32_FLOAT_STENCIL8,
             f => format::pixel(f),
         };
+    }
+    if desc.flags & (RENDER_TARGET | UNORDERED) != 0 {
+        return format::target(host);
     }
     format::pixel(host)
 }
@@ -1898,7 +1903,11 @@ pub(super) struct Described {
 }
 
 pub(super) fn described(desc: &ResourceDesc, more: u64) -> Option<Described> {
-    let raw_format = pixel(desc);
+    // Made again to be rendered into (`more`): as a target of its format is ([`format::target`]).
+    let raw_format = match pixel(desc) {
+        mtl::ABGR4_UNORM if more & 4 != 0 => mtl::RGBA8_UNORM,
+        f => f,
+    };
     if raw_format == mtl::INVALID {
         return None;
     }
@@ -2967,7 +2976,7 @@ impl MetalTexture {
     pub(crate) fn view(&self, key: ViewKey) -> Option<Object> {
         let (format, kind, level, levels, slice, slices, swizzle) = key;
         // Metal stops the process on a view it does not make.
-        if !format::view_compatible(self.format, format) {
+        if !format::view_compatible(self.format, format) || !format::same_texel_size(self.format, format) {
             return None;
         }
         let full_slices = if self.kind == kind::THREE { 1 } else { self.depth_or_layers };

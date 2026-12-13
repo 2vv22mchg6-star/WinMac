@@ -132,6 +132,9 @@ pub(crate) mod metal;
 // Native builds still exercise mip handles and their layouts, without the Wine bridge.
 #[cfg(not(windows))]
 mod metal {
+    // Plain std: the format table's tests run everywhere.
+    #[allow(dead_code)]
+    pub(crate) mod format;
     pub(crate) mod mipcard;
 }
 // Streamed mip levels on the card only, under handles (`WINMAC_MIPS_ON_CARD`).

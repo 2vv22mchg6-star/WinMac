@@ -705,6 +705,10 @@ impl MetalTarget {
             refused(format_args!("a depth/stencil texture"));
             return None;
         }
+        if !crate::metal::format::holds_title_texels(texture.format, crate::resource::pc_format(texture.console_format)) {
+            refused(format_args!("texels of another size than its memory's (a B4G4R4A4 target made RGBA8)"));
+            return None;
+        }
         let Some((layout, at, size)) = crate::resource::title_texture(resource) else {
             refused(format_args!("no console layout of one plane inside its memory"));
             return None;

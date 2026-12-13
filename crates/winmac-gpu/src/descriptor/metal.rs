@@ -2722,7 +2722,13 @@ fn texture_entry_of(
         format::mtl::X32_STENCIL8
     } else if dxgi == 0 {
         if rgb9e5_default(resource) { format::mtl::RGB9E5_FLOAT } else { t.format }
-    } else if format::has_depth(t.format) || format::has_stencil(t.format) || requested == format::mtl::INVALID {
+    } else if format::has_depth(t.format)
+        || format::has_stencil(t.format)
+        || requested == format::mtl::INVALID
+        // No view keeps texels of another size: a B4G4R4A4 target made
+        // RGBA8 (`format::target`) is read in its own format, which needs no swizzle.
+        || !format::same_texel_size(t.format, requested)
+    {
         t.format
     } else {
         requested

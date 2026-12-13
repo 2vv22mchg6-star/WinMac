@@ -48,19 +48,41 @@ pub(crate) struct RectExpand {
     rects: usize,
     stride: usize,
     elements: Vec<(u32, u32)>,
-    handle: Handle,
 }
 
-// SAFETY: `dst_ptr` points into the Metal shared buffer `handle`, owned here.
+// SAFETY: `dst_ptr` points into one of its segment's `RectArena`s, which
+// outlive it.
 unsafe impl Send for RectExpand {}
 unsafe impl Sync for RectExpand {}
 
-impl Drop for RectExpand {
+/// Bytes of a pooled [`RectArena`].
+const RECT_ARENA: usize = 1 << 20;
+/// Most idle arenas kept in [`RECT_ARENAS`].
+const RECT_ARENAS_KEPT: usize = 16;
+/// Idle arenas, the GPU done with them.
+static RECT_ARENAS: std::sync::Mutex<Vec<crate::metal::SharedBuffer>> = std::sync::Mutex::new(Vec::new());
+
+/// A shared Metal buffer that a segment's rectangle-list draws carve their
+/// expanded vertices from ([`Segment::rect_room`]), and its size. A buffer
+/// per draw cost about 2 µs in the library and two calls into it; an arena
+/// goes back to [`RECT_ARENAS`] when its segment is dropped, which is after
+/// the GPU has run it. One larger than [`RECT_ARENA`] is released instead.
+struct RectArena(crate::metal::SharedBuffer, usize);
+
+impl Drop for RectArena {
     fn drop(&mut self) {
-        if self.handle != 0
-            && let Some(m) = crate::metal::metal()
-        {
-            m.release(self.handle);
+        if self.0.handle == 0 {
+            return;
+        }
+        if self.1 == RECT_ARENA {
+            let mut idle = RECT_ARENAS.lock().unwrap_or_else(|e| e.into_inner());
+            if idle.len() < RECT_ARENAS_KEPT {
+                idle.push(self.0);
+                return;
+            }
+        }
+        if let Some(m) = crate::metal::metal() {
+            m.release(self.0.handle);
         }
     }
 }
@@ -166,6 +188,9 @@ pub(crate) struct Segment {
     staging: Vec<crate::metal::texture::Staging>,
     /// Rectangle-list vertex expansions to run before submission.
     rect_expands: Vec<RectExpand>,
+    /// The buffers they write into, and the bytes used of the last.
+    rect_arenas: Vec<RectArena>,
+    rect_used: usize,
     /// Unwrapped buffer-to-texture staging uploads populated before submission.
     buffer_uploads: Vec<BufferUpload>,
     /// Unwrapped texture-to-buffer staging downloads copied back on completion.
@@ -197,17 +222,22 @@ impl Segment {
     pub(crate) fn expand_rects(&self) {
         // `WINMAC_METAL_RT`: the segment's structure builds are on their way to the GPU from here.
         crate::metal::rt::handed_over(&self.structures);
+        let mut src = Vec::new();
         for r in &self.rect_expands {
             let in_bytes = r.rects.saturating_mul(3).saturating_mul(r.stride);
             let out_bytes = r.rects.saturating_mul(6).saturating_mul(r.stride);
             if in_bytes == 0 || out_bytes == 0 {
                 continue;
             }
-            let mut src = vec![0u8; in_bytes];
+            src.clear();
+            src.resize(in_bytes, 0);
+            // SAFETY: `dst_ptr` points to `out_bytes` of an arena of this segment.
+            let dst = unsafe { std::slice::from_raw_parts_mut(r.dst_ptr, out_bytes) };
             if crate::host::read_into(r.src_va as *const u8, &mut src) {
-                // SAFETY: `dst_ptr` points to a shared Metal buffer of at least `out_bytes`.
-                let dst = unsafe { std::slice::from_raw_parts_mut(r.dst_ptr, out_bytes) };
                 crate::primitive::expand_rects(&src, dst, r.stride, &r.elements);
+            } else {
+                // Zeros, as a fresh buffer had: an arena holds an earlier segment's vertices.
+                dst.fill(0);
             }
         }
         for u in &self.buffer_uploads {
@@ -218,6 +248,27 @@ impl Segment {
             let dst = unsafe { std::slice::from_raw_parts_mut(u.dst_ptr, u.len) };
             let _ = crate::host::read_into(u.src_va as *const u8, dst);
         }
+    }
+
+    /// Room for `bytes` of expanded rectangle vertices: the buffer, the offset
+    /// in it, and where the CPU writes them.
+    fn rect_room(&mut self, bytes: usize) -> Option<(Handle, u64, *mut u8)> {
+        // Vertex buffer offsets stay 256-byte aligned.
+        let need = bytes.next_multiple_of(256);
+        if !self.rect_arenas.last().is_some_and(|a| a.1 - self.rect_used >= need) {
+            let size = if need <= RECT_ARENA { RECT_ARENA } else { need.next_multiple_of(65536) };
+            let idle = if size == RECT_ARENA { RECT_ARENAS.lock().unwrap_or_else(|e| e.into_inner()).pop() } else { None };
+            let buf = match idle {
+                Some(b) => b,
+                None => crate::metal::metal()?.new_buffer(size)?,
+            };
+            self.rect_arenas.push(RectArena(buf, size));
+            self.rect_used = 0;
+        }
+        let a = self.rect_arenas.last()?;
+        let at = self.rect_used;
+        self.rect_used += need;
+        Some((a.0.handle, at as u64, (a.0.cpu + at) as *mut u8))
     }
 
     /// Copies any unwrapped texture-to-buffer staging downloads back into title
@@ -1366,12 +1417,8 @@ impl Recording {
             return None;
         }
         // Prepare any expanded rectangle vertex buffers before writing into stream.
-        let mut expanded_slots: Vec<(u32, Handle, u32)> = Vec::new();
+        let mut expanded_slots: Vec<(u32, Handle, u64, u32)> = Vec::new();
         if let Some((rects, first)) = expand {
-            let Some(m) = crate::metal::metal() else {
-                self.stage_args = stages;
-                return None;
-            };
             for slot in 0..16u32 {
                 if p.vertex_slots & (1 << slot) == 0 {
                     continue;
@@ -1393,20 +1440,13 @@ impl Recording {
                 if out_bytes == 0 {
                     continue;
                 }
-                let Some(buf) = m.new_buffer(out_bytes.next_multiple_of(65536)) else {
+                let Some((handle, offset, dst_ptr)) = self.current.rect_room(out_bytes) else {
                     self.stage_args = stages;
                     return None;
                 };
                 let src_va = v.address + u64::from(first) * u64::from(v.stride);
-                self.current.rect_expands.push(RectExpand {
-                    src_va,
-                    dst_ptr: buf.cpu as *mut u8,
-                    rects: rects as usize,
-                    stride,
-                    elements: elems,
-                    handle: buf.handle,
-                });
-                expanded_slots.push((slot, buf.handle, v.stride));
+                self.current.rect_expands.push(RectExpand { src_va, dst_ptr, rects: rects as usize, stride, elements: elems });
+                expanded_slots.push((slot, handle, offset, v.stride));
             }
         }
         let s = &mut self.current.stream;
@@ -1452,8 +1492,8 @@ impl Recording {
                     continue;
                 }
                 let k = n_bufs;
-                buffers[n_bufs] = if let Some(&(_, handle, stride)) = expanded_slots.iter().find(|&&(es, _, _)| es == slot) {
-                    (slot, handle, 0, stride)
+                buffers[n_bufs] = if let Some(&(_, handle, offset, stride)) = expanded_slots.iter().find(|&&(es, ..)| es == slot) {
+                    (slot, handle, offset, stride)
                 } else {
                     let v = self.vertex[slot as usize].filter(|v| v.address != 0);
                     let place = v
@@ -1668,7 +1708,7 @@ fn attachment(r: &RtvRecord, depth: bool) -> Option<(Attachment, Arc<MetalTextur
         return None;
     }
     let view_format = if described && format != 0 && !format::has_depth(t.format) {
-        format::pixel(crate::resource::pc_format(format))
+        format::target(crate::resource::pc_format(format))
     } else {
         t.format
     };
@@ -3273,7 +3313,8 @@ impl Recording {
                     return true;
                 }
                 let Some((offset, bytes, pitch, image)) = footprint_span(f, origin, size) else { return false };
-                if !plain(&to) {
+                // Texels of another size than memory's (a B4G4R4A4 target made RGBA8) cannot be moved as they are.
+                if !plain(&to) || !format::holds_title_texels(to.format, f.format) {
                     return false;
                 }
                 let place = crate::metal::memory::translate(base as u64 + offset, bytes);
@@ -3315,7 +3356,8 @@ impl Recording {
                     return true;
                 }
                 let Some((offset, bytes, pitch, image)) = footprint_span(f, at, size) else { return false };
-                if !plain(&from) {
+                // As for uploads: Metal would write its larger texels past the rows memory has.
+                if !plain(&from) || !format::holds_title_texels(from.format, f.format) {
                     return false;
                 }
                 let place = crate::metal::memory::translate(base as u64 + offset, bytes);
@@ -3351,6 +3393,37 @@ impl Recording {
             }
             (true, true) => false,
         }
+    }
+
+    /// `ResolveSubresource`: subresource `src_sub` of multisample texture `src` into `dst_sub` of
+    /// single-sample `dst`, in their shared colour format. False where D3D12 has no such resolve either
+    /// (integer, depth and stencil formats), or for formats that differ or a source of one sample.
+    fn resolve(&mut self, dst: This, dst_sub: u32, src: This, src_sub: u32) -> bool {
+        let (Some((from, from_level, from_slice, _)), Some((to, to_level, to_slice, _))) =
+            (texture_at(src, src_sub), texture_at(dst, dst_sub))
+        else {
+            return false;
+        };
+        if from.samples < 2
+            || to.samples != 1
+            || from.format != to.format
+            || int_type_off(from.format) != 0
+            || format::has_depth(from.format)
+            || format::has_stencil(from.format)
+        {
+            return false;
+        }
+        self.flush_clears_for(src);
+        self.flush_clears_for(dst);
+        self.end_pass();
+        let s = &mut self.current.stream;
+        s.barrier();
+        s.resolve((from.handle, from_level, from_slice), (to.handle, to_level, to_slice));
+        s.barrier();
+        to.gpu_wrote();
+        self.current.keep.extend([from, to]);
+        self.note_texback(dst);
+        true
     }
 
     /// `CopyResource` of two textures: every level and slice the two share.
@@ -3434,12 +3507,16 @@ extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32
     copy_resource(this, dst, src);
 }
 
-extern "system" fn resolve(_: This, _: This, _: u32, _: This, _: u32, _: u32) {
-    // Dropped: the first few are logged, so a run says whether the title resolves.
-    static DROPPED: AtomicU64 = AtomicU64::new(0);
-    let n = DROPPED.fetch_add(1, Ordering::Relaxed);
-    if n < 4 || n.is_power_of_two() {
-        tracing::warn!(n, "metal: a multisample resolve was dropped");
+extern "system" fn resolve(this: This, dst: This, dst_sub: u32, src: This, src_sub: u32, format: u32) {
+    let mut done = false;
+    with(this, |r| done = r.resolve(dst, dst_sub, src, src_sub));
+    if !done {
+        // One Metal cannot make is dropped: the first few are logged, so a run says what the title resolves.
+        static DROPPED: AtomicU64 = AtomicU64::new(0);
+        let n = DROPPED.fetch_add(1, Ordering::Relaxed);
+        if n < 4 || n.is_power_of_two() {
+            tracing::warn!(n, format, "metal: a multisample resolve was dropped");
+        }
     }
 }
 
