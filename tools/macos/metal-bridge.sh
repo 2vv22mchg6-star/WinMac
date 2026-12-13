@@ -2362,11 +2362,26 @@ static NTSTATUS present(void *p)
                                 ipass.colorAttachments[0].loadAction = fit ? MTLLoadActionClear : MTLLoadActionDontCare;
                                 if (fit) ipass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
                                 MTLViewport iviewport = picture_viewport(itarget.width, itarget.height, fit);
+                                // The made frame goes through the spatial scaler as the real one does below
+                                // (WINMAC_METAL_PRESENT_FILTER=metalfx). Drawn nearest, every other frame was
+                                // scaled another way than the real ones.
+                                id<MTLTexture> iscaled = filter == 2
+                                    ? fx_prepare(out_c, itarget.pixelFormat, iviewport.width, iviewport.height) : nil;
+                                if (iscaled) {
+                                    id<MTLBlitCommandEncoder> iblit = [cb_interp blitCommandEncoder];
+                                    [iblit waitForFence:fence];
+                                    [iblit copyFromTexture:out_c toTexture:fx_in];
+                                    [iblit endEncoding];
+                                    fx_scaler.colorTexture = fx_in;
+                                    fx_scaler.outputTexture = fx_out;
+                                    fx_scaler.inputContentWidth = fx_iw; fx_scaler.inputContentHeight = fx_ih;
+                                    [fx_scaler encodeToCommandBuffer:cb_interp];
+                                }
                                 id<MTLRenderCommandEncoder> ienc = [cb_interp renderCommandEncoderWithDescriptor:ipass];
                                 if (fit) set_picture_viewport(ienc, iviewport);
                                 [ienc waitForFence:fence beforeStages:MTLRenderStageFragment];
                                 [ienc setRenderPipelineState:(filter == 1 && present_linear_pipeline) ? present_linear_pipeline : pipeline];
-                                [ienc setFragmentTexture:out_c atIndex:0];
+                                [ienc setFragmentTexture:iscaled ?: out_c atIndex:0];
                                 [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                                 if (a->overlay && overlay_pipeline) {
                                     [ienc setRenderPipelineState:overlay_pipeline];
