@@ -1034,6 +1034,19 @@ pub(crate) fn f16_host() -> bool {
     })
 }
 
+/// Explicit opt-in for verified Metal Shader Converter / GPU pairs. A DXIL
+/// half cast is distinct from the legacy, potentially truncating conversion.
+pub(crate) fn native_f16_rne() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("WINMAC_METAL_F16_RNE").is_ok_and(|v| v == "1");
+        if on {
+            tracing::info!("WINMAC_METAL_F16_RNE=1: native half narrowing for nearest-even results");
+        }
+        on
+    })
+}
+
 /// Whether quad
 /// permutations in pixel and mesh programs that swap lanes across X, Y or
 /// the diagonal, read one lane or none are one quad operation instead of

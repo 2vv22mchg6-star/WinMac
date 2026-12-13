@@ -423,6 +423,14 @@ pub(crate) fn translation_build(options: winmac_shader::emit::Options) -> &'stat
     } else {
         key
     };
+    let key = if options.native_f16_rne {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"native f16 rne v1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And typed accesses adding their view's gap (`WINMAC_METAL_TYPED_FOLD=1`);
     // off, nothing.
     let key = if options.typed_gap {
@@ -713,6 +721,7 @@ pub(crate) fn runtime_options() -> winmac_shader::emit::Options {
         halves_across: crate::mac_switches::across(),
         wide_loads: crate::mac_switches::wide_loads(),
         f16_host: crate::mac_switches::f16_host(),
+        native_f16_rne: crate::metal::on() && crate::mac_switches::native_f16_rne(),
         typed_gap: crate::mac_switches::typed_gap(),
         quad_swap: crate::mac_switches::quad_swap(),
         bvh_miss: crate::mac_switches::bvh_miss(),
@@ -1478,6 +1487,16 @@ mod tests {
         let wide = winmac_shader::emit::Options { wide_loads: true, ..off };
         assert_ne!(translation_build(wide), translation_build(winmac_shader::emit::Options { f16_host: true, ..wide }));
         assert_eq!(translation_build(off), translation_build(winmac_shader::emit::Options { f16_host: false, ..off }));
+    }
+
+    #[test]
+    fn native_half_has_its_own_translation_key() {
+        use winmac_shader::emit::Options;
+        let off = Options::default();
+        let native = Options { native_f16_rne: true, ..off };
+        let legacy = Options { f16_host: true, ..off };
+        assert_ne!(translation_build(native), translation_build(off));
+        assert_ne!(translation_build(native), translation_build(legacy));
     }
 
     /// Typed accesses adding their view's gap (`Options::typed_gap`) change
