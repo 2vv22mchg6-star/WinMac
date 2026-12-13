@@ -27,32 +27,54 @@ func texture(_ f: MTLPixelFormat) -> MTLTexture {
 let textures = [texture(.r32Float), texture(.rg32Float), texture(.r32Float), texture(.rg32Float)]
 let region = MTLRegionMake2D(0, 0, 4, 4)
 let p = try d.makeComputePipelineState(function: library.makeFunction(name: "fg_snap_r32f_mv")!)
+func snapshot(_ depth: [Float], _ mv: [Float], _ rev: UInt32, _ mode: UInt32, group: Int = 4) -> [Float] {
+  textures[0].replace(region: region, mipmapLevel: 0, withBytes: depth, bytesPerRow: 16)
+  textures[1].replace(region: region, mipmapLevel: 0, withBytes: mv, bytesPerRow: 32)
+  let cb = q.makeCommandBuffer()!
+  let enc = cb.makeComputeCommandEncoder()!
+  enc.setComputePipelineState(p)
+  for (i, t) in textures.enumerated() { enc.setTexture(t, index: i) }
+  let args: [UInt32] = [4, 4, Float(1).bitPattern, Float(1).bitPattern, rev, mode]
+  enc.setBytes(args, length: 24, index: 0)
+  enc.dispatchThreads(MTLSizeMake(4, 4, 1), threadsPerThreadgroup: MTLSizeMake(group, group, 1))
+  enc.endEncoding()
+  cb.commit()
+  cb.waitUntilCompleted()
+  precondition(cb.status == .completed)
+  var out = [Float](repeating: 0, count: 32)
+  textures[3].getBytes(&out, bytesPerRow: 32, from: region, mipmapLevel: 0)
+  return out
+}
+
 for rev: UInt32 in [0, 1] {
   var depth = [Float](repeating: 0.5, count: 16)
   depth[10] = rev == 1 ? 0.9 : 0.1
   var mv = [Float](repeating: 1, count: 32)
   mv[20] = 3
   mv[24] = -10000
-  textures[0].replace(region: region, mipmapLevel: 0, withBytes: depth, bytesPerRow: 16)
-  textures[1].replace(region: region, mipmapLevel: 0, withBytes: mv, bytesPerRow: 32)
   for mode: UInt32 in [0, 1, 2] {
-    let cb = q.makeCommandBuffer()!
-    let enc = cb.makeComputeCommandEncoder()!
-    enc.setComputePipelineState(p)
-    for (i, t) in textures.enumerated() { enc.setTexture(t, index: i) }
-    let args: [UInt32] = [4, 4, Float(1).bitPattern, Float(1).bitPattern, rev, mode]
-    enc.setBytes(args, length: 24, index: 0)
-    enc.dispatchThreads(MTLSizeMake(4, 4, 1), threadsPerThreadgroup: MTLSizeMake(4, 4, 1))
-    enc.endEncoding()
-    cb.commit()
-    cb.waitUntilCompleted()
-    precondition(cb.status == .completed)
-    var out = [Float](repeating: 0, count: 32)
-    textures[3].getBytes(&out, bytesPerRow: 32, from: region, mipmapLevel: 0)
+    let out = snapshot(depth, mv, rev, mode)
     print(rev, mode, out[24], out[30])
     precondition(out[24] == (mode == 0 ? -10000 : 3))
     precondition(out[30] == (mode == 1 ? 3 : 1))
   }
+
+  // The nearest pixel has invalid motion. The next two depths tie, so the
+  // first valid vector in scan order must win for both search orders.
+  var patch = [Float](repeating: -10000, count: 32)
+  depth[0] = rev == 1 ? 1 : 0
+  depth[11] = depth[10]
+  patch[20] = 2
+  patch[21] = 0
+  patch[22] = 3
+  patch[23] = 0
+  // A 2x2 group at the origin is entirely invalid. A 4x4 group is mixed.
+  let mixed = snapshot(depth, patch, rev, 2)
+  let solid = snapshot(depth, patch, rev, 2, group: 2)
+  precondition(mixed == solid && mixed[0] == 2 && mixed[22] == 3)
+  patch[20] = -10000
+  patch[22] = -10000
+  precondition(snapshot(depth, patch, rev, 2).allSatisfy { $0 == 0 })
 }
 
 // Decode the same C string literals as the bridge build.
