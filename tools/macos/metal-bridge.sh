@@ -176,7 +176,8 @@ static _Atomic u64 *completion_word;
 // WINMAC_METAL_CPU_TIMES=1: GPU busy time and the idle gaps between one command buffer's end and the next one's start.
 static os_unfair_lock gap_lock = OS_UNFAIR_LOCK_INIT;
 static double gap_last_end;
-static _Atomic u64 gap_busy_ns, gap_idle_ns, gap_big_ns, gap_big_n, gap_cbs;
+static _Atomic u64 gap_busy_ns, gap_idle_ns, gap_big_ns, gap_big_n, gap_cbs, gap_late_ns;
+static _Atomic u64 scratch_skips, scratch_saved;
 // Barriers the title asked for inside compute encoders: sent / left out (WINMAC_METAL_SERIAL_NO_BARRIER), and dispatches.
 static _Atomic u64 bar_sent, bar_skipped, disp_n;
 // Barriers the bridge sent of itself at a change of pipeline (WINMAC_METAL_SERIAL_COMPUTE=pipeline or direct).
@@ -279,11 +280,43 @@ static void say_memory(const char *when)
 
 // WINMAC_METAL_CPU_TIMES=1: time spent waiting for the residency lock and adding in make_resident, and committing the set in submit.
 static _Atomic u64 rs_ns[4], rs_n[4];
-static int rs_on(void)
+static int ct_on(void)
 {
-    static int on = -1;
-    if (on < 0) on = getenv("WINMAC_METAL_CPU_TIMES") != NULL;
+    static dispatch_once_t once;
+    static int on;
+    dispatch_once(&once, ^{ on = getenv("WINMAC_METAL_CPU_TIMES") != NULL; });
     return on;
+}
+
+// Include MetalFX, pre-upscale work, explicit drains and presentation in the
+// same queue timeline as the last buffer of each submission. Only the part
+// before the next commit is a candidate for earlier CPU submission.
+static void commit_timed(id<MTLCommandBuffer> cb)
+{
+    if (ct_on()) {
+        double commit = tl_now();
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            if (done.status != MTLCommandBufferStatusCompleted) return;
+            double start = done.GPUStartTime, end = done.GPUEndTime;
+            if (!(start > 0 && end > start)) return;
+            os_unfair_lock_lock(&gap_lock);
+            double prev = gap_last_end;
+            if (end > prev) gap_last_end = end;
+            os_unfair_lock_unlock(&gap_lock);
+            double gap = start - prev;
+            if (end > prev) atomic_fetch_add(&gap_busy_ns, (u64)((end - fmax(start, prev)) * 1e9));
+            atomic_fetch_add(&gap_cbs, 1);
+            if (prev > 0 && gap > 0 && gap < 1.0) {
+                atomic_fetch_add(&gap_idle_ns, (u64)(gap * 1e9));
+                if (commit > prev) atomic_fetch_add(&gap_late_ns, (u64)((fmin(commit, start) - prev) * 1e9));
+                if (gap > 0.001) {
+                    atomic_fetch_add(&gap_big_ns, (u64)(gap * 1e9));
+                    atomic_fetch_add(&gap_big_n, 1);
+                }
+            }
+        }];
+    }
+    [cb commit];
 }
 // WINMAC_METAL_ASYNC_RESIDENCY=1: new allocations are committed to the residency set by a background thread about 2 ms after
 // they were added (several adds share one commit), so submit usually finds the set committed. A commit costs per added
@@ -448,7 +481,7 @@ static void *res_worker(void *arg)
             os_unfair_lock_lock(&residency_lock);
             drain_pending_residency();
             if (residency_dirty) {
-                u64 rc0 = rs_on() ? now_ns() : 0;
+                u64 rc0 = ct_on() ? now_ns() : 0;
                 u64 began = commit_begin();
                 [residency commit];
                 if (keep_ms() || detach_on()) keep_resident();
@@ -480,7 +513,7 @@ static void res_kick(void)
 }
 static void make_resident(id<MTLAllocation> allocation)
 {
-    u64 t0 = rs_on() ? now_ns() : 0;
+    u64 t0 = ct_on() ? now_ns() : 0;
     if (res_queue_on()) {
         os_unfair_lock_lock(&pend_lock);
         u64 t1 = t0 ? now_ns() : 0;
@@ -2429,7 +2462,7 @@ static NTSTATUS present(void *p)
                                     }
                                 }];
                                 [cb_interp presentDrawable:drawable_interp];
-                                [cb_interp commit];
+                                commit_timed(cb_interp);
                                 fg_note_shown();
 
                                 // Swap fg_prev_color <-> fg_curr_color for O(1) history handoff
@@ -2535,7 +2568,7 @@ static NTSTATUS present(void *p)
         // With a frame made in between, the real one follows it by half a frame's time.
         if (fg_paced_real) [commands presentDrawable:drawable afterMinimumDuration:fg_pace_dt];
         else [commands presentDrawable:drawable];
-        [commands commit];
+        commit_timed(commands);
         if (lv_frame) cap_present(lv_next - 1);
         pthread_mutex_unlock(&submit_lock);
         a->width = target.width;
@@ -2602,8 +2635,7 @@ static NTSTATUS wrap(void *p)
     struct wrap_args *a = p;
     int deferred = a->ok == 2;
     a->ok = 0;
-    static int split_on = -1;
-    if (split_on < 0) split_on = getenv("WINMAC_METAL_CPU_TIMES") != NULL;
+    const int split_on = ct_on();
     u64 wt0 = split_on ? now_ns() : 0, wt1 = 0, wt2 = 0;
     @autoreleasepool {
         lift_readonly(a->va, a->len);
@@ -4491,6 +4523,20 @@ struct clamp_job {
 };
 _Static_assert(sizeof(struct clamp_job) == 48, "clamp_job must match MSL ClampJob (48 bytes)");
 
+// Keep the sizing pass and the encoder on the same direct path. The input
+// starts at the first operand after the K_INDIRECT header.
+static inline int direct_dispatch(const u64 *o, int mode)
+{
+    return mode > 0 && o[0] == 2 && o[1] && o[4] == 1 && !o[5];
+}
+
+static inline u64 clamp_bytes(const u64 *o, int mode)
+{
+    if (direct_dispatch(o, mode)) return 0;
+    u64 stride = o[0] >= 4 ? 32 : 20;
+    return ((o[4] * stride + 15) & ~15ull) + sizeof(struct clamp_job);
+}
+
 // Dispatches `n_jobs` clamp_job entries written at `scratch + jobs_off`.
 static void dispatch_clamp_batch(id<MTLComputeCommandEncoder> compute, id<MTLBuffer> scratch, u64 jobs_off, u64 n_jobs)
 {
@@ -5085,6 +5131,7 @@ static NTSTATUS submit(void *p)
         u64 cur_rpipe = 0, cur_rdstate = ~0ull, cur_rh[4][2] = {{0}};
         u64 cur_raster[7] = {0}, cur_blend[2] = {0}, cur_sref[2] = {0};
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
+        const int profile_cpu = ct_on();
         int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0;
         int compute_conc = 0, want_conc = 0;
         // Serial compute encoders match D3DMetal (`[commands computeCommandEncoder]`)
@@ -5138,7 +5185,7 @@ static NTSTATUS submit(void *p)
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; }
 #define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
 #define COMPUTE if (compute && compute_conc != want_conc) { END_COMPUTE } \
-        if (!compute) { END_BLIT END_RENDER compute_conc = want_conc; atomic_fetch_add(&enc_compute, 1); \
+        if (!compute) { END_BLIT END_RENDER compute_conc = want_conc; if (profile_cpu) atomic_fetch_add(&enc_compute, 1); \
             if (gt_sb && gt_n < GT_MAX) { \
                 MTLComputePassDescriptor *cpd = [MTLComputePassDescriptor computePassDescriptor]; \
                 cpd.dispatchType = (serial_compute == 1 && !want_conc) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent; \
@@ -5154,7 +5201,7 @@ static NTSTATUS submit(void *p)
             ENC_LABEL(compute, 'C') \
             [compute waitForFence:fence]; }
 #define BLIT if (!blit) { END_COMPUTE END_RENDER \
-            blit = [commands blitCommandEncoder]; atomic_fetch_add(&enc_blit, 1); \
+            blit = [commands blitCommandEncoder]; if (profile_cpu) atomic_fetch_add(&enc_blit, 1); \
             ENC_LABEL(blit, 'B') \
             [blit waitForFence:fence]; }
 #define END_ACCEL if (accel) { [accel updateFence:fence]; [accel endEncoding]; accel = nil; gt_cur = NULL; }
@@ -5213,26 +5260,30 @@ static NTSTATUS submit(void *p)
                     atomic_fetch_add(gpu_word, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9)); \
             }]; \
             atomic_fetch_add(&cb_inflight, 1); atomic_store(&cb_last_commit_ns, now_ns()); \
-            [_pre_cb commit]; \
+            commit_timed(_pre_cb); \
             commands = [queue commandBufferWithUnretainedReferences]; \
         } while (0)
         // Indirect commands + TLAB arguments: pre-size pooled scratch and TLAB
         // shared buffers in one pass so dispatches/draws use `setBufferOffset:`
         // instead of per-call `setBytes:`.
-        u64 indirect = 0, scratch_bytes = 16, tlab_bytes = 0;
+        u64 indirect = 0, scratch_bytes = 16, tlab_bytes = 0, direct_count = 0;
+        int has_indirect_draws = 0;
         u64 rect_expands = 0, rect_scratch_bytes = 0;
         u64 rt_scratch_bytes = 0, rt_scratch_one = 0, *rt_scratch_serial_slot = NULL;
         for (u64 i = 0; i < a->words;) {
             u64 h = w[i], k = h & 0xffff, l = (h >> 16) & 0xffff;
-            if (l == 0) break;
+            if (!l || l > a->words - i) break;
             if (k == K_DISPATCH && l == 12) {
                 tlab_bytes += (w[i + 5] + 15) & ~15ull;
             } else if (k == K_ARGS && l == 6) {
                 tlab_bytes += (w[i + 3] + 15) & ~15ull;
             } else if (k == K_INDIRECT && l == 17) {
                 indirect++;
-                u64 rec_bytes = w[i + 1] >= 4 ? 32 : 20;
-                scratch_bytes += ((w[i + 5] * rec_bytes + 15) & ~15ull) + sizeof(struct clamp_job);
+                // Preserve ordinal slots for mixed streams, including direct dispatches.
+                u64 bytes = clamp_bytes(w + i + 1, direct_ind_c);
+                scratch_bytes += bytes;
+                direct_count += bytes == 0;
+                has_indirect_draws |= w[i + 1] != 2;
                 if (w[i + 1] == 2) tlab_bytes += (w[i + 13] + 15) & ~15ull;
             } else if (k == K_EXPAND_RECTS_INDIRECT && l >= 9) {
                 rect_expands++;
@@ -5270,8 +5321,13 @@ static NTSTATUS submit(void *p)
         id<MTLBuffer> scratch = nil;
         int scratch_slot = -1;
         u64 *clamped_at = NULL, scratch_used = 16, indirect_seen = 0;
-        u64 done_serial = (indirect || tlab_bytes) ? event.signaledValue : 0;
-        if (indirect) {
+        int need_scratch = indirect != direct_count;
+        if (profile_cpu && direct_count) {
+            atomic_fetch_add(&scratch_saved, direct_count * (32 + sizeof(struct clamp_job)));
+            if (!need_scratch) atomic_fetch_add(&scratch_skips, 1);
+        }
+        u64 done_serial = (need_scratch || tlab_bytes) ? event.signaledValue : 0;
+        if (need_scratch) {
             for (int i = 0; i < 32; i++) {
                 if (scratch_buf[i] && scratch_serial[i] <= done_serial && scratch_buf[i].length >= scratch_bytes) {
                     scratch = scratch_buf[i];
@@ -5330,14 +5386,16 @@ static NTSTATUS submit(void *p)
         }
         u64 at = 0;
         int ok = 1;
-        u64 cur_begin[52], prev_begin[52];
-        int have_cur = 0, adj = 0, adj_bar = 0;
+        // The stream remains immutable until submit returns. Diagnostics can
+        // refer to pass headers directly without copying 52 words twice.
+        const u64 *cur_begin = NULL, *prev_begin = NULL;
+        int adj = 0, adj_bar = 0;
         while (at < a->words) {
             u64 header = w[at];
             u64 kind = header & 0xffff, len = (header >> 16) & 0xffff;
             if (len == 0 || at + len > a->words) { ok = 0; break; }
             const u64 *o = w + at + 1;
-            if (kind != K_PASS && kind != K_END_PASS) {
+            if (profile_cpu && kind != K_PASS && kind != K_END_PASS) {
                 if (adj && kind == K_BARRIER) { if (!adj_bar) atomic_fetch_add(&bp_bar, 1); adj_bar = 1; }
                 else { adj = 0; adj_bar = 0; }
             }
@@ -5353,12 +5411,12 @@ static NTSTATUS submit(void *p)
                 u64 off = ~0ull;
                 if (o[0] == 2) {
                     COMPUTE
-                    int direct = direct_ind_c > 0 && o[5] == 0 && records == 1 && o[1];
+                    int direct = direct_dispatch(o, direct_ind_c);
                     if (direct) {
                         if (direct_ind_c == 2 && compute_wrote_since_enc && (ind_c_saw_barrier || (cur_cpipe && cur_cpipe != o[8]))) {
                             END_COMPUTE
                             COMPUTE
-                            atomic_fetch_add(&ind_direct_splits, 1);
+                            if (profile_cpu) atomic_fetch_add(&ind_direct_splits, 1);
                         }
                         off = 0;
                     } else if (clamped_at && clamped_at[k]) {
@@ -5371,7 +5429,7 @@ static NTSTATUS submit(void *p)
                             if (sl == 0) break;
                             if (skind == K_INDIRECT && sl == 17 && w[si + 1] == 2) {
                                 // One the direct path takes needs no clamped copy.
-                                int sdirect = direct_ind_c > 0 && w[si + 6] == 0 && w[si + 5] == 1;
+                                int sdirect = direct_dispatch(w + si + 1, direct_ind_c);
                                 if (!clamped_at[sk] && w[si + 5] && w[si + 2] && !sdirect) n_jobs++;
                                 sk++;
                             } else if (skind != K_DISPATCH) {
@@ -5389,7 +5447,7 @@ static NTSTATUS submit(void *p)
                                 if (sl == 0) break;
                                 if (skind == K_INDIRECT && sl == 17 && w[si + 1] == 2) {
                                     const u64 *co = w + si + 1;
-                                    int sdirect = direct_ind_c > 0 && co[5] == 0 && co[4] == 1;
+                                    int sdirect = direct_dispatch(co, direct_ind_c);
                                     if (!clamped_at[sk] && co[4] && co[1] && !sdirect) {
                                         u64 out_off = scratch_used;
                                         scratch_used += (co[4] * 20 + 15) & ~15ull;
@@ -5420,7 +5478,7 @@ static NTSTATUS submit(void *p)
                                 compute_dirty = 0;
                             }
                             dispatch_clamp_batch(compute, scratch, jobs_off, ji);
-                            atomic_fetch_add(&ind_clamp_batches, 1);
+                            if (profile_cpu) atomic_fetch_add(&ind_clamp_batches, 1);
                             // End and restart the compute encoder so the indirect command
                             // processor waits on the MTLFence before reading clamped args
                             // from `scratch` (`MTLBarrierScopeBuffers` only orders shader
@@ -5431,7 +5489,7 @@ static NTSTATUS submit(void *p)
                         off = clamped_at[k] ? clamped_at[k] : ~0ull;
                     }
                     if (off == ~0ull) break;
-                    atomic_fetch_add(direct ? &ind_direct : &ind_clamped, 1);
+                    if (profile_cpu) atomic_fetch_add(direct ? &ind_direct : &ind_clamped, 1);
                     // An indirect dispatch is counted for the GPU times as a dispatch is (its groups are the GPU's to know:
                     // shown as 0x0x0), and with WINMAC_METAL_GPU_TIMES at 2 or more its program has an encoder of its own.
                     // Uncounted, its time went to whichever dispatch came next in its encoder: an indirect dispatch of 3
@@ -5448,7 +5506,7 @@ static NTSTATUS submit(void *p)
                     }
                     if (compute_dirty && serial_compute == 2 && cur_cpipe && cur_cpipe != o[8]) {
                         [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-                        atomic_fetch_add(&bar_auto, 1);
+                        if (profile_cpu) atomic_fetch_add(&bar_auto, 1);
                         compute_dirty = 0;
                     }
                     if (cur_cpipe != o[8]) { [compute setComputePipelineState:OBJ(o[8])]; cur_cpipe = o[8]; }
@@ -5515,7 +5573,7 @@ static NTSTATUS submit(void *p)
             }
             case K_DISPATCH:
                 if (len != 12) { ok = 0; break; }
-                atomic_fetch_add(&disp_n, 1);
+                if (profile_cpu) atomic_fetch_add(&disp_n, 1);
                 FP_COUNT(o[0]);
                 want_conc = serial_compute == 1 && conc_n && conc_pipe(o[0]);
                 // WINMAC_METAL_CONCURRENT_RUN=<n>: a run of n or more dispatches (with barriers between, which are kept) that
@@ -5545,7 +5603,7 @@ static NTSTATUS submit(void *p)
                 want_conc = 0;
                 if (compute_dirty && serial_compute >= 2 && cur_cpipe && cur_cpipe != o[0]) {
                     [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-                    atomic_fetch_add(&bar_auto, 1);
+                    if (profile_cpu) atomic_fetch_add(&bar_auto, 1);
                     compute_dirty = 0;
                 }
                 if (gt_cur && gt_cur->kind == 0 && compute) {
@@ -5583,10 +5641,11 @@ static NTSTATUS submit(void *p)
                     // encoder, for WINMAC_METAL_CONCURRENT_PIPES, keeps it).
                     static int no_bar = -1;
                     if (no_bar < 0) { const char *e = getenv("WINMAC_METAL_SERIAL_NO_BARRIER"); no_bar = e && strcmp(e, "0") != 0; }
-                    if (no_bar && serial_compute == 1 && !compute_conc) atomic_fetch_add(&bar_skipped, 1);
-                    else {
+                    if (no_bar && serial_compute == 1 && !compute_conc) {
+                        if (profile_cpu) atomic_fetch_add(&bar_skipped, 1);
+                    } else {
                         [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-                        atomic_fetch_add(&bar_sent, 1);
+                        if (profile_cpu) atomic_fetch_add(&bar_sent, 1);
                     }
                     compute_dirty = 0;
                 }
@@ -5850,7 +5909,7 @@ static NTSTATUS submit(void *p)
                                 }
                             }];
                             atomic_fetch_add(&cb_inflight, 1);
-                            [mfx_cb commit];
+                            commit_timed(mfx_cb);
                             // Copy / sharpen / RGB9E5-pack MetalFX output into the title's destination texture.
                             id<MTLComputePipelineState> fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
                             if (fp) {
@@ -5996,7 +6055,7 @@ static NTSTATUS submit(void *p)
                                 }
                             }];
                             atomic_fetch_add(&cb_inflight, 1);
-                            [mfx_cb commit];
+                            commit_timed(mfx_cb);
                             id<MTLComputePipelineState> fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
                             if (fp) {
                                 struct mfx_finish_args fa = { out_w, out_h, use_sharp, 0.0f };
@@ -6035,7 +6094,7 @@ static NTSTATUS submit(void *p)
                 break;
             }
             case K_COPY:
-                atomic_fetch_add(&cmd_copy, 1);
+                if (profile_cpu) atomic_fetch_add(&cmd_copy, 1);
                 if (len != 6) { ok = 0; break; }
                 FP_COUNT(o[2] | 1);
                 BLIT
@@ -6043,7 +6102,7 @@ static NTSTATUS submit(void *p)
                 [blit copyFromBuffer:OBJ(o[0]) sourceOffset:o[1] toBuffer:OBJ(o[2]) destinationOffset:o[3] size:o[4]];
                 break;
             case K_FILL:
-                atomic_fetch_add(&cmd_fill, 1);
+                if (profile_cpu) atomic_fetch_add(&cmd_fill, 1);
                 if (len != 5) { ok = 0; break; }
                 FP_COUNT(o[0] | 2);
                 BLIT
@@ -6051,7 +6110,7 @@ static NTSTATUS submit(void *p)
                 [blit fillBuffer:OBJ(o[0]) range:NSMakeRange(o[1], o[2]) value:(uint8_t)o[3]];
                 break;
             case K_PASS: {
-                if (len >= 53) {
+                if (profile_cpu && len >= 53) {
                     atomic_fetch_add(&bp_passes, 1);
                     if (adj) {
                         if (!adj_bar) atomic_fetch_add(&bp_pairs, 1);
@@ -6067,7 +6126,7 @@ static NTSTATUS submit(void *p)
                         if (same && !adj_bar) { atomic_fetch_add(&bp_same, 1); if (!clear) atomic_fetch_add(&bp_merge, 1); }
                         if (same && adj_bar) { atomic_fetch_add(&bp_bar_same, 1); if (!clear) atomic_fetch_add(&bp_bar_merge, 1); }
                     }
-                    memcpy(cur_begin, o, 52 * sizeof(u64)); have_cur = 1; adj = 0; adj_bar = 0;
+                    cur_begin = o; adj = 0; adj_bar = 0;
                 }
                 if (len != 53) { ok = 0; break; }
                 // WINMAC_METAL_GPU_TIMES=3: what the first passes on targets 3000 texels wide or more are made of.
@@ -6092,7 +6151,7 @@ static NTSTATUS submit(void *p)
                 END_BLIT
                 END_RENDER
                 // The pass's indirect draws, clamped in one batched compute dispatch before it starts.
-                if (clamped_at && scratch) {
+                if (has_indirect_draws && clamped_at && scratch) {
                     u64 n_jobs = 0;
                     for (u64 i = at + len; i < a->words;) {
                         u64 h = w[i], l = (h >> 16) & 0xffff;
@@ -6290,7 +6349,7 @@ static NTSTATUS submit(void *p)
                 break;
             }
             case K_END_PASS:
-                if (have_cur) { memcpy(prev_begin, cur_begin, sizeof prev_begin); adj = 1; }
+                if (cur_begin) { prev_begin = cur_begin; adj = 1; }
                 END_RENDER
                 break;
             case K_RENDER_PIPELINE:
@@ -6418,7 +6477,7 @@ static NTSTATUS submit(void *p)
                                 instanceCount:o[5] baseVertex:(NSInteger)o[6] baseInstance:o[7]];
                 break;
             case K_UPLOAD:
-                atomic_fetch_add(&cmd_upload, 1);
+                if (profile_cpu) atomic_fetch_add(&cmd_upload, 1);
                 if (len != 14) { ok = 0; break; }
                 FP_COUNT(o[4] | 3);
                 BLIT
@@ -6430,7 +6489,7 @@ static NTSTATUS submit(void *p)
                              options:depth_plane_option(OBJ(o[4]))];
                 break;
             case K_COPY_TEXTURE:
-                atomic_fetch_add(&cmd_copytex, 1);
+                if (profile_cpu) atomic_fetch_add(&cmd_copytex, 1);
                 if (len != 16) { ok = 0; break; }
                 FP_COUNT(o[9] | 4);
                 BLIT
@@ -6440,7 +6499,7 @@ static NTSTATUS submit(void *p)
                      destinationLevel:o[11] destinationOrigin:MTLOriginMake(o[12], o[13], o[14])];
                 break;
             case K_DOWNLOAD:
-                atomic_fetch_add(&cmd_download, 1);
+                if (profile_cpu) atomic_fetch_add(&cmd_download, 1);
                 if (len != 14) { ok = 0; break; }
                 FP_COUNT(o[0] | 5);
                 BLIT
@@ -6600,7 +6659,7 @@ static NTSTATUS submit(void *p)
                 break;
             }
             case K_CLEAR_UAV: {
-                atomic_fetch_add(&cmd_clearuav, 1);
+                if (profile_cpu) atomic_fetch_add(&cmd_clearuav, 1);
                 if (len != 8) { ok = 0; break; }
                 FP_COUNT(o[1] | 6);
                 u64 mode = o[0];
@@ -6834,7 +6893,7 @@ static NTSTATUS submit(void *p)
         os_unfair_lock_lock(&residency_lock);
         drain_pending_residency();
         if (residency_dirty) {
-            u64 rc0 = rs_on() ? now_ns() : 0;
+            u64 rc0 = ct_on() ? now_ns() : 0;
             u64 began = commit_begin();
             [residency commit];
             if (keep_ms() || detach_on()) keep_resident();
@@ -6891,24 +6950,12 @@ static NTSTATUS submit(void *p)
                 else if (hdl - tl_last_dump > 60.0) { if (tl_last_dump > 0 && tl_head >= 40) tl_dump(); tl_last_dump = hdl; }
                 os_unfair_lock_unlock(&tl_lock);
             }
-            if (getenv("WINMAC_METAL_CPU_TIMES") && done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime) {
-                os_unfair_lock_lock(&gap_lock);
-                double gap = gap_last_end > 0 ? done.GPUStartTime - gap_last_end : 0;
-                if (done.GPUEndTime > gap_last_end) gap_last_end = done.GPUEndTime;
-                os_unfair_lock_unlock(&gap_lock);
-                atomic_fetch_add(&gap_busy_ns, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9));
-                atomic_fetch_add(&gap_cbs, 1);
-                if (gap > 0 && gap < 1.0) {
-                    atomic_fetch_add(&gap_idle_ns, (u64)(gap * 1e9));
-                    if (gap > 0.001) { atomic_fetch_add(&gap_big_ns, (u64)(gap * 1e9)); atomic_fetch_add(&gap_big_n, 1); }
-                }
-            }
             if (!completion_word) return;
             u64 seen = atomic_load(completion_word);
             while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
         }];
         atomic_fetch_add(&cb_inflight, 1); atomic_store(&cb_last_commit_ns, now_ns());
-        [commands commit];
+        commit_timed(commands);
         pthread_mutex_unlock(&submit_lock);
         a->serial = serial;
         a->ok = 1;
@@ -7394,12 +7441,6 @@ static NTSTATUS make_buffer(void *p)
 static const char *const ct_names[CT_N] = { "init", "nop", "layer", "present", "wrap", "release", "pipeline", "submit", "wait", "texture", "sampler",
     "tex_region", "graphics", "depth", "view", "buffer_view", "buffer", "resident", "panel" };
 static _Atomic u64 ct_ns[CT_N], ct_calls[CT_N], ct_last;
-static int ct_on(void)
-{
-    static int on = -1;
-    if (on < 0) on = getenv("WINMAC_METAL_CPU_TIMES") != NULL;
-    return on;
-}
 static void ct_note(int i, u64 ns)
 {
     atomic_fetch_add(&ct_ns[i], ns);
@@ -7432,6 +7473,8 @@ static void ct_note(int i, u64 ns)
     n += snprintf(line + n, sizeof line - n, " | gpu busy %llu ms idle %llu ms (gaps>1ms %llu ms/%llu) in %llu CBs",
                   atomic_exchange(&gap_busy_ns, 0) / 1000000, atomic_exchange(&gap_idle_ns, 0) / 1000000,
                   atomic_exchange(&gap_big_ns, 0) / 1000000, atomic_exchange(&gap_big_n, 0), atomic_exchange(&gap_cbs, 0));
+    snprintf(line + n, sizeof line - n, " (before commit %llu ms) | indirect scratch skipped %llu submits, %llu KiB avoided",
+             atomic_exchange(&gap_late_ns, 0) / 1000000, atomic_exchange(&scratch_skips, 0), atomic_exchange(&scratch_saved, 0) / 1024);
     fprintf(stderr, "%s\n", line);
 }
 // WINMAC_METAL_COMMIT_LOG=1 (with WINMAC_METAL_HITCH_MS): a line for each call of 5 ms or more but the wait for a
