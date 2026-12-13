@@ -952,6 +952,7 @@ struct fps_hud_uniform {
     float bar_frac, bar_w;
     uint8_t chars[128];
 };
+static id<MTLRenderPipelineState> fg_guard_pipeline;
 static NSString *const PRESENT_SOURCE = @
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
@@ -968,6 +969,24 @@ static NSString *const PRESENT_SOURCE = @
     "fragment float4 present_linear_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
     "    return float4(plane.sample(s, v.uv).rgb, 1);\n"
+    "}\n"
+    "fragment float4 fg_guard_fragment(V v [[stage_in]], texture2d<float> mid [[texture(0)]],\n"
+    "    texture2d<float> prev [[texture(1)]], texture2d<float> curr [[texture(2)]],\n"
+    "    constant uint &linear [[buffer(0)]]) {\n"
+    "    constexpr sampler bilinear(filter::linear, address::clamp_to_edge);\n"
+    "    constexpr sampler point(filter::nearest, address::clamp_to_edge);\n"
+    "    float3 m = linear ? mid.sample(bilinear, v.uv).rgb : mid.sample(point, v.uv).rgb;\n"
+    "    float3 a = linear ? prev.sample(bilinear, v.uv).rgb : prev.sample(point, v.uv).rgb;\n"
+    "    float3 b = linear ? curr.sample(bilinear, v.uv).rgb : curr.sample(point, v.uv).rgb;\n"
+    "    float3 center = (a + b) * 0.5f;\n"
+    "    float3 luma = float3(0.2126f, 0.7152f, 0.0722f);\n"
+    "    float change = dot(abs(a - b), luma);\n"
+    "    float error = dot(m - center, luma);\n"
+    "    float agree = 1.0f - smoothstep(0.065f, 0.21f, change);\n"
+    "    float reject = smoothstep(0.008f, 0.038f, abs(error) - 0.6f * change);\n"
+    "    // A bright marking can cross this pixel entirely between real frames.\n"
+    "    float highlight = smoothstep(0.81f, 0.94f, dot(m, luma)) * smoothstep(0.02f, 0.08f, error);\n"
+    "    return float4(mix(m, center, agree * reject * (1.0f - highlight)), 1);\n"
     "}\n"
     "fragment float4 overlay_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
@@ -1389,6 +1408,15 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     present_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
     d.fragmentFunction = [library newFunctionWithName:@"present_linear_fragment"];
     present_linear_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+    // Reject inconsistent intermediate colors in the existing presentation
+    // pass, before drawing the HUD. Only the guard reads both rendered frames.
+    const char *guard = getenv("WINMAC_METALFX_FG_GUARD");
+    if (guard && !strcmp(guard, "1")) {
+        d.fragmentFunction = [library newFunctionWithName:@"fg_guard_fragment"];
+        fg_guard_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+        fprintf(stderr, "winmac_metal: FG color guard %s\n",
+                fg_guard_pipeline ? "enabled" : (e.localizedDescription.UTF8String ?: "unavailable"));
+    }
     // The overlay plane over it: lerp by the overlay's alpha (composite.rs).
     d.fragmentFunction = [library newFunctionWithName:@"overlay_fragment"];
     d.colorAttachments[0].blendingEnabled = YES;
@@ -1588,9 +1616,8 @@ static int fg_clean(void)
 // Combined single-pass compute pipeline for MetalFX Frame Interpolation:
 // converts/copies active-rect depth into R32Float, inpaints non-finite and
 // out-of-screen sentinel motion vectors (e.g. -10000.0) from the closest-depth
-// valid neighbor (7x7) instead of zeroing moving objects, and applies 3x3
-// closest-depth velocity dilation so moving silhouettes and light coronas keep
-// foreground motion vectors without corrupting depth.
+// valid neighbor (7x7). Mode 2 preserves all valid motion. Mode 1 also
+// dilates foreground motion over a 3x3 neighborhood.
 static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
 {
     int idx = depth_is_r32f ? 1 : 0;
@@ -1623,6 +1650,7 @@ static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
         @"    float4 m0 = src_m.read(gid);\n"
         @"    if (a.clean == 0u) { dst_m.write(m0, gid); return; }\n"
         @"    bool bad = mv_is_bad(m0, a);\n"
+        @"    if (a.clean == 2u && !bad) { dst_m.write(m0, gid); return; }\n"
         @"    float4 best_m = bad ? float4(0.0f) : m0;\n"
         @"    float best_d = bad ? (a.depth_rev != 0u ? -1.0f : 2.0f) : d_clean;\n"
         @"    int rad = bad ? 3 : 1;\n"
@@ -1660,6 +1688,7 @@ static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
         @"    float4 m0 = src_m.read(gid);\n"
         @"    if (a.clean == 0u) { dst_m.write(m0, gid); return; }\n"
         @"    bool bad = mv_is_bad(m0, a);\n"
+        @"    if (a.clean == 2u && !bad) { dst_m.write(m0, gid); return; }\n"
         @"    float4 best_m = bad ? float4(0.0f) : m0;\n"
         @"    float best_d = bad ? (a.depth_rev != 0u ? -1.0f : 2.0f) : d_clean;\n"
         @"    int rad = bad ? 3 : 1;\n"
@@ -2324,7 +2353,8 @@ static NTSTATUS present(void *p)
                                 fg.farPlane = far_p;
                                 fg.fieldOfView = fov_d;
                                 fg.aspectRatio = (float)out_w / (float)out_h;
-                                fg.shouldResetHistory = (fg_need_reset || fg_snap_reset) ? YES : NO;
+                                BOOL reset_fg = fg_need_reset || fg_snap_reset;
+                                fg.shouldResetHistory = reset_fg;
                                 fg.depthReversed = fg_snap_depth_rev ? YES : NO;
                                 fg.fence = fence;
                                 [fg encodeToCommandBuffer:cb_interp];
@@ -2356,7 +2386,15 @@ static NTSTATUS present(void *p)
                                 id<MTLRenderCommandEncoder> ienc = [cb_interp renderCommandEncoderWithDescriptor:ipass];
                                 if (fit) set_picture_viewport(ienc, iviewport);
                                 [ienc waitForFence:fence beforeStages:MTLRenderStageFragment];
-                                [ienc setRenderPipelineState:(filter == 1 && present_linear_pipeline) ? present_linear_pipeline : pipeline];
+                                if (fg_guard_pipeline && !reset_fg) {
+                                    uint32_t linear = filter == 1;
+                                    [ienc setRenderPipelineState:fg_guard_pipeline];
+                                    [ienc setFragmentTexture:fg_prev_color atIndex:1];
+                                    [ienc setFragmentTexture:cur_c atIndex:2];
+                                    [ienc setFragmentBytes:&linear length:sizeof(linear) atIndex:0];
+                                } else {
+                                    [ienc setRenderPipelineState:(filter == 1 && present_linear_pipeline) ? present_linear_pipeline : pipeline];
+                                }
                                 [ienc setFragmentTexture:out_c atIndex:0];
                                 [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                                 if (a->overlay && overlay_pipeline) {
@@ -5622,9 +5660,15 @@ static NTSTATUS submit(void *p)
                 static float env_j_sign_x = 1.0f, env_j_sign_y = 1.0f;
                 static float env_mv_sign_x = 1.0f, env_mv_sign_y = 1.0f;
                 static float env_sharp = -1.0f;
-                static int env_auto_exp = 0;
+                static int env_auto_exp = 0, env_preserve_motion = 0;
                 if (!env_init) {
                     env_init = 1;
+                    // Mode 2 repairs invalid vectors but keeps valid road and vehicle
+                    // motion separate at depth edges. Camera handling stays unchanged.
+                    const char *pm = getenv("WINMAC_METALFX_FG_PRESERVE");
+                    env_preserve_motion = pm && strcmp(pm, "1") == 0;
+                    if (env_preserve_motion)
+                        fprintf(stderr, "winmac_metal: FG clean-up will preserve valid motion vectors\n");
                     const char *s = getenv("WINMAC_METALFX_SHARPNESS");
                     if (s && s[0]) env_sharp = strtof(s, NULL);
                     const char *ae = getenv("WINMAC_METALFX_AUTO_EXPOSURE");
@@ -5864,7 +5908,7 @@ static NTSTATUS submit(void *p)
                                     fg_mv_scale_custom ? fg_mv_sx : smv_sx,
                                     fg_mv_scale_custom ? fg_mv_sy : smv_sy,
                                     (uflags & 0x8ull) != 0 ? 1u : 0u,
-                                    fg_clean() ? 1u : 0u,
+                                    fg_clean() ? (env_preserve_motion ? 2u : 1u) : 0u,
                                 };
                                 COMPUTE
                                 if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];

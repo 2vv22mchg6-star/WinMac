@@ -205,11 +205,11 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # texture of its size stands at its memory and nothing else holds it. Without it targets from before a reset (a
   # settings change that "resets") stay beside the new ones: render-target heaps 1.76 -> 3.1 GiB at each reset. 0 turns it off.
   d WINMAC_METAL_TARGET_EVICT 1
-  # Frame interpolation gets mended motion vectors (placeholder vectors filled from the nearest-depth neighbour, moving
-  # edges widened by a pixel) and the title's own camera (near 0.15, far 10000, 38 degrees) in place of a fixed 0.1,
-  # 1000 and 60. "FG motion clean-up" in the settings menu toggles it in play. 0 turns it off. With it comes a fixed
-  # exposure of 1.0 for the temporal scaler; WINMAC_METALFX_AUTO_EXPOSURE=1 is the old behaviour.
+  # Repair invalid motion with the title's camera, keeping valid vectors at depth edges.
+  # The guard corrects outliers in generated frames when both rendered frames agree.
   d WINMAC_METALFX_FG_CLEAN 1
+  d WINMAC_METALFX_FG_PRESERVE 1
+  d WINMAC_METALFX_FG_GUARD 1
   # A block of title memory is guarded and opened under the lock of its 4 MiB stripe instead of one guard lock held across
   # calls into Wine (guard-lock waits 43.4 -> 10.7 ms a frame, 20.6 -> 22.0 fps). It changes every path that protects
   # title memory: a stale texture, a freeze or a crash in a write would be this, 0 to rule out.

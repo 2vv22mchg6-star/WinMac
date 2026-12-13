@@ -88,4 +88,13 @@ for rays in 0 compute 1 hybrid; do
     check quality RAYS="$rays" WINMAC_UPSCALER_MODE=quality
     check 62% RAYS="$rays" WINMAC_UPSCALER_MODE=62%
 done
-echo 'Lighting, render scale defaults and overrides passed'
+cat >"$dir/winmac.sh" <<'STUB'
+#!/bin/sh
+echo "$WINMAC_METALFX_FG/$WINMAC_METALFX_FG_CLEAN/$WINMAC_METALFX_FG_PRESERVE/$WINMAC_METALFX_FG_GUARD"
+STUB
+for rays in 0 compute 1 hybrid; do
+    check 1/1/1/1 RAYS="$rays"
+    check 1/1/1/0 RAYS="$rays" WINMAC_METALFX_FG_GUARD=0
+    check 1/1/0/1 RAYS="$rays" WINMAC_METALFX_FG_PRESERVE=0
+done
+echo 'Lighting, render scale and frame generation defaults and overrides passed'

@@ -180,6 +180,7 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let allowed = readme_art
         || launcher_source
         || metal_source
+        || path == "tools/macos/tests/FrameMotion.swift"
         || ALLOWED_NAMES.contains(&name)
         || ext
             .as_deref()
