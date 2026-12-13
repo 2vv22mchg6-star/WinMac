@@ -9,6 +9,7 @@ struct Option: Identifiable {
         switch id {
         case "WINMAC_CONSOLE": "Series S (default)"
         case "WINMAC_METAL_ASPECT_16_9": "Fit 16:9 (default)"
+        case "WINMAC_UPSCALER_MODE": "Balanced (58%)"
         case "WINMAC_OUTPUT": "Game default"
         case "RAYS": "Automatic"
         case "WINMAC_KEYS": "On (default)"
@@ -31,8 +32,11 @@ let quick = [
     Option("OUTPUT", "Output size", "1280x720:1280 × 720|1664x936:1664 × 936|1920x1080:1920 × 1080|2560x1440:2560 × 1440|3840x2160:3840 × 2160", "Series S normally outputs 1920 × 1080."),
     Option("RAYS", "Lighting", "0:No rays (fill)|1:Hardware rays|compute:Compute rays|hybrid:Hybrid (experimental)")
 ]
+let renderQuality = Option("UPSCALER_MODE", "Render quality",
+    "quality:Quality|" + (59...66).map { "\($0)%" }.joined(separator: "|"),
+    "Balanced (58%) is the default. Quality uses the game’s original render size.")
 let display = [
-    Option("UPSCALER_MODE", "Render quality", "quality:Quality|balanced:Balanced (58%)|" + (59...66).map { "\($0)%" }.joined(separator: "|")),
+    renderQuality,
     Option("FIDELITYFX_METALFX", "Upscaler", "temporal:MetalFX temporal|spatial:MetalFX spatial|bilinear:Bilinear|0:Game"),
     Option("METALFX_FG", "Frame generation", "1:On|0:Off", "Requires macOS 26 and MetalFX temporal."),
     Option("METALFX_FG_CLEAN", "Motion clean-up"),
@@ -78,7 +82,6 @@ struct Settings: Codable {
     var exe = ""
     var folder = ""
     var profile = ""
-    var metal = true
     var keepLog = false
     var values: [String: String] = [:]
     var extra: [String: String] = [:]
@@ -99,7 +102,7 @@ struct Settings: Codable {
         values["WINMAC_CONSOLE"] == "series-x" || !["2560x1440", "3840x2160"].contains(size)
     }
 
-    var hardwareRays: Bool { metal && values["RAYS"] == "1" }
+    var hardwareRays: Bool { values["RAYS"] == "1" }
 
     var lightingHint: String {
         switch values["RAYS"] {
@@ -119,11 +122,7 @@ struct Settings: Codable {
     }
 
     var active: [Option] {
-        var options = quick + world + inputOptions + memoryOptions
-        if !metal {
-            return options.filter { !$0.id.hasPrefix("WINMAC_METAL_") && $0.id != "RAYS" }
-        }
-        options += display
+        var options = quick + display + world + inputOptions + memoryOptions
         switch values["RAYS"] {
         case "compute": options += compute
         case "hybrid": options += hybrid
@@ -144,6 +143,7 @@ struct Settings: Codable {
         if !folder.isEmpty { result["WINMAC_GAME_DIR"] = "Z:" + folder.replacingOccurrences(of: "/", with: "\\") }
         if keepLog { result["WINMAC_METAL_HITCH_MS"] = "100" }
         result.merge(extra.filter { $0.key == "WINEMSYNC" || Self.validCustomKey($0.key) }) { _, new in new }
+        result["WINMAC_GPU"] = "metal"
         if hardwareRays {
             result["RAYS_PLUS"] = "1"
             for key in ignoredOverrides { result.removeValue(forKey: key) }
@@ -151,10 +151,7 @@ struct Settings: Codable {
         return result
     }
 
-    var arguments: [String] {
-        if metal { return ["tools/macos/repro-native.sh", exe] }
-        return ["tools/macos/play-main-mac.sh", exe, "--console", values["WINMAC_CONSOLE"] ?? "series-s"]
-    }
+    var arguments: [String] { ["tools/macos/repro-native.sh", exe] }
 
     var command: String {
         func quote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }

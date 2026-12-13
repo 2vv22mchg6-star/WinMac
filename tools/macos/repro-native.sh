@@ -1,6 +1,6 @@
 #!/bin/bash
-# Starts the title on the native Metal backend with exactly the settings the published numbers were measured with
-# (docs/REPRODUCE.md), as used on the M5 Pro 24 GB.
+# Starts the title on the native Metal backend. Use WINMAC_UPSCALER_MODE=quality
+# for the original M5 Pro measurements (docs/REPRODUCE.md).
 #   tools/macos/repro-native.sh <full path of the title's executable> [more winmac arguments]
 # Any WINMAC_* switch you set before running this wins over the values below (play-main-mac.sh sets the rest).
 set -u

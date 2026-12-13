@@ -75,7 +75,7 @@ struct SetupGuide: View {
                         if needsToolkit {
                             Divider()
                             Text("Apple Game Porting Toolkit").font(.headline)
-                            Text("Sign in on Apple’s website and download the latest Game Porting Toolkit .dmg. Leave it unopened and select it here. WinMac uses it to install D3DMetal.")
+                            Text("Sign in on Apple’s website and download the latest Game Porting Toolkit .dmg. Leave it unopened and select it here. WinMac needs its shader tools for native Metal.")
                             Link("Download from Apple ↗", destination: URL(string: "https://developer.apple.com/games/game-porting-toolkit/")!)
                             HStack {
                                 Button("Choose .dmg…") { s.choose("dmg") }
@@ -100,7 +100,7 @@ struct SetupGuide: View {
             Button("Cancel", role: .cancel) {}
             Button("Install and build") { s.setup(); showSession() }
         } message: {
-            Text("This runs setup.sh from \(root.path). Only continue if you trust this folder. Setup installs missing Homebrew packages and Rust tools, downloads and builds Wine, and installs D3DMetal from your toolkit. Allow about an hour and 15 GB for the first build. Keep WinMac open.")
+            Text("This runs setup.sh from \(root.path). Only continue if you trust this folder. Setup installs missing Homebrew packages and Rust tools, downloads and builds Wine, and installs the required toolkit components. Allow about an hour and 15 GB for the first build. Keep WinMac open.")
         }
     }
 

@@ -371,7 +371,7 @@ pub fn run(
                 .and_then(|(w, h)| winmac_loader::resolution::patch(image.base() as u64, w, h, &table).map(|()| (w, h)))
             {
                 Ok((w, h)) => println!(
-                    "resolution     on: the title's output is {w}x{h} ({}); it renders two thirds of it a side ({origin})",
+                    "resolution     on: the title's output is {w}x{h} ({}, {origin})",
                     winmac_loader::resolution::SWITCH
                 ),
                 Err(why) => println!("resolution     not applied: {why} ({origin})"),

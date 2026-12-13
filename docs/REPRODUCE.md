@@ -33,13 +33,12 @@ Other memory sizes work but were not measured: results will differ. 16 GB Macs n
    numbers mean nothing. Start it once, wait until the world is up, close it.
 5. Play, with exactly the measured settings:
    ```bash
-   tools/macos/repro-native.sh "/path/to/<title executable>.exe"
+   WINMAC_UPSCALER_MODE=quality tools/macos/repro-native.sh "/path/to/<title executable>.exe"
    ```
-   `repro-native.sh` sets the launcher's switches; `tools/macos/play-main-mac.sh` (which it calls) sets the rest. Read both
-   before comparing: every number in this repository is for those defaults unless it names a switch.
+   These measurements predate the Balanced (58%) default. Use Quality for the warm-up and timed runs to keep the original render size.
 6. Measure a timed run (5 minutes, passes the first screens by key press, stops only its own processes):
    ```bash
-   tools/macos/bench-native.sh "/path/to/<title executable>.exe" mytag 300
+   WINMAC_UPSCALER_MODE=quality tools/macos/bench-native.sh "/path/to/<title executable>.exe" mytag 300
    ```
    It prints one line, for example `min=14.6 p5=16.6 p10=22.9 med=27.1 mean=26.3 >=20:95% >=25:78% >=30:9%` (5 s windows). The log
    is `bench-logs/mytag.log`. `DETAIL=1 tools/macos/score-bench.sh bench-logs/mytag.log` shows every window.

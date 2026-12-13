@@ -29,15 +29,19 @@ final class Session: ObservableObject {
     init() {
         var saved = (try? JSONDecoder().decode(Settings.self, from: UserDefaults.standard.data(forKey: "settings") ?? Data())) ?? Settings()
         saved.migrateAspectRatio()
+        // Older launchers saved Balanced as an explicit menu choice.
+        if saved.values[renderQuality.id] == "balanced" { saved.values[renderQuality.id] = nil }
         settings = saved
     }
 
     var checks: [(String, Bool)] {
-        var list = [("WinMac source folder", "setup.sh"),
-                    ("Launch scripts", "tools/macos/repro-native.sh"),
-                    ("CrossOver Wine", "target/wine-cx/bin/wine"),
-                    ("D3DMetal", "target/wine-cx/lib/external/D3DMetal.framework")]
-        if settings.metal { list.append(("Metal bridge", "target/metal/x86_64-windows/winmac_metal.dll")) }
+        let list = [
+            ("WinMac source folder", "setup.sh"),
+            ("Launch scripts", "tools/macos/repro-native.sh"),
+            ("CrossOver Wine", "target/wine-cx/bin/wine"),
+            ("Game Porting Toolkit components", "target/wine-cx/lib/external/D3DMetal.framework"),
+            ("Native Metal bridge", "target/metal/x86_64-windows/winmac_metal.dll")
+        ]
         return list.map { ($0.0, fm.fileExists(atPath: root.appendingPathComponent($0.1).path)) }
     }
 

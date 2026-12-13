@@ -84,8 +84,7 @@ struct Launcher: View {
                         switch page {
                         case .play: play
                         case .graphics:
-                            if s.settings.metal { options(display) }
-                            else { Text("Select Native Metal on Play for MetalFX and display controls.") }
+                            options(display)
                             heading("World detail")
                             options(world)
                         case .controls:
@@ -175,28 +174,22 @@ struct Launcher: View {
                     if !s.settings.exe.isEmpty { Button("Change game") { s.choose("exe") }.buttonStyle(.plain) }
                 }.padding(.top, 6)
             }.padding(26).frame(maxWidth: .infinity, alignment: .leading).background(Skyline()).clipShape(RoundedRectangle(cornerRadius: 18))
-            if s.settings.metal && s.settings.values["WINMAC_SETTINGS_MENU"] != "0" {
+            if s.settings.values["WINMAC_SETTINGS_MENU"] != "0" {
                 Label("Press F10 (or fn + F10) in game to change quick settings.", systemImage: "keyboard")
                     .foregroundStyle(mint)
             }
             heading("Launch options")
-            Picker("Graphics backend", selection: $s.settings.metal) {
-                Text("Native Metal").tag(true)
-                Text("D3DMetal").tag(false)
-            }.pickerStyle(.segmented).labelsHidden()
-            options(s.settings.metal ? quick : Array(quick.prefix(2)))
-            if s.settings.metal {
-                switch s.settings.values["RAYS"] {
-                case "compute": options(compute)
-                case "1":
-                    Label("Replacement shaders on · 64 tracing shaders and 8 helpers", systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(mint)
-                    if s.settings.ignoredOverrides.contains(where: { s.settings.extra[$0] != nil }) {
-                        Text("Hardware rays ignores conflicting Advanced overrides for tracing and replacement shaders.").foregroundStyle(.secondary)
-                    }
-                case "hybrid": options(hybrid)
-                default: EmptyView()
+            options(quick)
+            switch s.settings.values["RAYS"] {
+            case "compute": options(compute)
+            case "1":
+                Label("Replacement shaders on · 64 tracing shaders and 8 helpers", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(mint)
+                if s.settings.ignoredOverrides.contains(where: { s.settings.extra[$0] != nil }) {
+                    Text("Hardware rays ignores conflicting Advanced overrides for tracing and replacement shaders.").foregroundStyle(.secondary)
                 }
+            case "hybrid": options(hybrid)
+            default: EmptyView()
             }
             Toggle("Keep session log in bench-logs", isOn: $s.settings.keepLog).toggleStyle(.switch)
             Text("Changes save automatically for your next start. Default uses WinMac’s scripts and saved game settings.").foregroundStyle(.secondary)
@@ -265,7 +258,7 @@ struct Launcher: View {
         let filtered = known.filter { search.isEmpty || $0.localizedCaseInsensitiveContains(search) }.sorted()
         let custom = search.uppercased()
         return Group {
-            Text("Extra switches from the launch scripts and guides. Enable a switch to send its value, including an empty value. These apply across backends.").foregroundStyle(.secondary)
+            Text("Extra switches from the launch scripts and guides. Enable a switch to send its value, including an empty value.").foregroundStyle(.secondary)
             HStack {
                 TextField("Search switches", text: $search).textFieldStyle(.roundedBorder)
                 Button("Tuning guide") { openFile("docs/tuning.md") }

@@ -32,9 +32,6 @@ struct LauncherTests {
         precondition(settings.extra[aspect] == nil && settings.values[aspect] == "0")
         precondition(settings.process(root: repo).environment?[aspect] == "0")
         precondition(settings.command.contains("WINMAC_METAL_ASPECT_16_9='0'"))
-        settings.metal = false
-        precondition(settings.environment[aspect] == nil)
-        settings.metal = true
         settings.values[aspect] = nil
         settings.extra[aspect] = "1"
         settings.migrateAspectRatio()
@@ -74,11 +71,15 @@ struct LauncherTests {
         copy.arguments = ["-c", settings.command]
         let pasted = try run(copy)
         precondition(actual == pasted)
-        settings.metal = false
-        precondition(settings.environment["RAYS"] == nil)
-        precondition(settings.environment["WINMAC_BVH_BRANCH"] == nil)
-        let other = try run(settings.process(root: repo))
-        precondition(other.contains("--console\nseries-x") && !other.contains("\n4\n"))
+        // Old preferences may still select the retired launcher backend.
+        var legacy = try JSONSerialization.jsonObject(with: JSONEncoder().encode(settings)) as! [String: Any]
+        legacy["metal"] = false
+        legacy["extra"] = ["WINMAC_GPU": "d3dmetal"]
+        let restored = try JSONDecoder().decode(Settings.self, from: JSONSerialization.data(withJSONObject: legacy))
+        precondition(restored.arguments == ["tools/macos/repro-native.sh", exe.path])
+        precondition(restored.process(root: repo).environment?["WINMAC_GPU"] == "metal")
+        precondition(restored.command.contains("WINMAC_GPU='metal'"))
+        precondition(restored.environment["RAYS"] == "compute" && restored.keepLog)
         // Exercise real shader discovery with the project sources and a stub game.
         let pack = URL(fileURLWithPath: "shaders/replace", isDirectory: true)
         try fm.createDirectory(at: repo.appendingPathComponent("shaders"), withIntermediateDirectories: true)
@@ -87,7 +88,6 @@ struct LauncherTests {
         #!/bin/bash
         printf '%s\\n' "$RAYS" "$RAYS_PLUS" "$WINMAC_METAL_RT" "$WINMAC_RAY_SKIP" "$WINMAC_SHADER_REPLACE"
         """.write(to: stub, atomically: false, encoding: .utf8)
-        settings.metal = true
         settings.values["RAYS"] = "1"
         settings.values["RAYS_PLUS"] = "0"
         settings.extra = ["WINMAC_SHADER_REPLACE": "off", "WINMAC_SHADER_REPLACE_DIR": "/missing",
@@ -118,6 +118,20 @@ struct LauncherTests {
         settings.values["RAYS"] = "compute"
         let compute = try run(settings.process(root: repo))
         precondition(compute.hasPrefix("compute\n\n\n0\n") && compute.split(separator: ",").count == 8)
+        try """
+        #!/bin/bash
+        echo "$WINMAC_UPSCALER_MODE"
+        """.write(to: stub, atomically: false, encoding: .utf8)
+        settings = Settings(exe: exe.path, folder: temp.path)
+        let launch = settings.process(root: repo)
+        launch.environment?.removeValue(forKey: renderQuality.id)
+        let mode = try run(launch)
+        precondition(mode == "balanced\n")
+        for override in ["quality", "60%"] {
+            settings.values[renderQuality.id] = override
+            let explicit = try run(settings.process(root: repo))
+            precondition(explicit == override + "\n")
+        }
         print("Launcher tests passed with \(hashes.count) hardware replacements")
     }
 }

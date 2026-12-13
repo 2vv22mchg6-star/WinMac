@@ -93,7 +93,7 @@ To quit: the game's own menu, or close the window. If it hangs:
 |---|---|
 | Backend | Native Metal (`WINMAC_GPU=metal`), Series S console profile |
 | Output size | The game's own (1920x1080 on Series S); the window fits the screen. `WINMAC_OUTPUT=1280x720` (or `1664x936`) sets another (`docs/tuning.md`); `RAYS=compute` at 1280x720 is the fastest ray-traced setup |
-| Render size | The game's own (quality, 0.667 of the output a side), scaled up by MetalFX temporal |
+| Render size | Balanced (58%, 1120×624 at 1080p on the supported build), scaled up by MetalFX temporal. `WINMAC_UPSCALER_MODE=quality` restores the game's own render size |
 | Frame generation | On (macOS 26 or newer): MetalFX makes a frame between every two, with motion clean-up |
 | Lighting | The stand-in lighting: the game's translated shaders with an even fill light. `RAYS=compute` gives the game's own ray-traced lighting with eight bundled compute helpers. Use `RAYS=1` for hardware ray tracing with the bundled tracing pack. |
 | Quality levels | The game's own for every setting |

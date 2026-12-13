@@ -78,4 +78,14 @@ for conflict in WINMAC_METAL_RT=only WINMAC_BVH_BUILDER=0 WINMAC_STRUCTURE_VIEWS
     fi
     grep -q 'requires both BVH builders' "$fixture/error"
 done
-echo 'Lighting defaults, compute, hardware, hybrid and overrides passed'
+cat >"$dir/winmac.sh" <<'STUB'
+#!/bin/sh
+echo "$WINMAC_UPSCALER_MODE"
+STUB
+check balanced
+for rays in 0 compute 1 hybrid; do
+    check balanced RAYS="$rays"
+    check quality RAYS="$rays" WINMAC_UPSCALER_MODE=quality
+    check 62% RAYS="$rays" WINMAC_UPSCALER_MODE=62%
+done
+echo 'Lighting, render scale defaults and overrides passed'
