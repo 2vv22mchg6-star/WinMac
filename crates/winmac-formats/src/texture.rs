@@ -1493,6 +1493,31 @@ fn scan_changed_block(
     }
 }
 
+/// Whether `a` and `b` hold the same bytes: slice `==`, 256 bytes a step
+/// in this crate's code. Slice `==` calls the C runtime's `memcmp`, which
+/// on the Windows target is Wine's, a loop of 8 bytes a step: under Rosetta
+/// it compared 89 MB in 3.4 ms where this takes 1.8 ms. Natively the two
+/// run alike.
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    const STEP: usize = 256;
+    if a.len() != b.len() {
+        return false;
+    }
+    let (x, x_rest) = a.as_chunks::<STEP>();
+    let (y, y_rest) = b.as_chunks::<STEP>();
+    for (x, y) in x.iter().zip(y) {
+        let mut differ = 0u64;
+        for i in 0..STEP / 8 {
+            differ |= u64::from_ne_bytes(x[i * 8..][..8].try_into().unwrap())
+                ^ u64::from_ne_bytes(y[i * 8..][..8].try_into().unwrap());
+        }
+        if differ != 0 {
+            return false;
+        }
+    }
+    x_rest == y_rest
+}
+
 /// The compare core of an untracked texture refresh: the runs of bytes
 /// that differ between `kept`, the bytes the memory last compared equal,
 /// and `fresh`, a chunk of it just read (`at` the chunk's offset in the
@@ -1514,11 +1539,11 @@ pub fn changed_runs(at: usize, kept: &mut [u8], fresh: &[u8], runs: &mut Vec<(us
     let mut outer = 0;
     while outer < n {
         let outer_end = (outer + OUTER).min(n);
-        if kept[outer..outer_end] != fresh[outer..outer_end] {
+        if !same_bytes(&kept[outer..outer_end], &fresh[outer..outer_end]) {
             let mut offset = outer;
             while offset < outer_end {
                 let end = (offset + INNER).min(outer_end);
-                if kept[offset..end] != fresh[offset..end] {
+                if !same_bytes(&kept[offset..end], &fresh[offset..end]) {
                     scan_changed_block(
                         at + offset,
                         &mut kept[offset..end],
@@ -2102,6 +2127,27 @@ mod tests {
             samples: 1,
             swizzle,
         }
+    }
+
+    /// The refresh's equality answers as slice `==` does: one byte changed
+    /// anywhere in a step, at a step's edges or in the bytes after the last
+    /// whole step, and lengths that differ.
+    #[test]
+    fn same_bytes_answers_as_slice_equality() {
+        let a: Vec<u8> = (0..70_000).map(|i| (i % 251) as u8).collect();
+        let mut b = a.clone();
+        for len in [0, 1, 7, 8, 255, 256, 257, 4096, 65_536, 70_000] {
+            assert!(same_bytes(&a[..len], &b[..len]), "{len}");
+            for at in [0, 1, 7, 8, 63, 64, 255, 256, 4095, 4096, 65_535, 65_536, 69_999] {
+                if at >= len {
+                    continue;
+                }
+                b[at] ^= 0x40;
+                assert!(!same_bytes(&a[..len], &b[..len]), "{len} {at}");
+                b[at] ^= 0x40;
+            }
+        }
+        assert!(!same_bytes(&a[..256], &a[..255]));
     }
 
     /// The compare core of an untracked refresh: a chunk that compares
