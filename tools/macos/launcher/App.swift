@@ -143,7 +143,8 @@ struct Launcher: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(opt.name).fontWeight(.medium)
-                        let hint = opt.id == "RAYS" ? s.settings.lightingHint : opt.hint
+                        let hint = opt.id == "RAYS" ? s.settings.lightingHint
+                            : opt.id == upscaler.id ? s.settings.upscalerHint(fsrInstalled: s.fsrInstalled) : opt.hint
                         if !hint.isEmpty { Text(hint).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
                     }
                     Spacer()
@@ -155,9 +156,12 @@ struct Launcher: View {
                             }
                         }
                     )) {
-                        Text(opt.defaultLabel).tag(nil as String?)
+                        let fsr = opt.id != upscaler.id || s.fsrInstalled
+                        Text(fsr ? opt.defaultLabel : s.settings.upscalerDefault(fsrInstalled: false)).tag(nil as String?)
                         ForEach(opt.choices, id: \.0) { value, label in
-                            Text(label).tag(Optional(value)).disabled(opt.id == "WINMAC_OUTPUT" && !s.settings.supportsOutput(value))
+                            Text(s.settings.upscalerLabel(value, label, fsrInstalled: fsr)).tag(Optional(value))
+                                .disabled((opt.id == "WINMAC_OUTPUT" && !s.settings.supportsOutput(value))
+                                          || (!fsr && value.hasPrefix("fsr4-")))
                         }
                     }.labelsHidden().frame(width: 175).disabled(!active.contains(opt.id))
                 }.help(opt.id)

@@ -113,6 +113,23 @@ struct Settings: Codable {
 
     var hardwareRays: Bool { values["RAYS"] == "1" }
 
+    /// The Upscaler menu says what will run: without the optional FSR 4 component, MetalFX temporal upscales
+    /// whatever FSR 4 choice is saved, so the default is named for it and the FSR 4 choices cannot be picked.
+    func upscalerDefault(fsrInstalled: Bool) -> String {
+        fsrInstalled ? upscaler.defaultLabel : "MetalFX temporal (default)"
+    }
+
+    func upscalerLabel(_ value: String, _ label: String, fsrInstalled: Bool) -> String {
+        !fsrInstalled && value.hasPrefix("fsr4-") ? label + " (not installed)" : label
+    }
+
+    func upscalerHint(fsrInstalled: Bool) -> String {
+        if fsrInstalled { return upscaler.hint }
+        let saved = values[upscaler.id]?.hasPrefix("fsr4-") == true
+        return (saved ? "FSR 4 is not installed, so MetalFX temporal upscales instead of this choice. " : "MetalFX temporal upscales. ")
+            + "To use FSR 4, which keeps thin details steady in motion, install it on System → FSR 4 upscaler."
+    }
+
     /// The FSR 4 model asked for (a `WINMAC_FSR4_MODE`), or nil for another upscaler. Unset is FSR 4 Lite.
     var fsrMode: String? {
         let choice = values[upscaler.id] ?? "fsr4-lite"

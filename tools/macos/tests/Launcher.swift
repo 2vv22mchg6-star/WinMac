@@ -166,6 +166,14 @@ struct LauncherTests {
         precondition(settings.environment["WINMAC_FSR4"] == nil)
         precondition(settings.environment["WINMAC_METALFX_FG"] == "0")
         precondition(settings.active.contains { $0.id == "WINMAC_METALFX_FG" })
+        // Without the FSR 4 component the Upscaler menu names what runs.
+        precondition(settings.upscalerDefault(fsrInstalled: true) == "FSR 4 Lite (default)")
+        precondition(settings.upscalerDefault(fsrInstalled: false) == "MetalFX temporal (default)")
+        precondition(settings.upscalerLabel("fsr4-full", "FSR 4.1.1 full model", fsrInstalled: false).hasSuffix("(not installed)"))
+        precondition(settings.upscalerLabel("temporal", "MetalFX temporal", fsrInstalled: false) == "MetalFX temporal")
+        settings.values[upscaler.id] = "fsr4-full"
+        precondition(settings.upscalerHint(fsrInstalled: false).hasPrefix("FSR 4 is not installed"))
+        precondition(settings.upscalerHint(fsrInstalled: true) == upscaler.hint)
         // The System page's optional FSR 4 step: installed means the bridge and the runtime folder, and the
         // install runs the checkout's own script from its folder (a path with a space and a quote here).
         let runtime = temp.appendingPathComponent("fsr runtime")
