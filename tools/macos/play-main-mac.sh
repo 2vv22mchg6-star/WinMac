@@ -100,6 +100,13 @@ case " $* " in *series-s*) d WINMAC_PRESENT_PLANE 0; d WINMAC_PRESENT_COMPOSITE 
 if [ "${WINMAC_GPU:-}" = metal ]; then
   # Wine can wake the spatial mixer before a full period fits in its buffer.
   d WINMAC_AUDIO_STEADY 1
+  # The title's mixer and the audio decoders ahead of other threads, and the process above other programs. With
+  # other programs busy on every core (60 busy processes on a 15-core M5 Pro) the mixer made 90 to 150 of its
+  # 187.5 blocks a second, heard as stutter, with either switch alone 95 to 165; with both it kept 186 to 188, and
+  # the frame rate under that load was 25 against 14. Standing in the city with nothing else running, the frame
+  # rate and GPU time were the same with and without them (27.9 fps, 35.1 ms). 0 turns each off.
+  d WINMAC_AUDIO_PRIORITY 1
+  d WINMAC_PROCESS_PRIORITY 1
   # Merge larger batches under backlog and reuse unchanged encoder bindings.
   d WINMAC_PACKET_WINDOW 1
   d WINMAC_BIND_REUSE 1
@@ -250,8 +257,8 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_METAL_AMORTIZE_VIEW_PRUNE 1
   d WINMAC_METAL_CLEAN_VERIFY 1
   # Left off: WINMAC_METAL_VIEWED_SCAN and WINMAC_METAL_LATE_ENTRIES (with the view cache together, coloured blocks over
-  # skin in one run); WINMAC_APU_ASYNC, WINMAC_DSP_ASYNC, WINMAC_DSP_RAMP, WINMAC_AUDIO_PRIORITY and
-  # WINMAC_PROCESS_PRIORITY (together 1 to 2 fps slower).
+  # skin in one run); WINMAC_APU_ASYNC, WINMAC_DSP_ASYNC and WINMAC_DSP_RAMP (with WINMAC_AUDIO_PRIORITY
+  # and WINMAC_PROCESS_PRIORITY, which are on above, together 1 to 2 fps slower).
   # Left off: WINMAC_BCPACK_FAST (under Rosetta 1.2 to 1.3 times faster for 256 KiB of output or more, 8 to 10 % slower
   # for smaller BC7 and BC6H textures).
 fi
