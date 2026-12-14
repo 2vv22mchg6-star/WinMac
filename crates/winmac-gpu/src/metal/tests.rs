@@ -9,6 +9,17 @@ use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, P
 
 use super::*;
 
+/// The cache folder WinMac names reaches the library as the host's path
+/// (`use_cache`): a folder on Wine's C: drive is a folder of the prefix.
+#[test]
+fn a_windows_folder_is_named_to_the_library_by_its_host_path() {
+    let Some(path) = super::unix_path(std::path::Path::new(r"C:\windows")) else {
+        println!("SKIPPED a_windows_folder_is_named_to_the_library_by_its_host_path: not under Wine");
+        return;
+    };
+    assert!(path.starts_with('/') && path.ends_with("/drive_c/windows"), "{path}");
+}
+
 fn bridge(test: &str) -> Option<&'static Metal> {
     let m = metal();
     if m.is_none() {

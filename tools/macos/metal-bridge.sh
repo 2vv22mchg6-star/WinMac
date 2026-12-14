@@ -65,7 +65,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 30
+#define ABI 31
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -80,8 +80,8 @@ static id<MTLResidencySet> residency;
 static os_unfair_lock residency_lock = OS_UNFAIR_LOCK_INIT;
 static int residency_dirty;
 // Metal IR (converted MTLLibrary + reflection) and MTLBinaryArchive disk cache, in a folder named by the GPU family
-// and the converter: the folder WINMAC_METAL_CACHE names (0: none), else WINMAC_CACHE_DIR, else `given`.
-// WINMAC_METAL_NO_CACHE: none.
+// and the converter: the folder WINMAC_METAL_CACHE names (0: none), else WINMAC_CACHE_DIR, else the one WinMac
+// passes at init (its cache folder's `metal`). WINMAC_METAL_NO_CACHE: none.
 //
 // The compiled pipelines are kept as batches: new pipelines go into an archive of their own, written out alone
 // (`pipelines-*.metallib`), and every batch on disk is read back at the start. Writing one archive of every pipeline
@@ -597,7 +597,8 @@ static void make_resident(id<MTLAllocation> allocation)
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
-struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char name[64]; char err[128]; };
+// `cache`: the folder for the shader cache (a POSIX path; empty: none unless the environment names one).
+struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char name[64]; char err[128]; char cache[512]; };
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -630,7 +631,8 @@ static NTSTATUS init(void *p)
                 if (!detach_on()) [queue addResidencySet:residency];
                 if (keep_ms() > 1) { pthread_t th; if (!pthread_create(&th, NULL, keep_worker, NULL)) pthread_detach(th); }
             }
-            init_cache(NULL);
+            a->cache[sizeof a->cache - 1] = 0;
+            init_cache(a->cache);
         }
         if (!device || !queue || !event || !fence || !residency) {
             SAY(a->err, "no Metal device, queue, event or residency set");

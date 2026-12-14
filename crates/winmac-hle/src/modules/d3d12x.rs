@@ -39,11 +39,13 @@ fn host_gpu_failed(what: &str) -> ! {
 }
 
 /// Keeps the host's translations of the title's shaders in `dir` (a
-/// folder of the cache) across runs, and its compiled pipelines beside it
-/// (`pipelines`).
+/// folder of the cache) across runs, its compiled pipelines beside it
+/// (`pipelines`), and the Metal backend's converted shaders and pipelines
+/// beside them (`metal`).
 pub fn use_shader_cache(dir: std::path::PathBuf) {
     #[cfg(windows)]
     {
+        winmac_gpu::use_metal_cache(dir.with_file_name("metal"));
         winmac_gpu::pipeline::use_pipeline_cache(dir.with_file_name("pipelines"));
         winmac_gpu::shader_cache::use_shader_cache(dir);
     }

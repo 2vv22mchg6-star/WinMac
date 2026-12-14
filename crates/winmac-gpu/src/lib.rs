@@ -129,6 +129,8 @@ mod native_format_reads;
 mod native_write_dests;
 #[cfg(windows)]
 pub(crate) mod metal;
+#[cfg(windows)]
+pub use metal::use_cache as use_metal_cache;
 // Native builds still exercise mip handles and their layouts, without the Wine bridge.
 #[cfg(not(windows))]
 mod metal {
