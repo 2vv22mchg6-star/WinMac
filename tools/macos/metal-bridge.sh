@@ -65,7 +65,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 31
+#define ABI 32
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -99,6 +99,7 @@ static NSArray<id<MTLBinaryArchive>> *archive_lookup;
 static pthread_rwlock_t archive_lock = PTHREAD_RWLOCK_INITIALIZER;
 static dispatch_queue_t archive_save_queue;
 static _Atomic u64 archive_dirty_count, archive_save_scheduled, archive_saves;
+static _Atomic u64 archive_hits, archive_added, archive_failed, archive_saved;
 static int gpu_family;
 static id<MTLBuffer> ambient_cells, ambient_points;
 static BOOL ambient_large_groups; // initialized by ambient_pipeline's dispatch_once
@@ -203,6 +204,7 @@ static void save_archive(int at_exit)
     } else {
         pthread_rwlock_wrlock(&archive_lock);
     }
+    u64 count = archive_batch_count;
     id<MTLBinaryArchive> full = archive_batch_count ? archive_batch : nil;
     id<MTLBinaryArchive> next = full ? [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:nil] : nil;
     if (next) {
@@ -226,8 +228,8 @@ static void save_archive(int at_exit)
     }
     BOOL ok = [full serializeToURL:[NSURL fileURLWithPath:tmp] error:&err];
     pthread_rwlock_unlock(&archive_lock);
-    if (ok) {
-        rename(tmp.UTF8String, path.UTF8String);
+    if (ok && rename(tmp.UTF8String, path.UTF8String) == 0) {
+        atomic_fetch_add(&archive_saved, count);
     } else {
         unlink(tmp.UTF8String);
         static _Atomic int said;
@@ -3404,6 +3406,7 @@ static NTSTATUS make_pipeline(void *p)
                         pthread_rwlock_rdlock(&archive_lock);
             cd.binaryArchives = archive_lookup;
             pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
+            if (pipeline) atomic_fetch_add(&archive_hits, 1);
             pthread_rwlock_unlock(&archive_lock);
             if (!pipeline) {
                 cd.binaryArchives = nil;
@@ -3411,9 +3414,11 @@ static NTSTATUS make_pipeline(void *p)
                 RETRY_COMPILE("compute", pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&error]);
                 if (pipeline) {
                     pthread_rwlock_wrlock(&archive_lock);
-                    if ([archive_batch addComputePipelineFunctionsWithDescriptor:cd error:nil]) archive_batch_count++;
+                    BOOL added = ([archive_batch addComputePipelineFunctionsWithDescriptor:cd error:nil]);
+                    if (added) archive_batch_count++;
                     pthread_rwlock_unlock(&archive_lock);
-                    mark_archive_dirty();
+                    if (added) { atomic_fetch_add(&archive_added, 1); mark_archive_dirty(); }
+                    else atomic_fetch_add(&archive_failed, 1);
                 }
             }
         } else {
@@ -3565,6 +3570,7 @@ static NTSTATUS make_graphics(void *p)
                                         pthread_rwlock_rdlock(&archive_lock);
                     d.binaryArchives = archive_lookup;
                     pipeline = [device newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
+                    if (pipeline) atomic_fetch_add(&archive_hits, 1);
                     pthread_rwlock_unlock(&archive_lock);
                     if (!pipeline) {
                         d.binaryArchives = nil;
@@ -3572,9 +3578,11 @@ static NTSTATUS make_graphics(void *p)
                         RETRY_COMPILE("render", pipeline = [device newRenderPipelineStateWithDescriptor:d error:&error]);
                         if (pipeline) {
                             pthread_rwlock_wrlock(&archive_lock);
-                            if ([archive_batch addRenderPipelineFunctionsWithDescriptor:d error:nil]) archive_batch_count++;
+                            BOOL added = ([archive_batch addRenderPipelineFunctionsWithDescriptor:d error:nil]);
+                            if (added) archive_batch_count++;
                             pthread_rwlock_unlock(&archive_lock);
-                            mark_archive_dirty();
+                            if (added) { atomic_fetch_add(&archive_added, 1); mark_archive_dirty(); }
+                            else atomic_fetch_add(&archive_failed, 1);
                         }
                     }
                 } else {
@@ -3597,6 +3605,7 @@ static NTSTATUS make_graphics(void *p)
                                         pthread_rwlock_rdlock(&archive_lock);
                     d.binaryArchives = archive_lookup;
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
+                    if (pipeline) atomic_fetch_add(&archive_hits, 1);
                     pthread_rwlock_unlock(&archive_lock);
                     if (!pipeline) {
                         d.binaryArchives = nil;
@@ -3604,9 +3613,11 @@ static NTSTATUS make_graphics(void *p)
                         RETRY_COMPILE("mesh", pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error]);
                         if (pipeline) {
                             pthread_rwlock_wrlock(&archive_lock);
-                            if ([archive_batch addMeshRenderPipelineFunctionsWithDescriptor:d error:nil]) archive_batch_count++;
+                            BOOL added = ([archive_batch addMeshRenderPipelineFunctionsWithDescriptor:d error:nil]);
+                            if (added) archive_batch_count++;
                             pthread_rwlock_unlock(&archive_lock);
-                            mark_archive_dirty();
+                            if (added) { atomic_fetch_add(&archive_added, 1); mark_archive_dirty(); }
+                            else atomic_fetch_add(&archive_failed, 1);
                         }
                     }
                 } else {
@@ -3633,6 +3644,7 @@ static NTSTATUS make_graphics(void *p)
                                         pthread_rwlock_rdlock(&archive_lock);
                     d.binaryArchives = archive_lookup;
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
+                    if (pipeline) atomic_fetch_add(&archive_hits, 1);
                     pthread_rwlock_unlock(&archive_lock);
                     if (!pipeline) {
                         d.binaryArchives = nil;
@@ -3640,9 +3652,11 @@ static NTSTATUS make_graphics(void *p)
                         RETRY_COMPILE("mesh", pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error]);
                         if (pipeline) {
                             pthread_rwlock_wrlock(&archive_lock);
-                            if ([archive_batch addMeshRenderPipelineFunctionsWithDescriptor:d error:nil]) archive_batch_count++;
+                            BOOL added = ([archive_batch addMeshRenderPipelineFunctionsWithDescriptor:d error:nil]);
+                            if (added) archive_batch_count++;
                             pthread_rwlock_unlock(&archive_lock);
-                            mark_archive_dirty();
+                            if (added) { atomic_fetch_add(&archive_added, 1); mark_archive_dirty(); }
+                            else atomic_fetch_add(&archive_failed, 1);
                         }
                     }
                 } else {
@@ -7995,6 +8009,21 @@ static NTSTATUS poll_mouse(void *p)
     return 0;
 }
 
+// Entry 24, called only after the offline pipeline workers have joined.
+static NTSTATUS flush_archive(void *p)
+{
+    @autoreleasepool {
+        u64 *out = p;
+        if (!archive_save_queue) return 0;
+        dispatch_sync(archive_save_queue, ^{ save_archive_now(); });
+        out[0] = atomic_load(&archive_hits);
+        out[1] = atomic_load(&archive_added);
+        out[2] = atomic_load(&archive_failed);
+        out[3] = (out[0] || out[1]) && atomic_load(&archive_saved) == out[1];
+    }
+    return 0;
+}
+
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init_ct,
     nop_ct,
@@ -8020,6 +8049,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     placed,
     structure,
     poll_mouse,
+    flush_archive,
 };
 OBJC
 codesign -s - -f "$so" 2>/dev/null
