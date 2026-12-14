@@ -12,6 +12,7 @@ fn norm_scale(w: u32) -> (u32, u32) {
         2 => (0x3eaa_aaa8, 0x33aa_aaab),
         8 => (0x3b80_8000, 0x3380_8081),
         10 => (0x3a80_2000, 0x3080_2008),
+        15 => (0x3800_0000, 0x3080_0100),
         _ => unreachable!(),
     }
 }
@@ -150,6 +151,14 @@ impl Lower<'_> {
             let x = match numeric {
                 Numeric::Unorm if self.x.mac.native_metal && matches!(w, 2 | 8 | 10) => {
                     self.split_norm(field, w)
+                }
+                Numeric::Snorm if self.x.mac.native_metal && w == 16 => {
+                    let s = signed(self);
+                    // The two lowest codes both represent -1.
+                    let floor = self.s.m.i32((-32767i32) as u32);
+                    let min = self.s.m.cmp(c, pred::SLT, s, floor);
+                    let s = self.s.m.select(c, min, floor, s);
+                    self.split_norm(s, 15)
                 }
                 Numeric::Unorm => {
                     let top = (1u64 << w) - 1;
@@ -911,6 +920,13 @@ mod tests {
             for code in 0..1 << width {
                 check(code, width);
             }
+        }
+    }
+
+    #[test]
+    fn metal_snorm16_rounds_every_code() {
+        for code in i16::MIN..=i16::MAX {
+            check(i32::from(code).max(-32767), 15);
         }
     }
 }
