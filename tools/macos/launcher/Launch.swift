@@ -41,7 +41,7 @@ let renderQuality = Option("UPSCALER_MODE", "Render quality",
 // (tools/macos/fsr4). Unset is FSR 4 Lite. Where the optional FSR 4 bridge is not installed, MetalFX temporal upscales.
 let upscaler = Option("FIDELITYFX_METALFX", "Upscaler",
     "fsr4-lite-pixfix:FSR 4 Lite + pixel fix|fsr4-full:FSR 4.1.1 full model|fsr4-full-exact:FSR 4.1.1 full, exact math|fsr4-full-lossy:FSR 4.1.1 full, lossy|temporal:MetalFX temporal|spatial:MetalFX spatial|bilinear:Bilinear|0:Game",
-    "FSR 4 needs its optional bridge (sh tools/macos/fsr4/install.sh) and 1920 × 1080 output. Without the bridge, MetalFX temporal upscales. The full models cost more GPU time than Lite.")
+    "FSR 4 needs its optional component (System → FSR 4 upscaler → Install) and 1920 × 1080 output. Without the bridge, MetalFX temporal upscales. The full models cost more GPU time than Lite.")
 let display = [
     renderQuality,
     upscaler,
@@ -217,6 +217,30 @@ struct Settings: Codable {
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:\(NSHomeDirectory())/.cargo/bin:" + (env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin")
         return env
+    }
+
+    /// Where tools/macos/fsr4/install.sh puts the FSR 4 runtime.
+    static let fsrRuntime = URL(fileURLWithPath: NSHomeDirectory())
+        .appendingPathComponent("Library/Application Support/fsr4-native-macos")
+
+    /// Whether the optional FSR 4 upscaler is ready: its bridge in the checkout and its runtime folder.
+    static func fsrInstalled(root: URL, runtime: URL = fsrRuntime) -> Bool {
+        let fm = FileManager.default
+        return fm.fileExists(atPath: root.appendingPathComponent("target/metal-fsr4/x86_64-windows/winmac_metal.dll").path)
+            && fm.fileExists(atPath: root.appendingPathComponent("target/metal-fsr4/x86_64-unix/winmac_metal.so").path)
+            && fm.fileExists(atPath: runtime.appendingPathComponent("build/fsr412_native_1080").path)
+    }
+
+    /// The optional FSR 4 install (System page): downloads the port's release, compiles its graphs, builds its bridge.
+    static func fsrProcess(root: URL) -> Process {
+        let p = Process()
+        p.currentDirectoryURL = root
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = [root.appendingPathComponent("tools/macos/fsr4/install.sh").path]
+        var env = baseEnvironment
+        env.removeValue(forKey: "WINMAC_FSR4_ROOT")
+        p.environment = env
+        return p
     }
 
     static func setupProcess(root: URL, dmg: URL?) -> Process {

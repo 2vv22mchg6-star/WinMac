@@ -22,7 +22,7 @@ case "${WINMAC_FSR4:-0}" in
             elif [ -s "$REPO/target/metal-fsr4/x86_64-unix/winmac_metal.so" ] && [ -s "$fsr_dll" ]; then
                 BRIDGE_DIR=metal-fsr4
             else
-                echo "repro-native: FSR 4 is not installed (sh tools/macos/fsr4/install.sh); MetalFX temporal upscales" >&2
+                echo "repro-native: FSR 4 is not installed (WinMac.app: System, FSR 4 upscaler; or sh tools/macos/fsr4/install.sh); MetalFX temporal upscales" >&2
             fi
         fi
         export WINMAC_FSR4_ROOT="${WINMAC_FSR4_ROOT:-$HOME/Library/Application Support/fsr4-native-macos}"

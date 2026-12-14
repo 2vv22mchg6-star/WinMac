@@ -17,6 +17,10 @@ outside the adapter; frame generation stays MetalFX's.
 sh tools/macos/fsr4/install.sh
 ```
 
+In WinMac.app the same is **System → FSR 4 upscaler → Install FSR 4**, offered
+once WinMac itself is set up. **Skip for now** puts it off; the panel keeps an
+**Install** button, and **Reinstall** once it is there.
+
 One command, safe to run again. It needs macOS 26 or newer, Xcode with the
 Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`), Python 3,
 Rosetta and a finished `./setup.sh`. It

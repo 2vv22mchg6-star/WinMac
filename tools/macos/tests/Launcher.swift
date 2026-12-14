@@ -166,6 +166,25 @@ struct LauncherTests {
         precondition(settings.environment["WINMAC_FSR4"] == nil)
         precondition(settings.environment["WINMAC_METALFX_FG"] == "0")
         precondition(settings.active.contains { $0.id == "WINMAC_METALFX_FG" })
+        // The System page's optional FSR 4 step: installed means the bridge and the runtime folder, and the
+        // install runs the checkout's own script from its folder (a path with a space and a quote here).
+        let runtime = temp.appendingPathComponent("fsr runtime")
+        precondition(!Settings.fsrInstalled(root: repo, runtime: runtime))
+        for part in ["x86_64-windows/winmac_metal.dll", "x86_64-unix/winmac_metal.so"] {
+            let file = repo.appendingPathComponent("target/metal-fsr4/" + part)
+            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: file)
+        }
+        precondition(!Settings.fsrInstalled(root: repo, runtime: runtime))
+        try fm.createDirectory(at: runtime.appendingPathComponent("build/fsr412_native_1080"), withIntermediateDirectories: true)
+        precondition(Settings.fsrInstalled(root: repo, runtime: runtime))
+        try fm.createDirectory(at: scripts.appendingPathComponent("fsr4"), withIntermediateDirectories: true)
+        try """
+        [ -f ./setup.sh ] || exit 1
+        printf '%s\\n' "$0" "${WINMAC_FSR4_ROOT-unset}"
+        """.write(to: scripts.appendingPathComponent("fsr4/install.sh"), atomically: true, encoding: .utf8)
+        let fsrInstall = try run(Settings.fsrProcess(root: repo))
+        precondition(fsrInstall == "\(scripts.path)/fsr4/install.sh\nunset\n", fsrInstall)
         print("Launcher tests passed with \(hashes.count) hardware replacements")
     }
 }

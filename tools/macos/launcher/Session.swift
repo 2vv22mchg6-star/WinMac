@@ -89,6 +89,14 @@ final class Session: ObservableObject {
         run(Settings.setupProcess(root: root, dmg: dmg), setup: true)
     }
 
+    var fsrInstalled: Bool { Settings.fsrInstalled(root: root) }
+
+    /// The optional FSR 4 upscaler, from the System page. Its log is kept in bench-logs like setup's.
+    func installFSR() {
+        guard !running else { return }
+        run(Settings.fsrProcess(root: root), setup: true)
+    }
+
     private func run(_ p: Process, setup: Bool) {
         cleanUp()
         do {
