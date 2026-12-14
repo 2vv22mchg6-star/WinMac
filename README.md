@@ -37,6 +37,10 @@
 
 If your download includes **WinMac.app**, extract the whole folder to a writable location and keep the app beside `setup.sh`. A source checkout can build the app first with **Build Launcher.command** once the Xcode Command Line Tools are installed.
 
+WinMac checks GitHub for a newer stable release when it opens. Choose **Update & Restart** to download and verify the release, update the launcher and sources, and rebuild the Metal bridge if installed. Finish setup or stop the game first. **Later** dismisses the offer. To retry, use **WinMac → Check for Updates…**. If the shader translator changed, expect another shader warm-up on the next game start.
+
+Updates keep your settings, Wine prefix, saves and logs. ZIP installations keep replaced files in a hidden `.winmac-backup-*` folder. Git checkouts update only when tracked files are clean and the current branch can fast-forward to the release tag.
+
 **If macOS cannot verify the developer**, open WinMac.app once and dismiss the warning. This preview is not notarized. Only proceed if you trust the source and are confident the files are intact. Go to **Apple menu → System Settings → Privacy & Security → Security**, find WinMac and click **Open Anyway**. Authenticate if asked and confirm **Open**. This creates an exception for WinMac. If macOS reports malware or damage, stop. See [Apple’s guidance](https://support.apple.com/en-us/102445) and [START HERE.txt](START%20HERE.txt).
 
 WinMac.app always uses native Metal. Apple’s Game Porting Toolkit supplies required shader tools. On a fresh installation the **System** page guides you through Rosetta, Xcode Command Line Tools and Homebrew. Download the **Game Porting Toolkit** disk image yourself from Apple and select it with **Choose .dmg**. Click **Run setup** to review the installation before approving it. Keep the launcher open and follow progress under **Session**. Setup saves a log in `bench-logs/`. If a step fails, fix the problem and run setup again from **System**.

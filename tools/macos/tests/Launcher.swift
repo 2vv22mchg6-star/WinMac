@@ -186,6 +186,12 @@ struct LauncherTests {
         precondition(!Settings.fsrInstalled(root: repo, runtime: runtime))
         try fm.createDirectory(at: runtime.appendingPathComponent("build/fsr412_native_1080"), withIntermediateDirectories: true)
         precondition(Settings.fsrInstalled(root: repo, runtime: runtime))
+        // A bridge older than its source does not count.
+        let bridgeSource = scripts.appendingPathComponent("metal-bridge.sh")
+        try Data().write(to: bridgeSource)
+        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: bridgeSource.path)
+        precondition(!Settings.fsrInstalled(root: repo, runtime: runtime))
+        try fm.removeItem(at: bridgeSource)
         try fm.createDirectory(at: scripts.appendingPathComponent("fsr4"), withIntermediateDirectories: true)
         try """
         [ -f ./setup.sh ] || exit 1

@@ -243,7 +243,15 @@ struct Settings: Codable {
     /// Whether the optional FSR 4 upscaler is ready: its bridge in the checkout and its runtime folder.
     static func fsrInstalled(root: URL, runtime: URL = fsrRuntime) -> Bool {
         let fm = FileManager.default
-        return fm.fileExists(atPath: root.appendingPathComponent("target/metal-fsr4/x86_64-windows/winmac_metal.dll").path)
+        // A bridge older than its sources is refused by repro-native.sh, so it does not count as installed.
+        let dll = root.appendingPathComponent("target/metal-fsr4/x86_64-windows/winmac_metal.dll")
+        func modified(_ url: URL) -> Date? { (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date }
+        if let built = modified(dll) {
+            for source in ["tools/macos/metal-bridge.sh", "tools/macos/fsr4/build.sh"] {
+                if let changed = modified(root.appendingPathComponent(source)), changed > built { return false }
+            }
+        }
+        return fm.fileExists(atPath: dll.path)
             && fm.fileExists(atPath: root.appendingPathComponent("target/metal-fsr4/x86_64-unix/winmac_metal.so").path)
             && fm.fileExists(atPath: runtime.appendingPathComponent("build/fsr412_native_1080").path)
     }

@@ -3,9 +3,11 @@ import SwiftUI
 @main
 struct WinMacApp: App {
     @StateObject private var session = Session()
+    @StateObject private var updater = Updater()
     var body: some Scene {
         Window("WinMac", id: "main") {
-            Launcher(s: session)
+            Launcher(s: session, updater: updater)
+                .onAppear { updater.check() }
                 .frame(minWidth: 870, minHeight: 640)
                 .preferredColorScheme(.dark).tint(mint)
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in session.cleanUp() }
@@ -13,6 +15,14 @@ struct WinMacApp: App {
         .defaultSize(width: 980, height: 750)
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentMinSize)
+        .commands {
+            CommandGroup(after: .appInfo) {
+                Button(updater.checking ? "Checking for Updates…" : "Check for Updates…") {
+                    updater.check(manual: true)
+                    NSApp.windows.first { $0.title == "WinMac" }?.makeKeyAndOrderFront(nil)
+                }.disabled(updater.checking || updater.installing)
+            }
+        }
     }
 }
 
@@ -35,6 +45,7 @@ enum Page: String, CaseIterable {
 
 struct Launcher: View {
     @ObservedObject var s: Session
+    @ObservedObject var updater: Updater
     @State private var page = Page.play
     @State private var warn = false
     @State private var reset = false
@@ -110,6 +121,24 @@ struct Launcher: View {
                         Button("Reset launch options") { reset = true }.buttonStyle(.link)
                     }
                 }.padding(.top, 36).padding(.horizontal, 32).padding(.bottom, 18)
+                if let release = updater.available {
+                    HStack {
+                        if updater.installing {
+                            ProgressView().controlSize(.small)
+                            Text("Installing \(release.tag_name)… Keep WinMac open.")
+                        } else {
+                            Text("WinMac \(release.tag_name) is available.").bold()
+                            Spacer()
+                            Link("Release notes", destination: URL(string: "https://github.com/sahib453/WinMac/releases/latest")!)
+                            Button("Later") { updater.available = nil }
+                            Button("Update & Restart") { updater.install() }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(s.running || updater.checking)
+                                .help("Finish setup or stop the game before updating.")
+                        }
+                    }.padding(12).background(mint.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                        .padding(.horizontal, 32).padding(.bottom, 12)
+                }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         switch page {
@@ -141,6 +170,10 @@ struct Launcher: View {
             if firstVisit && s.needsSetup { page = .system }
             firstVisit = false
         }
+        .disabled(updater.installing)
+        .alert("WinMac Updates", isPresented: Binding(get: { updater.notice != nil }, set: { if !$0 { updater.notice = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(updater.notice ?? "") }
         .alert("Shader warm-up", isPresented: $warn) {
             Button("Cancel", role: .cancel) {}
             Button("Start game") { s.start() }
