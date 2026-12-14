@@ -5398,6 +5398,46 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
     os_unfair_lock_unlock(&gt_lock);
 }
 
+static int bindings_enabled(void)
+{
+    static dispatch_once_t once;
+    static int enabled;
+    dispatch_once(&once, ^{
+        const char *setting = getenv("WINMAC_BIND_REUSE");
+        enabled = setting && !strcmp(setting, "1");
+    });
+    return enabled;
+}
+
+struct bound_args {
+    const uint8_t *bytes;
+    u64 length;
+};
+
+static inline bool same_args(struct bound_args bound, const void *bytes, u64 length, u64 limit)
+{
+    return length && length <= limit && bound.length == length && !memcmp(bound.bytes, bytes, length);
+}
+
+static inline void bind_compute_args(id<MTLComputeCommandEncoder> encoder, const void *bytes, u64 length,
+                                     id<MTLBuffer> tlab, uint8_t *base, u64 capacity, u64 *used,
+                                     int *bound, struct bound_args *cache)
+{
+    if (cache && *bound && same_args(*cache, bytes, length, 1024)) return;
+    if (base && length && *used + length <= capacity) {
+        u64 offset = *used;
+        memcpy(base + offset, bytes, length);
+        if (cache) *cache = (struct bound_args){base + offset, length};
+        *used += (length + 15) & ~15ull;
+        if (*bound) [encoder setBufferOffset:offset atIndex:2];
+        else [encoder setBuffer:tlab offset:offset atIndex:2];
+        *bound = 1;
+    } else {
+        [encoder setBytes:bytes length:length atIndex:2];
+        *bound = 0;
+    }
+}
+
 static NTSTATUS submit(void *p)
 {
     struct submit_args *a = p;
@@ -5448,6 +5488,11 @@ static NTSTATUS submit(void *p)
         int rt_scratch_slot = -1;
         u64 cur_cpipe = 0, cur_ch0 = 0, cur_ch1 = 0;
         int cur_ctlab = 0, cur_rtlab[4] = {0, 0, 0, 0};
+        const bool reuse_args = bindings_enabled();
+        struct bound_args compute_args = {0}, render_args[4] = {0};
+        const u64 *vertex_slots[25] = {0};
+        struct draw_info last_info = {0};
+        bool has_info = false, object_scratch = false;
         u64 cur_rpipe = 0, cur_rdstate = ~0ull, cur_rh[4][2] = {{0}};
         u64 cur_raster[7] = {0}, cur_blend[2] = {0}, cur_sref[2] = {0};
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
@@ -5500,7 +5545,8 @@ static NTSTATUS submit(void *p)
         }
         u64 pass_w = 0, pass_h = 0;
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
-#define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; } while (0)
+#define RESET_RENDER_CACHE() do { if (reuse_args) { has_info = object_scratch = false; memset(vertex_slots, 0, sizeof vertex_slots); } \
+    cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; } while (0)
 #define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; rt_run.buffer = 0; enc_is_decode = 0; compute_dirty = 0; compute_conc = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; }
 #define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
@@ -5833,16 +5879,8 @@ static NTSTATUS submit(void *p)
                     if (cur_cpipe != o[8]) { [compute setComputePipelineState:OBJ(o[8])]; cur_cpipe = o[8]; }
                     if (o[9] && cur_ch0 != o[9]) { [compute setBuffer:OBJ(o[9]) offset:0 atIndex:0]; cur_ch0 = o[9]; }
                     if (o[10] && cur_ch1 != o[10]) { [compute setBuffer:OBJ(o[10]) offset:0 atIndex:1]; cur_ch1 = o[10]; }
-                    if (tlab_ptr && o[12] && tlab_used + o[12] <= tlab_cap) {
-                        u64 toff = tlab_used;
-                        memcpy(tlab_ptr + toff, (const void *)(uintptr_t)o[11], o[12]);
-                        tlab_used += (o[12] + 15) & ~15ull;
-                        if (!cur_ctlab) { [compute setBuffer:tlab offset:toff atIndex:2]; cur_ctlab = 1; }
-                        else [compute setBufferOffset:toff atIndex:2];
-                    } else {
-                        [compute setBytes:(const void *)(uintptr_t)o[11] length:o[12] atIndex:2];
-                        cur_ctlab = 0;
-                    }
+                    bind_compute_args(compute, (const void *)(uintptr_t)o[11], o[12], tlab, tlab_ptr,
+                                      tlab_cap, &tlab_used, &cur_ctlab, reuse_args ? &compute_args : NULL);
                     if (direct)
                         [compute dispatchThreadgroupsWithIndirectBuffer:OBJ(o[1]) indirectBufferOffset:o[2]
                                                  threadsPerThreadgroup:MTLSizeMake(o[13], o[14], o[15])];
@@ -5866,11 +5904,20 @@ static NTSTATUS submit(void *p)
                         .mesh_group_primitives = (uint16_t)prims, .geometry_instances = (uint16_t)(o[10] ? o[10] : 1),
                         .index_buffer = o[0] == 5 ? o[12] : 0,
                     };
-                    [render setObjectBytes:&info length:sizeof(info) atIndex:5];
-                    [render setMeshBytes:&info length:sizeof(info) atIndex:5];
+                    if (!reuse_args || !has_info || memcmp(&last_info, &info, sizeof(info))) {
+                        [render setObjectBytes:&info length:sizeof(info) atIndex:5];
+                        [render setMeshBytes:&info length:sizeof(info) atIndex:5];
+                        last_info = info;
+                        has_info = true;
+                    }
                     for (u64 r = 0; r < records; r++) {
                         u64 rec = off + 32 * r;
-                        [render setObjectBuffer:scratch offset:rec atIndex:4];
+                        if (reuse_args && object_scratch) {
+                            [render setObjectBufferOffset:rec atIndex:4];
+                        } else {
+                            [render setObjectBuffer:scratch offset:rec atIndex:4];
+                            object_scratch = true;
+                        }
                         [render drawMeshThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:rec + 20
                                            threadsPerObjectThreadgroup:MTLSizeMake(vertices, 1, 1)
                                              threadsPerMeshThreadgroup:MTLSizeMake(prims, 1, 1)];
@@ -5937,16 +5984,8 @@ static NTSTATUS submit(void *p)
                 if (cur_cpipe != o[0]) { [compute setComputePipelineState:OBJ(o[0])]; cur_cpipe = o[0]; }
                 if (o[1] && cur_ch0 != o[1]) { [compute setBuffer:OBJ(o[1]) offset:0 atIndex:0]; cur_ch0 = o[1]; }
                 if (o[2] && cur_ch1 != o[2]) { [compute setBuffer:OBJ(o[2]) offset:0 atIndex:1]; cur_ch1 = o[2]; }
-                if (tlab_ptr && o[4] && tlab_used + o[4] <= tlab_cap) {
-                    u64 toff = tlab_used;
-                    memcpy(tlab_ptr + toff, (const void *)(uintptr_t)o[3], o[4]);
-                    tlab_used += (o[4] + 15) & ~15ull;
-                    if (!cur_ctlab) { [compute setBuffer:tlab offset:toff atIndex:2]; cur_ctlab = 1; }
-                    else [compute setBufferOffset:toff atIndex:2];
-                } else {
-                    [compute setBytes:(const void *)(uintptr_t)o[3] length:o[4] atIndex:2];
-                    cur_ctlab = 0;
-                }
+                bind_compute_args(compute, (const void *)(uintptr_t)o[3], o[4], tlab, tlab_ptr,
+                                  tlab_cap, &tlab_used, &cur_ctlab, reuse_args ? &compute_args : NULL);
                 [compute dispatchThreadgroups:MTLSizeMake(o[5], o[6], o[7])
                         threadsPerThreadgroup:MTLSizeMake(o[8], o[9], o[10])];
                 compute_dirty = 1;
@@ -6725,11 +6764,16 @@ static NTSTATUS submit(void *p)
             case K_ARGS: {
                 if (len != 6 || !render) { ok = 0; break; }
                 const void *bytes = (const void *)(uintptr_t)o[1];
+                u64 stage = o[0];
+                if (reuse_args && stage < 4 && cur_rtlab[stage] &&
+                    (!o[3] || cur_rh[stage][0] == o[3]) && (!o[4] || cur_rh[stage][1] == o[4]) &&
+                    same_args(render_args[stage], bytes, o[2], 256)) break;
                 int use_tlab = (tlab_ptr && o[2] && tlab_used + o[2] <= tlab_cap);
                 u64 toff = 0;
                 if (use_tlab) {
                     toff = tlab_used;
                     memcpy(tlab_ptr + toff, bytes, o[2]);
+                    if (reuse_args && stage < 4) render_args[stage] = (struct bound_args){tlab_ptr + toff, o[2]};
                     tlab_used += (o[2] + 15) & ~15ull;
                 }
                 switch (o[0]) {
@@ -6886,6 +6930,17 @@ static NTSTATUS submit(void *p)
                 if (len < 2 || !render || len != 2 + 4 * o[0]) { ok = 0; break; }
                 for (u64 i = 0; i < o[0]; i++) {
                     const u64 *b = o + 1 + 4 * i;
+                    if (reuse_args && b[0] < 25) {
+                        const u64 *previous = vertex_slots[b[0]];
+                        vertex_slots[b[0]] = b;
+                        if (previous && previous[1] == b[1] && previous[3] == b[3]) {
+                            if (previous[2] == b[2]) continue;
+                            if (b[1]) {
+                                [render setVertexBufferOffset:b[2] attributeStride:b[3] atIndex:6 + b[0]];
+                                continue;
+                            }
+                        }
+                    }
                     [render setVertexBuffer:OBJ(b[1]) offset:b[2] attributeStride:b[3] atIndex:6 + b[0]];
                 }
                 break;
@@ -6906,8 +6961,13 @@ static NTSTATUS submit(void *p)
                     .index_buffer = o[1],
                 };
                 [render setObjectBytes:args length:sizeof(args) atIndex:4];
-                [render setObjectBytes:&info length:sizeof(info) atIndex:5];
-                [render setMeshBytes:&info length:sizeof(info) atIndex:5];
+                object_scratch = false;
+                if (!reuse_args || !has_info || memcmp(&last_info, &info, sizeof(info))) {
+                    [render setObjectBytes:&info length:sizeof(info) atIndex:5];
+                    [render setMeshBytes:&info length:sizeof(info) atIndex:5];
+                    last_info = info;
+                    has_info = true;
+                }
                 render_dirty = 1;
                 [render drawMeshThreadgroups:MTLSizeMake((count + vertices - 1) / vertices, instances, 1)
                  threadsPerObjectThreadgroup:MTLSizeMake(vertices, 1, 1)
@@ -7236,7 +7296,9 @@ static NTSTATUS submit(void *p)
             case K_EXPAND_RECTS_INDIRECT: {
                 if (len < 9 || !render) { ok = 0; break; }
                 if (rect_scratch && rect_offs && rect_seen < rect_expands) {
-                    [render setVertexBuffer:rect_scratch offset:rect_offs[rect_seen++] atIndex:6 + (o[0] & 0xffffffffu)];
+                    u64 slot = o[0] & 0xffffffffu;
+                    if (reuse_args && slot < 25) vertex_slots[slot] = NULL;
+                    [render setVertexBuffer:rect_scratch offset:rect_offs[rect_seen++] atIndex:6 + slot];
                     rect_expanded_next = 1;
                 }
                 break;
