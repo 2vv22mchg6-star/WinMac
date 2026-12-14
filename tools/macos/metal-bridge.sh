@@ -104,6 +104,7 @@ static int gpu_family;
 static id<MTLBuffer> ambient_cells, ambient_points;
 static id<MTLBuffer> ambient_depth;
 static id<MTLComputePipelineState> cached_gather, cached_raise;
+static MTLSize cached_raise_threads;
 static BOOL ambient_large_groups; // initialized by ambient_pipeline's dispatch_once
 
 // More batch files than this at the start: they are all removed and the archive starts again (macOS keeps compiled
@@ -4818,7 +4819,14 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
             if (gather && raise) {
                 cached_gather = [device newComputePipelineStateWithFunction:gather error:&e];
                 cached_raise = [device newComputePipelineStateWithFunction:raise error:&e];
-                if (cached_gather && cached_raise && (!ambient_large_groups || cached_raise.maxTotalThreadsPerThreadgroup >= 1024))
+                const char *wide = getenv("WINMAC_METAL_AMBIENT_CACHED_GROUPS");
+                if (cached_raise && wide && !strcmp(wide, "1")) {
+                    MTLSize limit = device.maxThreadsPerThreadgroup;
+                    BOOL supported = limit.width >= 16 && limit.height >= 48 && cached_raise.maxTotalThreadsPerThreadgroup >= 768;
+                    cached_raise_threads = supported ? MTLSizeMake(16, 48, 1) : MTLSizeMake(8, 8, 1);
+                }
+                if (cached_gather && cached_raise &&
+                    (cached_raise_threads.width || !ambient_large_groups || cached_raise.maxTotalThreadsPerThreadgroup >= 1024))
                     ambient_depth = [device newBufferWithLength:160 * 90 * sizeof(float) options:MTLResourceStorageModePrivate];
             }
             if (!ambient_depth)
@@ -7127,7 +7135,11 @@ static NTSTATUS submit(void *p)
                 // ambient_raise bounds-checks the last partial row and column.
                 MTLSize groups = MTLSizeMake(o[4], o[5], o[6]);
                 MTLSize threads = tgs[o[0]];
-                if (o[0] == 4 && ambient_large_groups) {
+                if (use_depth && cached_raise_threads.width) {
+                    threads = cached_raise_threads;
+                    groups.width = (groups.width * 8 + threads.width - 1) / threads.width;
+                    groups.height = (groups.height * 8 + threads.height - 1) / threads.height;
+                } else if (o[0] == 4 && ambient_large_groups) {
                     groups.width = (groups.width + 3) / 4;
                     groups.height = (groups.height + 3) / 4;
                     threads = MTLSizeMake(32, 32, 1);
