@@ -101,10 +101,10 @@ fn window_title() -> Option<String> {
     println!("cargo:rerun-if-changed={head}");
     let hash = git(&["rev-parse", "--short=7", "HEAD"])?;
     let Some(reference) = git(&["symbolic-ref", "-q", "HEAD"]) else {
-        return Some(format!("WinMac {hash} (detached)"));
+        return Some(format!("WinMac | {hash} (detached)"));
     };
     let path = git(&["rev-parse", "--git-path", &reference])?;
     println!("cargo:rerun-if-changed={path}");
     let branch = reference.strip_prefix("refs/heads/")?;
-    Some(format!("WinMac {hash} ({branch})"))
+    Some(format!("WinMac | {hash} ({branch})"))
 }
