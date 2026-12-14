@@ -431,12 +431,7 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                             }
                         }
                         if slots_n >= 4096 && ranges.len() >= 4 {
-                            use rayon::prelude::*;
-                            let workers = rayon::current_num_threads().clamp(1, 6);
-                            let chunk = ranges.len().div_ceil(workers);
-                            ranges.par_chunks(chunk).for_each(|slice| {
-                                twin.sync_ranges(slice, start, step);
-                            });
+                            twin.sync_batches(&ranges, start, step);
                         } else if !ranges.is_empty() {
                             twin.sync_ranges(&ranges, start, step);
                         }
@@ -477,12 +472,7 @@ fn sync(ran: Option<&dyn Fn() -> bool>) {
                         }
                     }
                     if ranges.len() >= 4 {
-                        use rayon::prelude::*;
-                        let workers = rayon::current_num_threads().clamp(1, 6);
-                        let chunk = ranges.len().div_ceil(workers);
-                        ranges.par_chunks(chunk).for_each(|slice| {
-                            twin.sync_ranges(slice, start, step);
-                        });
+                        twin.sync_batches(&ranges, start, step);
                     } else if !ranges.is_empty() {
                         twin.sync_ranges(&ranges, start, step);
                     }
