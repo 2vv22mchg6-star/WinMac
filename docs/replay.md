@@ -1,5 +1,8 @@
 # Recording a frame and running it again
 
+For synthetic presentation and compute fixtures on macOS, see
+[Offline Metal replay](frame-replay.md). The two tools use different file formats.
+
 WinMac can write down one frame of the D3D12 work its host layer sends
 (with the memory that work reads) in a run of a title, and run that frame
 again without the title, in seconds, as often as asked: to see what the

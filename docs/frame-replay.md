@@ -1,0 +1,72 @@
+# Offline Metal replay
+
+Use `tools/macos/frame-replay.sh` to generate a synthetic input, replay a
+small set of Metal passes and compare the final output with the reference
+stored in the file. The tool runs on macOS with the command line developer
+tools and a Metal device. It builds `target/frame-replay` on first use.
+It does not start Wine, a launcher or a game.
+
+## Quick start
+
+Run these commands from the checkout root. Use new paths outside the
+checkout for fixtures, exported results and traces. Keep all captures local.
+
+```sh
+tool=tools/macos/frame-replay.sh
+out=$(mktemp -d "${TMPDIR:-/tmp}/winmac-replay.XXXXXX")
+"$tool" lighting "$out/light.wmf2"
+"$tool" inspect "$out/light.wmf2"
+"$tool" replay "$out/light.wmf2" 10 "$out/replay"
+"$tool" compare-raise "$out/light.wmf2" 120 "$out/groups"
+"$tool" profile-raise "$out/light.wmf2" 120 "$out/stages"
+```
+
+`inspect` checks metadata, dispatch descriptions and resource lengths
+without creating a Metal device. The sample is a binary property list.
+Use fixtures you generated locally. `replay` accepts 1 to 1,000 iterations
+and defaults to 10. Omit the final directory to print results only.
+
+## Fixtures
+
+| Command | Format | Work covered |
+| --- | --- | --- |
+| `single` | V1 `.wmf1` | Present a single plane |
+| `fixture` | V1 `.wmf1` | Present and check the frame generation guard |
+| `lighting` | V2 `.wmf2` | Gather lighting and shade using cached depth |
+| `reflection` | V2 `.wmf2` | Limit reflection history brightness with `ambient_hold` |
+| `motion` | V2 `.wmf2` | Repair motion vectors with R32Float depth |
+| `depth-motion` | V2 `.wmf2` | Reconstruct the depth plane of a depth/stencil texture for motion repair |
+
+V1 exports PNGs. V2 exports raw output buffers and `report.json` with
+the device, pass descriptions, GPU timing samples, median, P99 and final
+output differences. `trace FILE NEW.gputrace` records a replay for Xcode
+on devices supporting trace documents.
+
+## Comparisons
+
+- `compare` alternates the two lighting gather kernels. The recorded
+  kernel determines success. Inspect the other kernel's differences in
+  the report even when the command succeeds.
+- `profile` times each V2 pass in a separate command buffer. Compare
+  whole-chain times separately because submission boundaries differ.
+- `compare-raise` keeps the gather kernel fixed and alternates 8×8 and
+  16×48 shading groups. `profile-raise` measures the same pair by pass.
+  Both variants must match. Set `WINMAC_REPLAY_WIDE_RAISE=1` when creating
+  a lighting fixture to record 16×48 as its baseline.
+
+V2 excludes one warm-up, alternates comparison order, and restores the
+initial light texture before each iteration. It checks final outputs only.
+Exit status 2 indicates a reference mismatch. Status 1 indicates an
+input, device or execution error.
+
+## Scope
+
+Presentation and motion sources come from `tools/macos/metal-bridge.sh`.
+The lighting fixture uses its own 96×54 grid and requires 32 SIMD lanes.
+The wide variant also requires support for 768 threads in a 16×48 group.
+These timings describe the fixture, not game FPS or the runtime's 160×90
+lighting path. This tool does not install live capture hooks or load
+[D3D12 replay](replay.md) directories.
+
+Run `tools/macos/tests/frame-replay.sh` on a compatible Mac with Python 3
+to check fixture generation, replay, reference mismatches and invalid inputs.
