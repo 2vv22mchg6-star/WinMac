@@ -212,6 +212,15 @@ impl Wide {
     }
 }
 
+/// The title's NUL-terminated wide path, without the NUL.
+fn title_path<'a>(path: *const u16) -> &'a [u16] {
+    // SAFETY: the title passes a NUL-terminated path (not null: the caller checks).
+    unsafe {
+        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+        std::slice::from_raw_parts(path, len)
+    }
+}
+
 fn wide(path: *const u16) -> Wide {
     if path.is_null() {
         return Wide(path, None);
@@ -278,6 +287,69 @@ fn widen(mode: *const c_char) -> Vec<u16> {
 type Handle = *mut c_void;
 type File = *mut c_void;
 
+/// `INVALID_HANDLE_VALUE`.
+const NO_HANDLE: Handle = usize::MAX as Handle;
+
+/// `WINMAC_SKIP_MOVIES=<names>`: movie files the title is told are not
+/// there, so it goes on without playing them (its intro movies). Names are
+/// file names, case ignored, with `*` for any run of characters and `,`
+/// between them (`intro*.bk2,logo.bk2`); `all` is every Bink movie. Unset
+/// or empty: none. Each Bink movie the title opens is logged once with its
+/// name, to choose from. A title may wait for a movie it cannot open:
+/// leave the switch unset if it does.
+fn skipped_movie(path: &[u16]) -> bool {
+    static NAMES: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let names = NAMES.get_or_init(|| {
+        let names = std::env::var("WINMAC_SKIP_MOVIES").unwrap_or_default();
+        if !names.is_empty() {
+            tracing::info!(names = %names, "WINMAC_SKIP_MOVIES: these movies are not played");
+        }
+        names
+    });
+    let path = String::from_utf16_lossy(path);
+    let name = path.rsplit(['\\', '/']).next().unwrap_or(&path).to_lowercase();
+    if !is_movie(&name) {
+        return false;
+    }
+    let skip = skips(names, &name);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&name) {
+        tracing::info!(movie = %name, skipped = skip, "a Bink movie opened (WINMAC_SKIP_MOVIES)");
+        seen.push(name);
+    }
+    skip
+}
+
+/// A Bink movie's file name (lower case): Bink 2's `.bk2` or Bink's `.bik`.
+fn is_movie(name: &str) -> bool {
+    name.ends_with(".bk2") || name.ends_with(".bik")
+}
+
+/// Whether the movie `name` (lower case) is one of `names` (as
+/// [`skipped_movie`] reads them).
+fn skips(names: &str, name: &str) -> bool {
+    names.split(',').map(str::trim).filter(|n| !n.is_empty()).any(|n| {
+        n.eq_ignore_ascii_case("all") || matches(n.to_lowercase().as_bytes(), name.as_bytes())
+    })
+}
+
+/// Whether `text` matches `pattern`, where `*` stands for any run of bytes.
+fn matches(pattern: &[u8], text: &[u8]) -> bool {
+    match pattern.split_first() {
+        None => text.is_empty(),
+        Some((b'*', rest)) => (0..=text.len()).any(|i| matches(rest, &text[i..])),
+        Some((c, rest)) => text.first() == Some(c) && matches(rest, &text[1..]),
+    }
+}
+
+/// What opening a skipped movie gives: no handle, and "file not found".
+fn no_movie() -> Handle {
+    // SAFETY: plain call.
+    unsafe { windows_sys::Win32::Foundation::SetLastError(windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND) };
+    NO_HANDLE
+}
+
 // kernel32 and its file API sets.
 
 pub extern "system" fn CreateFileW(
@@ -290,6 +362,9 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide(path);
+    if !path.is_null() && skipped_movie(title_path(path)) {
+        return no_movie();
+    }
     host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
@@ -345,6 +420,9 @@ pub extern "system" fn CreateFile2(
     params: *const c_void,
 ) -> Handle {
     let p = wide(path);
+    if !path.is_null() && skipped_movie(title_path(path)) {
+        return no_movie();
+    }
     host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
         access,
@@ -818,6 +896,23 @@ mod tests {
 
     fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()
+    }
+
+    /// `WINMAC_SKIP_MOVIES`: names are matched case ignored with `*`, only
+    /// Bink movies are ever skipped, and `all` is every one of them.
+    #[test]
+    fn movies_are_skipped_by_name() {
+        assert!(is_movie("intro.bk2") && is_movie("logo.bik") && !is_movie("intro.bk2.txt") && !is_movie("world.pak"));
+        assert!(skips("intro*.bk2", "intro_4k.bk2"));
+        assert!(skips(" logo.bk2 , INTRO*.BK2", "intro.bk2"));
+        assert!(skips("*logo*", "studio_logo_a.bk2"));
+        assert!(!skips("intro*.bk2", "credits.bk2"));
+        assert!(!skips("intro.bk2", "intro2.bk2"));
+        assert!(!skips("", "intro.bk2") && !skips(",", "intro.bk2"));
+        assert!(skips("all", "anything.bk2"));
+        // Not a movie: never skipped, whatever the names say.
+        let pak = w(r"C:\game\data.pak");
+        assert!(!skipped_movie(&pak[..pak.len() - 1]));
     }
 
     #[test]
