@@ -8,8 +8,8 @@ The adapter verifies each supported source tree separately. Each version
 requires the matching graph revision, v3 and v5 respectively.
 AMD describes the upstream algorithm in
 [FSR Upscaling](https://gpuopen.com/amd-fsr-upscaling/).
-This is an experimental Apple Silicon integration. Frame generation and image
-sharpening are outside the adapter.
+This is an experimental Apple Silicon integration. Image sharpening is
+outside the adapter; frame generation stays MetalFX's.
 
 ## Install
 
@@ -44,8 +44,9 @@ WINMAC_FSR4=1 tools/macos/repro-native.sh "/path/to/<the game's executable>.exe"
 ```
 
 `repro-native.sh` picks `target/metal-fsr4` when `WINMAC_FSR4` is `1` or `412`
-and that bridge is built, and turns frame generation off unless
-`WINMAC_METALFX_FG=1` asks for it (the two are not tested together). Without
+and that bridge is built. Frame generation keeps its usual setting: it takes
+the same depth and motion as before and FSR 4's picture, and has been played
+that way on a 24 GB M5 Pro. Without
 the bridge it says so and MetalFX temporal upscales as before. An explicit
 `BRIDGE_DIR` or `WINMAC_METAL_DLL` still wins.
 

@@ -41,7 +41,7 @@ let renderQuality = Option("UPSCALER_MODE", "Render quality",
 // (tools/macos/fsr4). Unset is FSR 4 Lite. Where the optional FSR 4 bridge is not installed, MetalFX temporal upscales.
 let upscaler = Option("FIDELITYFX_METALFX", "Upscaler",
     "fsr4-lite-pixfix:FSR 4 Lite + pixel fix|fsr4-full:FSR 4.1.1 full model|fsr4-full-exact:FSR 4.1.1 full, exact math|fsr4-full-lossy:FSR 4.1.1 full, lossy|temporal:MetalFX temporal|spatial:MetalFX spatial|bilinear:Bilinear|0:Game",
-    "FSR 4 needs its optional bridge (sh tools/macos/fsr4/install.sh) and 1920 × 1080 output, and runs without frame generation. Without the bridge, MetalFX temporal upscales. The full models cost more GPU time than Lite.")
+    "FSR 4 needs its optional bridge (sh tools/macos/fsr4/install.sh) and 1920 × 1080 output. Without the bridge, MetalFX temporal upscales. The full models cost more GPU time than Lite.")
 let display = [
     renderQuality,
     upscaler,
@@ -144,7 +144,7 @@ struct Settings: Codable {
         default: break
         }
         if !ProcessInfo.processInfo.isOperatingSystemAtLeast(.init(majorVersion: 26, minorVersion: 0, patchVersion: 0))
-            || values[upscaler.id] != "temporal" {
+            || (fsrMode == nil && values[upscaler.id] != "temporal") {
             options.removeAll { $0.id.hasPrefix("WINMAC_METALFX_FG") }
         }
         if values["WINMAC_METALFX_FG"] == "0" { options.removeAll { $0.id == "WINMAC_METALFX_FG_CLEAN" } }
@@ -158,14 +158,11 @@ struct Settings: Codable {
         if !folder.isEmpty { result["WINMAC_GAME_DIR"] = "Z:" + folder.replacingOccurrences(of: "/", with: "\\") }
         if keepLog { result["WINMAC_METAL_HITCH_MS"] = "100" }
         result.merge(extra.filter { $0.key == "WINEMSYNC" || Self.validCustomKey($0.key) }) { _, new in new }
-        // FSR 4 takes MetalFX temporal's place on the same inputs. Frame generation is left to repro-native.sh: off
-        // with the FSR 4 bridge (not tested together), its usual default where that bridge is not installed.
+        // FSR 4 takes MetalFX temporal's place on the same inputs, and frame generation works from them as before.
         if let mode = fsrMode {
             result[upscaler.id] = "temporal"
             result["WINMAC_FSR4"] = "412"
             result["WINMAC_FSR4_MODE"] = mode
-            result.removeValue(forKey: "WINMAC_METALFX_FG")
-            result.removeValue(forKey: "WINMAC_METALFX_FG_CLEAN")
         }
         result["WINMAC_GPU"] = "metal"
         if hardwareRays {

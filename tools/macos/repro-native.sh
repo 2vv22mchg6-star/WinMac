@@ -21,8 +21,6 @@ case "${WINMAC_FSR4:-0}" in
                 echo "repro-native: the FSR 4 bridge is older than its source (sh tools/macos/fsr4/install.sh builds it again); MetalFX temporal upscales" >&2
             elif [ -s "$REPO/target/metal-fsr4/x86_64-unix/winmac_metal.so" ] && [ -s "$fsr_dll" ]; then
                 BRIDGE_DIR=metal-fsr4
-                # Frame generation is not tested with FSR 4: off unless asked for.
-                export WINMAC_METALFX_FG="${WINMAC_METALFX_FG:-0}"
             else
                 echo "repro-native: FSR 4 is not installed (sh tools/macos/fsr4/install.sh); MetalFX temporal upscales" >&2
             fi
