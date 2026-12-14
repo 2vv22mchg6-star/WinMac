@@ -1632,10 +1632,31 @@ mod kept_cap_tests {
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
     }
 }
+fn trim_on_submission(store: &Mutex<Option<Mips>>, misses: &AtomicU64) {
+    let mut guard = match store.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            if misses.fetch_add(1, Relaxed) < 3 {
+                return;
+            }
+            store.lock().unwrap_or_else(|error| error.into_inner())
+        }
+    };
+    misses.store(0, Relaxed);
+    guard.get_or_insert_with(Mips::default).store.trim();
+}
+
 /// The store's look at the card's memory once a drain
 /// (`crate::metal::mipcard::drain`).
 pub(crate) fn submission() {
-    with_mips(|m| m.store.trim());
+    static DEFER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static MISSES: AtomicU64 = AtomicU64::new(0);
+    if *DEFER.get_or_init(|| std::env::var("WINMAC_TRIM_DEFER").as_deref() == Ok("1")) {
+        trim_on_submission(&MIPS, &MISSES);
+    } else {
+        with_mips(|state| state.store.trim());
+    }
 }
 /// Diagnostics builds with `WINMAC_KEPT_CHECK=1` (read once): a change
 /// answered from the store is still read and detiled as before, and the
@@ -2016,6 +2037,31 @@ pub fn on() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_successful_trim_resets_the_deferral_count() {
+        let store = Mutex::new(None);
+        let misses = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            let guard = store.lock().unwrap();
+            let worker = scope.spawn(|| {
+                for expected in 1..=3 {
+                    trim_on_submission(&store, &misses);
+                    assert_eq!(misses.load(Relaxed), expected);
+                }
+                trim_on_submission(&store, &misses);
+            });
+            let start = std::time::Instant::now();
+            while misses.load(Relaxed) < 4 && start.elapsed().as_secs() < 5 {
+                std::thread::yield_now();
+            }
+            assert_eq!(misses.load(Relaxed), 4);
+            drop(guard);
+            worker.join().unwrap();
+        });
+        assert_eq!(misses.load(Relaxed), 0);
+        assert!(store.lock().unwrap().is_some());
+    }
 
     /// A handle is bit 62, a generation and an index; a view's record
     /// carries its 40 low bits and gives the handle back; generation 0 and
