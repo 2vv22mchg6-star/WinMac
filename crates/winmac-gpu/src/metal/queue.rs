@@ -22,6 +22,9 @@ use crate::list::metal::Segment;
 use crate::object::This;
 use crate::queue::Written;
 
+mod packets;
+use packets::Packet;
+
 /// What a serial owes once the GPU has run it.
 #[derive(Default)]
 struct Owed {
@@ -103,7 +106,7 @@ struct State {
 enum SubmitJob {
     Batch {
         seq: u64,
-        words: Vec<u64>,
+        words: Packet,
         keep_bytes: Vec<Vec<u128>>,
         owed: Owed,
     },
@@ -380,7 +383,10 @@ fn pump(s: &mut State) -> u32 {
     let State { held, .. } = s;
     let fence = |f: usize| pending_fence_value(f);
     let submit_chunk = |items: Vec<(Arc<Segment>, bool)>| {
-        let mut batch_words: Vec<u64> = Vec::new();
+        static REUSE: OnceLock<bool> = OnceLock::new();
+        let reuse = *REUSE.get_or_init(|| crate::switch::on("WINMAC_PACKET_REUSE"));
+        let first_words = items.first().map_or(0, |(segment, _)| segment.stream.words().len());
+        let mut batch_words = Packet::for_batch(reuse, items.len(), first_words);
         let mut keep_bytes: Vec<Vec<u128>> = Vec::new();
         let mut o = Owed::default();
         let mut any_commands = false;
@@ -396,7 +402,7 @@ fn pump(s: &mut State) -> u32 {
             o.writes.extend_from_slice(&segment.after);
             let has_commands = !segment.stream.is_empty();
             if step_barrier(any_commands, &mut pending_barrier, need_barrier, has_commands) {
-                batch_words.push(super::Stream::BARRIER_WORD);
+                batch_words.barrier();
             }
             if has_commands {
                 // Depth/stencil textures with compute-writable twins: bring the side
@@ -412,7 +418,7 @@ fn pump(s: &mut State) -> u32 {
                     }
                 }
                 if !prelude.is_empty() {
-                    batch_words.extend_from_slice(prelude.sealed());
+                    batch_words.stream(prelude);
                 }
                 // The title addresses it names, where they are mapped now;
                 // skip re-resolution when no active mapping changed since recording
@@ -433,10 +439,10 @@ fn pump(s: &mut State) -> u32 {
                 };
                 segment.expand_rects();
                 if let Some((w, b)) = resolved {
-                    batch_words.extend_from_slice(&w);
+                    batch_words.resolved(w);
                     keep_bytes.push(b);
                 } else {
-                    batch_words.extend_from_slice(segment.stream.words());
+                    batch_words.segment(&segment);
                 }
                 any_commands = true;
             }
@@ -690,6 +696,7 @@ fn workers() {
     STARTED.get_or_init(|| {
         let _ = std::thread::Builder::new().name("winmac metal submit".into()).spawn(|| {
             let Some(m) = super::metal() else { return };
+            let mut scratch = Vec::new();
             loop {
                 let job = {
                     let mut q = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
@@ -706,16 +713,13 @@ fn workers() {
                     // and coalesce back-to-back queued non-empty Batches up to 56k words so
                     // steady-state CB count stays low while an idle queue still commits immediately.
                     let mut job = match first {
-                        SubmitJob::Uploads { seq: up_seq, mut stream, staging }
+                        SubmitJob::Uploads { seq: up_seq, stream, staging }
                             if matches!(q.front(), Some(SubmitJob::Batch { words, .. }) if !words.is_empty()) =>
                         {
                             let Some(SubmitJob::Batch { seq: b_seq, words, keep_bytes, mut owed }) = q.pop_front() else {
                                 unreachable!()
                             };
-                            let up = stream.sealed();
-                            let mut combined = Vec::with_capacity(up.len() + words.len());
-                            combined.extend_from_slice(up);
-                            combined.extend_from_slice(&words);
+                            let combined = words.prepend(stream);
                             owed.staging.extend(staging);
                             SubmitJob::Batch { seq: up_seq.max(b_seq), words: combined, keep_bytes, owed }
                         }
@@ -736,8 +740,7 @@ fn workers() {
                                 unreachable!()
                             };
                             *seq = (*seq).max(next_seq);
-                            words.push(super::Stream::BARRIER_WORD);
-                            words.extend_from_slice(&next_words);
+                            words.join(next_words);
                             keep_bytes.extend(next_keep);
                             owed.writes.extend(next_owed.writes);
                             owed.signals.extend(next_owed.signals);
@@ -772,7 +775,10 @@ fn workers() {
                             }
                             continue;
                         }
-                        let res = m.submit_words(&words);
+                        let res = m.submit_words(words.payload(&mut scratch));
+                        if scratch.capacity() > 128 * 1024 {
+                            scratch = Vec::new();
+                        }
                         drop(keep_bytes);
                         let serial = match res {
                             Ok(serial) => {
