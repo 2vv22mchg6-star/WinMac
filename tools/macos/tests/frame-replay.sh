@@ -250,4 +250,41 @@ for name, hits, fallback in [("native",18,0), ("stride",0,18), ("grid",0,6)]:
     assert (folder/"preset25.bin").read_bytes() == (folder/"dxil.bin").read_bytes()
 PY
 fi
+"$tool" shadow blur.wmf2 4
+"$tool" inspect blur.wmf2
+if "$tool" shadow blur.wmf2 3; then exit 1; fi
+if "$tool" shadow invalid-radius.wmf2 nan; then exit 1; fi
+if "$tool" replay blur.wmf2 1; then exit 1; fi
+if [ -n "${WINMAC_TEST_SHADOW_CACHE:-}" ]; then
+    horizontal=$(find "$WINMAC_TEST_SHADOW_CACHE/f0" -name '79bd82084a62*' -type f -print -quit)
+    vertical=$(find "$WINMAC_TEST_SHADOW_CACHE/d3" -name '60034eea1ab4*' -type f -print -quit)
+    if "$tool" compare-shadow "$vertical" horizontal blur.wmf2 1; then exit 1; fi
+    "$tool" shadow fractional.wmf2 2.5
+    "$tool" shadow fallback.wmf2 3.25
+    "$tool" compare-shadow "$horizontal" horizontal blur.wmf2 3 along
+    "$tool" compare-shadow "$vertical" vertical blur.wmf2 3 across
+    "$tool" compare-shadow "$horizontal" horizontal fractional.wmf2 3 fractional
+    "$tool" compare-shadow "$vertical" vertical fallback.wmf2 3 restored
+    python3 - <<'PY'
+import json
+import struct
+from pathlib import Path
+
+for name in ("along", "across", "fractional", "restored"):
+    folder = Path(name)
+    report = json.loads((folder/"report.json").read_text())
+    assert report["match"] and report["synthetic"]
+    assert report["native"] == (0 if name == "restored" else 3)
+    assert report["native"] + report["fallback"] == 3
+    assert report["diff"]["elements"] == 65536
+    pixels = (folder/"paired.bin").read_bytes()
+    assert pixels == (folder/"dxil.bin").read_bytes()
+    assert len(pixels) == 256*256*8
+    if name in ("along", "across"):
+        edge = struct.unpack_from("<4e",pixels,(175*256+92)*8)
+        assert edge[1] == (0.375 if name=="along" else 0.0)
+        assert edge[2] == (4.0 if name=="along" else 1.5126953125)
+        assert edge[3] == 0.0
+PY
+fi
 echo 'Frame replay checks passed'

@@ -107,6 +107,8 @@ static void fixture(NSString *path, id<MTLCommandQueue> queue, id<MTLLibrary> li
 #include "matmul-native.h"
 #include "matmul-dxil.h"
 #include "matmul-layout.h"
+#include "../bridge/shadow-blur.h"
+#include "shadow-replay.h"
 
 
 static NSDictionary *load(NSString *path)
@@ -122,6 +124,7 @@ static NSDictionary *load(NSString *path)
     if (version == 2) {
         if ([frame[@"kernel"] isEqual:layoutName]) layoutValidate(frame);
         else if ([frame[@"kernel"] isEqual:mmName]) mmValidate(frame);
+        else if ([frame[@"kernel"] isEqual:@"density_shadow"]) shadowValidate(frame);
         else v2Validate(frame);
         return frame;
     }
@@ -222,6 +225,20 @@ int main(int argc, char **argv)
         NSString *usage = @"frame-replay.sh fixture|single|motion|depth-motion|lighting|reflection|matmul|inspect FILE  or  matmul-layout|matmul-wide FILE [M K N]  or  compare-dxil|compare-mixed VSH2_FILE FILE [iterations [new-output-directory]]  or  replay|compare|profile|compare-raise|profile-raise|compare-matmul FILE [iterations [new-output-directory]]  or  trace FILE OUTPUT.gputrace";
         check(argc >= 3, usage);
         NSString *mode = @(argv[1]);
+        if ([mode isEqual:@"shadow"]) {
+            check(argc == 4, @"shadow FILE RADIUS");
+            shadowFixture(absolute_path(@(argv[2])), argv[3]);
+            return 0;
+        }
+        if ([mode isEqual:@"compare-shadow"]) {
+            check(argc >= 4 && argc <= 6, @"Expected axis, file and optional count and output directory");
+            NSDictionary *sample = load(absolute_path(@(argv[3])));
+            check([sample[@"kernel"] isEqual:@"density_shadow"], @"Expected a density shadow sample");
+            long iterations = argc > 4 ? strtol(argv[4], NULL, 10) : 100;
+            check(iterations > 0 && iterations <= 1000 &&
+                  (argc <= 4 || !argv[4][strspn(argv[4], "0123456789")]), @"Invalid count");
+            return shadowRun(sample, @(argv[2]), (int)iterations, argc == 6 ? absolute_path(@(argv[5])) : nil) ? 0 : 2;
+        }
         if ([mode isEqual:@"matmul-layout"] || [mode isEqual:@"matmul-wide"]) {
             check(argc == 3 || argc == 6, @"matmul-layout|matmul-wide FILE [M K N] (multiples of 8)");
             layoutFixture(absolute_path(@(argv[2])),argc == 6 ? argv+3 : NULL,[mode isEqual:@"matmul-wide"]);
@@ -244,6 +261,7 @@ int main(int argc, char **argv)
         NSString *path = absolute_path(@(argv[2]));
         NSDictionary *frame = play || inspect || trace ? load(path) : nil;
         if (inspect) return 0;
+        check(![frame[@"kernel"] isEqual:@"density_shadow"], @"Use compare-shadow with the original shader cache");
         BOOL compute = kernel || [frame[@"version"] isEqual:@2];
         BOOL aligned = [frame[@"kernel"] isEqual:layoutName];
         if (original) check(aligned, @"compare-dxil requires a matmul-layout sample");

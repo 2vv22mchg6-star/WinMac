@@ -132,3 +132,36 @@ when the shader comes from a cache.
 mock encoder. Set `WINMAC_TEST_MATMUL_CACHE` to the verified cache path
 to include the optional converter checks in `tools/macos/tests/frame-replay.sh`.
 Keep samples, cache files, binaries, traces and reports outside the repository.
+
+## Density shadow blur
+
+`shadow FILE RADIUS` writes a synthetic 256×256 RGBA16Float texture with
+random values, a hard edge and a bright row. The radius must be finite
+and between 0 and 32. Use `inspect` to check the sample. Comparison needs
+your own horizontal or vertical VSH2 file and the same local converter
+setup as `compare-dxil`. Set `horizontal` and `vertical` to the respective
+absolute file paths. The helper checks each file's size and SHA-256 digest
+and verifies the reconstructed DXIL fingerprint before conversion.
+
+```sh
+tool=tools/macos/frame-replay.sh
+out=$(mktemp -d)
+"$tool" shadow "$out/blur.wmf2" 4
+"$tool" inspect "$out/blur.wmf2"
+"$tool" compare-shadow "$horizontal" horizontal "$out/blur.wmf2" 100 "$out/h"
+"$tool" compare-shadow "$vertical" vertical "$out/blur.wmf2" 100 "$out/v"
+```
+
+Each path warms up four times. The tool alternates submission order for
+1–1000 measured iterations per path (default 100). An optional new output
+directory receives `dxil.bin`, `paired.bin` and `report.json`. The report
+includes GPU timings, native and fallback counts and the final pixel
+comparison. Exit status 2 indicates a pixel mismatch.
+
+Try radius 2.5 for paired sampling and 3.25 for indirect DXIL fallback.
+Check the counts before interpreting a match. A fallback compares DXIL
+against itself. These synthetic inputs cannot establish in-game hit rates.
+
+Set `WINMAC_TEST_SHADOW_CACHE` to the absolute shader cache directory
+containing the `f0` and `d3` subdirectories to run the optional comparisons
+in `tools/macos/tests/frame-replay.sh`.

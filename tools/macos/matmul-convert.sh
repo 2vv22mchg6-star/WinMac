@@ -8,11 +8,16 @@ if [[ ! -f "$WINMAC_MSC_LIB" ]]; then
     echo "Set WINMAC_MSC_LIB to the local x86_64 Metal IR converter" >&2
     exit 1
 fi
-size=66593
-hash=47dce8e4779d89e38377d3f235a82e281f6b45cf551a120deb1f29094a8e9a20
+target=${3:-matmul}
+case "$target" in
+    matmul) size=66593; hash=47dce8e4779d89e38377d3f235a82e281f6b45cf551a120deb1f29094a8e9a20 ;;
+    vertical) size=3884; hash=6878ec2630e6cfe193c0367d06435c02127b67c93576bdcf859bf04e92282374 ;;
+    horizontal) size=3884; hash=3e80c6f37cb47cb94f63896a93d024a1387e26907ae63078ccd87b830beb1f35 ;;
+    *) exit 1 ;;
+esac
 if [[ ! -f "$cache" || $(stat -f %z "$cache") != "$size" ||
       $(shasum -a 256 < "$cache" | cut -d' ' -f1) != "$hash" ]]; then
-    echo "Expected the verified MatMul VSH2 file" >&2
+    echo "Expected the verified $target VSH2 file" >&2
     exit 1
 fi
 {
@@ -34,7 +39,7 @@ int main(int argc, char **argv) {
         char reason[512]={};
         if (!load_converter(reason,sizeof reason)) { fprintf(stderr,"%s\n",reason); return 1; }
         NSData *data=NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
-        if (data.length!=66612) return 1;
+        if (data.length!=66612 && data.length!=3860) return 1;
         IRCompiler *compiler=ir.CompilerCreate();
         if (!compiler) return 1;
         configure(compiler);
@@ -42,7 +47,7 @@ int main(int argc, char **argv) {
         IRError *error=NULL;
         IRObject *program=input ? ir.CompileAndLink(compiler,NULL,input,&error) : NULL;
         if (!program) {
-            fprintf(stderr,"MatMul conversion failed (%u)\n",error ? ir.ErrorCode(error) : 0);
+            fprintf(stderr,"DXIL conversion failed (%u)\n",error ? ir.ErrorCode(error) : 0);
             return 1;
         }
         IRMetalLibBinary *library=ir.LibCreate();
@@ -62,5 +67,5 @@ int main(int argc, char **argv) {
 OBJC
 } | /usr/bin/clang -arch x86_64 -O2 -fobjc-arc -framework Foundation -framework Metal \
     -Wl,-stack_size,0x4000000 -x objective-c - -o "$work/convert"
-(cd "$root" && cargo run --quiet --locked --offline -p winmac-shader --example matmul_dxil) < "$cache" |
+(cd "$root" && cargo run --quiet --locked --offline -p winmac-shader --example matmul_dxil -- "$target") < "$cache" |
     "$work/convert" "$work/original.metallib"
