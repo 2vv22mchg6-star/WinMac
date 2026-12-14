@@ -292,6 +292,11 @@ const DRAW_MS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-ms.d
 /// the pixel program's colour from its user data.
 #[cfg(winmac_dxc_metal)]
 fn draw_triangle(name: &str, mesh: bool) {
+    check_triangle(name, mesh, DRAW_PS, [64, 128, 191, 255]);
+}
+
+#[cfg(winmac_dxc_metal)]
+fn check_triangle(name: &str, mesh: bool, fragment: &[u8], want: [u8; 4]) {
     use winmac_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
     let Some(m) = bridge(name) else { return };
     // The pipeline's root signature: 4 dwords of user data for the pixel
@@ -303,7 +308,7 @@ fn draw_triangle(name: &str, mesh: bool) {
     };
     let first_stage = if mesh { Visibility::Mesh } else { Visibility::Vertex };
     let first = with_root_signature(if mesh { DRAW_MS } else { DRAW_VS }, &layout.for_stage(first_stage).serialize()).unwrap();
-    let pixel = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    let pixel = with_root_signature(fragment, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
     const RGBA8_UNORM: u64 = 70;
     let mut targets = RenderTargets { samples: 1, topology: 3, ..Default::default() };
     targets.colors[0] = RGBA8_UNORM;
@@ -346,7 +351,6 @@ fn draw_triangle(name: &str, mesh: bool) {
     assert_eq!(m.errors(), 0, "a command buffer ended in an error");
     let mut pixels = vec![0u8; 64 * 64 * 4];
     m.texture_region(target.handle, false, (64, 64), pixels.as_mut_ptr(), 256);
-    let want = [64u8, 128, 191, 255];
     let wrong = pixels.chunks(4).filter(|p| p.iter().zip(want).any(|(&a, b)| a.abs_diff(b) > 1)).count();
     assert_eq!(wrong, 0, "{wrong} of 4096 pixels are not {want:?}; the first is {:?}", &pixels[..4]);
     for h in [target.handle, pipeline.handle] {
@@ -417,6 +421,40 @@ fn a_vertex_and_pixel_pipeline_draws_with_its_own_root_signatures() {
 #[test]
 fn a_mesh_and_pixel_pipeline_draws_with_its_own_root_signatures() {
     draw_triangle("a_mesh_and_pixel_pipeline_draws_with_its_own_root_signatures", true);
+}
+
+#[cfg(winmac_dxc_metal)]
+#[test]
+fn static_glass_scales_rgb_together_and_keeps_alpha() {
+    use winmac_shader::dxbc::Container;
+    use winmac_shader::emit::{Options, emit_with};
+    use winmac_shader::native::{HwStage, NativeProgram, StageIo};
+    use winmac_shader::{io, ir, resource, structure};
+
+    let mut words = Vec::new();
+    for (register, value) in [0.25f32, 0.5, 0.75, 0.5].into_iter().enumerate() {
+        words.extend([0x7E00_02FF | (register as u32) << 17, value.to_bits()]);
+    }
+    words.extend([0xF800_180F, 0x0302_0100, 0xBF81_0000]);
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ps { inputs: vec![], input_addr: 0, db_shader_control: 0, patches: vec![] },
+        code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+    };
+    let container = Container::parse(DRAW_PS).unwrap();
+    let program = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+    let flow = structure::structure(&program).unwrap();
+    let resources = resource::track(&program, &native.layout, native.stage, Some(&flow)).unwrap();
+    let inputs = io::raise(&program, &native).unwrap();
+    for (limit, expected) in [(None, [64, 128, 191, 128]), (Some(2.0f32), [64, 128, 191, 128]), (Some(0.25), [19, 39, 58, 128])] {
+        let options = Options { reflection_limit: limit.map(f32::to_bits), ..Default::default() };
+        let shader = emit_with(&container, &native, &program, &flow, &inputs, &resources, options).unwrap();
+        check_triangle("static_glass_scales_rgb_together_and_keeps_alpha", true, &shader.dxil, expected);
+    }
 }
 
 #[cfg(winmac_dxc_metal)]

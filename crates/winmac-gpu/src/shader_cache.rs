@@ -623,6 +623,15 @@ pub(crate) fn translation_build(options: winmac_shader::emit::Options) -> &'stat
     } else {
         key
     };
+    let key = if let Some(limit) = options.reflection_limit {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&key);
+        hasher.update(b"glass source rgb rolloff v1");
+        hasher.update(&limit.to_le_bytes());
+        *hasher.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the marks left out or left to the host (mac, prep115:
     // `WINMAC_READ_MARKS=0|host|verify`, `WINMAC_WRITE_MARKS=0`); both
     // in the shader, as before, nothing.
@@ -727,6 +736,7 @@ pub(crate) fn runtime_options() -> winmac_shader::emit::Options {
         halves_fast_first: crate::mac_switches::fast_first(),
         halves_exec_ballot: crate::mac_switches::exec_ballot(),
         fast_flush: crate::mac_switches::fast_flush(),
+        reflection_limit: None,
         // mac (prep115): `WINMAC_READ_MARKS`, `WINMAC_WRITE_MARKS`.
         no_read_marks: crate::marks::read_marks() == crate::marks::ReadMarks::Off,
         no_write_marks: !crate::marks::write_marks(),
@@ -1524,6 +1534,14 @@ mod tests {
         let fast = winmac_shader::emit::Options { fast_math: true, ..off };
         assert_ne!(translation_build(fast), translation_build(winmac_shader::emit::Options { fast_flush: true, ..fast }));
         assert_eq!(translation_build(off), translation_build(winmac_shader::emit::Options { fast_flush: false, ..off }));
+    }
+
+    #[test]
+    fn glass_highlights_get_separate_cache_keys() {
+        let off = winmac_shader::emit::Options::default();
+        let limit = |value: f32| winmac_shader::emit::Options { reflection_limit: Some(value.to_bits()), ..off };
+        assert_ne!(translation_build(off), translation_build(limit(0.25)));
+        assert_ne!(translation_build(limit(0.25)), translation_build(limit(0.5)));
     }
 
     /// Each kind of mark left out (mac, prep115: `WINMAC_READ_MARKS=0`,

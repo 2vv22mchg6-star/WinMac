@@ -268,7 +268,7 @@ impl Shader {
                                 && winmac_shader::emit::mesh_outputs(&t.host.dxil)
                                     .is_some_and(|o| o.bytes() > link_mesh_over()))
                     });
-                    if !keep {
+                    if !keep && !metal::keep_glass_source(self) {
                         *container = Vec::new();
                     }
                     done

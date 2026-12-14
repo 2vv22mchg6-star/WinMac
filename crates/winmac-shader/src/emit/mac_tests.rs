@@ -54,6 +54,22 @@ fn colour() -> Vec<u32> {
     w
 }
 
+#[test]
+fn glass_highlights_require_a_full_rgb_export_to_target_zero() {
+    let off = Mac::default();
+    let on = Mac { reflection_limit: Some(0.25f32.to_bits()), ..off };
+    let mut words = colour();
+    let render = |words: &[u32], output, setting| lowered(&pixel(words, 0x50, POSITION), vec![output], setting).dxil;
+    assert_ne!(render(&words, target(), off), render(&words, target(), on));
+    let invalid = Mac { reflection_limit: Some(f32::NAN.to_bits()), ..off };
+    assert_eq!(render(&words, target(), off), render(&words, target(), invalid));
+    words[4] = 0xF800_1808;
+    assert_eq!(render(&words, target(), off), render(&words, target(), on));
+    words[4] = 0xF800_181F;
+    let second = || element("SV_Target", 16, 9, Some(1), 4);
+    assert_eq!(render(&words, second(), off), render(&words, second(), on));
+}
+
 /// A pixel program that also exports depth (`exp mrtz v0`), not last.
 fn colour_and_depth() -> Vec<u32> {
     let mut w: Vec<u32> = (0..4).map(|k| v_mov(k, 128 + u32::from(k))).collect();
@@ -151,6 +167,7 @@ const EARLY: Mac = Mac {
     fast_first: false,
     exec_half_ballot: false,
     fast_flush: false,
+    reflection_limit: None,
     no_read_marks: false,
     no_write_marks: false,
     host_read_marks: false,
@@ -328,6 +345,7 @@ const WRITERS: Mac = Mac {
     fast_first: false,
     exec_half_ballot: false,
     fast_flush: false,
+    reflection_limit: None,
     no_read_marks: false,
     no_write_marks: false,
     host_read_marks: false,

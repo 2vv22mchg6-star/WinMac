@@ -286,6 +286,26 @@ fn dump_compute(hash: &str, container: &[u8], host: &winmac_shader::emit::HostSh
     let _ = std::fs::write(dir.join(format!("{hash}.compute.txt")), text);
 }
 
+const STATIC_GLASS_PIXEL: &str = "b37565055f2f7d3b";
+const STATIC_GLASS_MESH: &str = "ba8d52f4ea1a1bac";
+
+fn parse_glass_limit(value: &str) -> Option<f32> {
+    value.trim().parse::<f32>().ok().filter(|limit| (0.0001..=64.0).contains(limit))
+}
+
+fn glass_limit() -> Option<f32> {
+    static LIMIT: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| parse_glass_limit(&std::env::var("WINMAC_GLASS_LIMIT").ok()?))
+}
+
+pub(super) fn keep_glass_source(shader: &Shader) -> bool {
+    shader.stage == "pixel" && shader.hash == STATIC_GLASS_PIXEL && glass_limit().is_some()
+}
+
+fn static_glass(mesh: &str, pixel: &str, color: u64, blend: u64) -> bool {
+    mesh == STATIC_GLASS_MESH && pixel == STATIC_GLASS_PIXEL && color == 115 && blend == 0x788843c3
+}
+
 impl MetalPipeline {
     /// A Metal pipeline for one compute shader, or vertex (or mesh) and
     /// pixel shaders with the graphics state `g`; `None` (said once per
@@ -426,7 +446,31 @@ impl MetalPipeline {
             None if is_mesh => Program::Mesh(&containers[0]),
             None => Program::Vertex(&containers[0]),
         };
-        let pipeline = match m.render_pipeline(first, fragment, &targets, &inputs) {
+        let glass = if let Some(limit) = glass_limit()
+            && let (Some(ms), Some(ps)) = (mesh, find("pixel"))
+            && static_glass(&ms.hash, &ps.hash, targets.colors[0], targets.blend[0])
+            && Arc::ptr_eq(&stages[0].0, ms)
+            && stages.get(1).is_some_and(|(shader, _)| Arc::ptr_eq(shader, ps))
+        {
+            let mut options = ps.options.unwrap_or_else(crate::shader_cache::runtime_options);
+            options.reflection_limit = Some(limit.to_bits());
+            let bytes = ps.container.lock().unwrap_or_else(|error| error.into_inner()).clone();
+            let variant = super::translate("pixel", &bytes, Some(options)).0.ok()
+                .filter(|changed| changed.host.dxil != host[1].0.dxil)
+                .and_then(|changed| container(&changed.host, Visibility::Pixel).ok());
+            tracing::info!(limit, ready = variant.is_some(), "WINMAC_GLASS_LIMIT: static glass pixel shader");
+            variant
+        } else {
+            None
+        };
+        let result = match glass.as_deref() {
+            Some(bytes) => m.render_pipeline(first, Some(bytes), &targets, &inputs).or_else(|error| {
+                tracing::warn!(%error, "WINMAC_GLASS_LIMIT: retrying the original pipeline");
+                m.render_pipeline(first, fragment, &targets, &inputs)
+            }),
+            None => m.render_pipeline(first, fragment, &targets, &inputs),
+        };
+        let pipeline = match result {
             Ok(p) => p,
             Err(_) if crate::metal::not_cached() => return None,
             Err(e) => {
@@ -477,6 +521,19 @@ fn count_made(kind: usize, p: MetalPipeline) -> MetalPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_glass_requires_the_exact_pair_and_state() {
+        assert!(static_glass(STATIC_GLASS_MESH, STATIC_GLASS_PIXEL, 115, 0x788843c3));
+        assert!(!static_glass("other", STATIC_GLASS_PIXEL, 115, 0x788843c3));
+        assert!(!static_glass(STATIC_GLASS_MESH, "other", 115, 0x788843c3));
+        assert!(!static_glass(STATIC_GLASS_MESH, STATIC_GLASS_PIXEL, 114, 0x788843c3));
+        assert!(!static_glass(STATIC_GLASS_MESH, STATIC_GLASS_PIXEL, 115, 0));
+        assert_eq!(parse_glass_limit("0.25"), Some(0.25));
+        for value in ["", "0", "-1", "NaN", "inf", "65"] {
+            assert_eq!(parse_glass_limit(value), None);
+        }
+    }
 
     #[test]
     fn d3d12_render_state_values_become_metals() {

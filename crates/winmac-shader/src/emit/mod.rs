@@ -1021,6 +1021,7 @@ pub struct Options {
     /// is a constant. The same results, bit for bit. Mac (in the spirit of
     /// [`Options::fast_math`]). The shader cache keys on it.
     pub fast_flush: bool,
+    pub reflection_limit: Option<u32>,
     /// With [`Options::view_marks`]: no read marks (module notes, "Read
     /// marks"); write marks as before. The host then never learns which
     /// texture views a program takes from the heap reads, so views left
@@ -1671,6 +1672,7 @@ fn emit_form_with(
             fast_first: options.halves_fast_first,
             exec_half_ballot: options.halves_exec_ballot,
             fast_flush: options.fast_flush,
+            reflection_limit: options.reflection_limit,
             no_read_marks: options.no_read_marks,
             no_write_marks: options.no_write_marks,
             host_read_marks: options.host_read_marks,

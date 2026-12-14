@@ -11044,6 +11044,26 @@ impl<'a> Lower<'a> {
         let thread = (mesh && !ready.is_empty()).then(|| self.mesh_thread());
         // Stable: two stores of one channel keep their order.
         ready.sort_by_key(|&(id, col, ..)| (id, col));
+        if self.s.pixel && e.target == Target::Color(0)
+            && let Some(limit) = self.x.mac.reflection_limit.map(f32::from_bits)
+            && (0.0001..=64.0).contains(&limit)
+            && ready.len() >= 3
+            && ready[..3].iter().enumerate().all(|(channel, entry)| {
+                entry.0 == ready[0].0 && usize::from(entry.1) == channel && entry.2 == ".f32"
+            })
+        {
+            let peak = self.binary(35, ready[0].3, ready[1].3);
+            let peak = self.binary(35, peak, ready[2].3);
+            let knee = self.s.m.f32((limit * 0.5).to_bits());
+            let base = self.binary(35, peak, knee);
+            let ratio = self.s.m.bin(c, Bin::SDiv, knee, base);
+            let two = self.s.m.f32(2.0f32.to_bits());
+            let taper = self.s.m.bin(c, Bin::Sub, two, ratio);
+            let scale = self.s.m.bin(c, Bin::Mul, ratio, taper);
+            for channel in &mut ready[..3] {
+                channel.3 = self.s.m.bin(c, Bin::Mul, channel.3, scale);
+            }
+        }
         for (id, col, suffix, x) in ready {
             let mut args = vec![
                 self.s.m.i32(id as u32),
