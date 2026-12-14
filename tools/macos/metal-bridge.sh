@@ -98,7 +98,7 @@ static u64 archive_batch_count;
 static NSArray<id<MTLBinaryArchive>> *archive_lookup;
 static pthread_rwlock_t archive_lock = PTHREAD_RWLOCK_INITIALIZER;
 static dispatch_queue_t archive_save_queue;
-static _Atomic u64 archive_dirty_count, archive_save_scheduled, archive_saves;
+static u64 archive_generation; // protected by archive_lock
 static _Atomic u64 archive_hits, archive_added, archive_failed, archive_saved;
 static int gpu_family;
 static id<MTLBuffer> ambient_cells, ambient_points;
@@ -195,28 +195,34 @@ static void init_cache(const char *given)
 
 // Writes out the batch of new pipelines, if it has any, and starts the next. `at_exit`: only if the lock is free
 // (a thread stopped at the exit may hold it), else nothing.
-static void save_archive(int at_exit)
+static void save_archive(int at_exit, u64 generation)
 {
     if (!archive_batch || !archive_root) return;
-    atomic_store(&archive_dirty_count, 0);
     if (at_exit) {
         if (pthread_rwlock_trywrlock(&archive_lock) != 0) return;
     } else {
         pthread_rwlock_wrlock(&archive_lock);
     }
+    // A timer from a batch already saved at the size threshold must
+    // never flush a newer, partially filled batch.
+    if (generation != UINT64_MAX && generation != archive_generation) {
+        pthread_rwlock_unlock(&archive_lock);
+        return;
+    }
+    u64 n = archive_generation;
     u64 count = archive_batch_count;
     id<MTLBinaryArchive> full = archive_batch_count ? archive_batch : nil;
     id<MTLBinaryArchive> next = full ? [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:nil] : nil;
     if (next) {
         archive_batch = next;
         archive_batch_count = 0;
+        archive_generation++;
         archive_lookup = [archive_lookup arrayByAddingObject:next];
     }
     pthread_rwlock_unlock(&archive_lock);
     if (!next) return;
     // `full` takes no more pipelines. Written under the read lock: lookups go on, only additions to the next batch
     // wait for it.
-    u64 n = atomic_fetch_add(&archive_saves, 1);
     NSString *name = [NSString stringWithFormat:@"pipelines-%llx-%d-%llu.metallib", (u64)time(NULL), (int)getpid(), n];
     NSString *path = [archive_root stringByAppendingPathComponent:name];
     NSString *tmp = [path stringByAppendingString:@".tmp"];
@@ -238,24 +244,22 @@ static void save_archive(int at_exit)
     }
 }
 
-static void save_archive_now(void) { save_archive(0); }
-static void save_archive_at_exit(void) { save_archive(1); }
+static void save_archive_now(void) { save_archive(0, UINT64_MAX); }
+static void save_archive_at_exit(void) { save_archive(1, UINT64_MAX); }
 
+// Called under the write lock. Schedule the deadline and the size trigger
+// independently so a pending timer cannot suppress an immediate save.
 static void mark_archive_dirty(void)
 {
-    u64 n = atomic_fetch_add(&archive_dirty_count, 1) + 1;
-    if (!archive_save_queue) return;
-    if (n >= ARCHIVE_BATCH && atomic_exchange(&archive_save_scheduled, 1) == 0) {
-        dispatch_async(archive_save_queue, ^{
-            save_archive_now();
-            atomic_store(&archive_save_scheduled, 0);
-        });
-    } else if (atomic_exchange(&archive_save_scheduled, 1) == 0) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ARCHIVE_BATCH_SECONDS * NSEC_PER_SEC), archive_save_queue, ^{
-            save_archive_now();
-            atomic_store(&archive_save_scheduled, 0);
-        });
-    }
+    u64 count = ++archive_batch_count;
+    if (!archive_save_queue || (count != 1 && count != ARCHIVE_BATCH)) return;
+    u64 generation = archive_generation;
+    dispatch_time_t when = count == 1
+        ? dispatch_time(DISPATCH_TIME_NOW, ARCHIVE_BATCH_SECONDS * NSEC_PER_SEC)
+        : DISPATCH_TIME_NOW;
+    dispatch_after(when, archive_save_queue, ^{
+        save_archive(0, generation);
+    });
 }
 // Serials are taken and committed under this lock, so they rise in the
 // queue's order.
@@ -3415,9 +3419,9 @@ static NTSTATUS make_pipeline(void *p)
                 if (pipeline) {
                     pthread_rwlock_wrlock(&archive_lock);
                     BOOL added = ([archive_batch addComputePipelineFunctionsWithDescriptor:cd error:nil]);
-                    if (added) archive_batch_count++;
+                    if (added) mark_archive_dirty();
                     pthread_rwlock_unlock(&archive_lock);
-                    if (added) { atomic_fetch_add(&archive_added, 1); mark_archive_dirty(); }
+                    if (added) atomic_fetch_add(&archive_added, 1);
                     else atomic_fetch_add(&archive_failed, 1);
                 }
             }
@@ -3579,9 +3583,9 @@ static NTSTATUS make_graphics(void *p)
                         if (pipeline) {
                             pthread_rwlock_wrlock(&archive_lock);
                             BOOL added = ([archive_batch addRenderPipelineFunctionsWithDescriptor:d error:nil]);
-                            if (added) archive_batch_count++;
+                            if (added) mark_archive_dirty();
                             pthread_rwlock_unlock(&archive_lock);
-                            if (added) { atomic_fetch_add(&archive_added, 1); mark_archive_dirty(); }
+                            if (added) atomic_fetch_add(&archive_added, 1);
                             else atomic_fetch_add(&archive_failed, 1);
                         }
                     }
@@ -3614,9 +3618,9 @@ static NTSTATUS make_graphics(void *p)
                         if (pipeline) {
                             pthread_rwlock_wrlock(&archive_lock);
                             BOOL added = ([archive_batch addMeshRenderPipelineFunctionsWithDescriptor:d error:nil]);
-                            if (added) archive_batch_count++;
+                            if (added) mark_archive_dirty();
                             pthread_rwlock_unlock(&archive_lock);
-                            if (added) { atomic_fetch_add(&archive_added, 1); mark_archive_dirty(); }
+                            if (added) atomic_fetch_add(&archive_added, 1);
                             else atomic_fetch_add(&archive_failed, 1);
                         }
                     }
@@ -3653,9 +3657,9 @@ static NTSTATUS make_graphics(void *p)
                         if (pipeline) {
                             pthread_rwlock_wrlock(&archive_lock);
                             BOOL added = ([archive_batch addMeshRenderPipelineFunctionsWithDescriptor:d error:nil]);
-                            if (added) archive_batch_count++;
+                            if (added) mark_archive_dirty();
                             pthread_rwlock_unlock(&archive_lock);
-                            if (added) { atomic_fetch_add(&archive_added, 1); mark_archive_dirty(); }
+                            if (added) atomic_fetch_add(&archive_added, 1);
                             else atomic_fetch_add(&archive_failed, 1);
                         }
                     }
