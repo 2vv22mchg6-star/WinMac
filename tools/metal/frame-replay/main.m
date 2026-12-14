@@ -110,6 +110,7 @@ static void fixture(NSString *path, id<MTLCommandQueue> queue, id<MTLLibrary> li
 #include "../bridge/shadow-blur.h"
 #include "shadow-replay.h"
 #include "../bridge/shadow-mask.h"
+#include "ballot-replay.h"
 #include "exchange-replay.h"
 #include "mask-replay.h"
 
@@ -239,7 +240,7 @@ int main(int argc, char **argv)
             maskFixture(absolute_path(@(argv[2])), @(argv[3]));
             return 0;
         }
-        BOOL exchange = [mode isEqual:@"compare-exchange"];
+        BOOL exchange = [mode isEqual:@"compare-exchange"] || [mode isEqual:@"compare-ballot"];
         if (exchange || [mode isEqual:@"compare-shadow"] || [mode isEqual:@"compare-masks"]) {
             check(argc >= 4 && argc <= 6, @"Expected axis, file and optional count and output directory");
             NSDictionary *sample = load(absolute_path(@(argv[3])));
@@ -249,7 +250,7 @@ int main(int argc, char **argv)
             NSString *output = argc == 6 ? absolute_path(@(argv[5])) : nil;
             if (exchange || [mode isEqual:@"compare-masks"]) {
                 check([sample[@"kernel"] isEqual:@"mask_flags"], @"Expected mask flags");
-                return maskRun(sample, @(argv[2]), (int)iterations, output, exchange) ? 0 : 2;
+                return maskRun(sample, @(argv[2]), (int)iterations, output, mode) ? 0 : 2;
             }
             check([sample[@"kernel"] isEqual:@"density_shadow"], @"Expected a density shadow sample");
             return shadowRun(sample, @(argv[2]), (int)iterations, output) ? 0 : 2;

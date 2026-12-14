@@ -39,16 +39,17 @@ if [ "$rebuild" = 1 ]; then
     trap - EXIT
 fi
 if [ "${1:-}" = trace ]; then export MTL_CAPTURE_ENABLED=1; fi
-if [ "${1:-}" = compare-exchange ]; then
+if [ "${1:-}" = compare-exchange ] || [ "${1:-}" = compare-ballot ]; then
+    mode=$1
     if [ $# -lt 3 ] || [ $# -gt 5 ]; then
-        echo 'compare-exchange HAIR_VSH2 MASK_FILE [iterations [new-output-directory]]' >&2
+        echo "$mode HAIR_VSH2 MASK_FILE [iterations [new-output-directory]]" >&2
         exit 1
     fi
     temporary=$(mktemp -d "${TMPDIR:-/tmp}/winmac-exchange.XXXXXX")
     trap 'rm -f "$temporary/convert" "$temporary"/*.metallib; rmdir "$temporary"' EXIT
-    /bin/bash "$root/tools/macos/matmul-convert.sh" "$2" "$temporary" hair exchange
+    /bin/bash "$root/tools/macos/matmul-convert.sh" "$2" "$temporary" hair "${mode#compare-}"
     shift 2
-    WINMAC_REPLAY_METALLIB="$temporary/original.metallib" "$binary" compare-exchange hair "$@"
+    WINMAC_REPLAY_METALLIB="$temporary/original.metallib" "$binary" "$mode" hair "$@"
     exit 0
 fi
 if [ "${1:-}" = compare-shadow ] || [ "${1:-}" = compare-masks ]; then

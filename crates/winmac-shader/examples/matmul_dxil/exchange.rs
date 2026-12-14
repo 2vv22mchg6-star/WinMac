@@ -1,4 +1,6 @@
 use winmac_shader::emit::sign_container;
+#[path = "ballot.rs"]
+mod ballot;
 
 fn bits(output: &mut Vec<u8>, value: usize, width: usize) {
     output.extend((0..width).map(|bit| ((value >> bit) & 1) as u8));
@@ -78,6 +80,9 @@ pub fn uniform_tiles(program: &[u8], mode: &str) -> Result<Vec<u8>, String> {
         probe_tail(&mut result);
     } else {
         result.extend_from_slice(&source[85756..2249318]);
+    }
+    if matches!(mode, "ballot" | "votes-before" | "votes-after") {
+        result = ballot::rewrite(&result, mode)?;
     }
     result.resize(result.len().next_multiple_of(32) + 32, 0);
     let mut updated: Vec<u8> = result

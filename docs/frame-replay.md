@@ -226,3 +226,34 @@ Timing runs rotate four paths after four warmups each. `original` and
 scan to the original and optimized shaders respectively. The iteration
 count defaults to 100 and accepts 1–1000. Screen dimensions are zero for
 these timings, so they measure early exits and exclude lighting.
+
+## HairOnly ballot reuse
+
+`compare-ballot` uses the same local HairOnly file and converter setup as
+`compare-exchange`. The offline experiment reuses the first vote for a
+repeated condition within each of nine groups in one shader revision.
+The runtime bridge is unchanged.
+
+```sh
+tool=tools/macos/frame-replay.sh
+out=$(mktemp -d)
+"$tool" masks "$out/full.wmf2" full
+"$tool" compare-ballot "$hair" "$out/full.wmf2" 100 "$out/result"
+```
+
+The optional new output directory receives `report.json`. Four paths
+rotate after four warmups each. Choose 1–1000 iterations per path
+(default 100). Read the two pairs separately.
+
+- `votes-before` and `votes-after` exercise all nine groups in isolation.
+  After timing, the tool compares aggregate low and high vote masks at
+  832×464 positions against a CPU reference and the first probe. A
+  disagreement returns status 2. The sums do not check every intermediate
+  vote independently.
+- `uniform` and `ballot` run the complete shader variants with zero
+  effective screen dimensions. Both return before the affected lighting
+  branches. These timings check early-exit overhead only.
+
+The input includes empty and full votes, half groups, lanes 0, 31, 32
+and 63, and deterministic pseudorandom masks. No final shadow image is
+produced. The isolated timings cannot predict frame rates.

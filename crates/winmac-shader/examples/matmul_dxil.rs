@@ -91,9 +91,10 @@ fn main() -> Result<(), String> {
         return Err(format!("Unexpected {target} DXIL fingerprint {hash:016x}"));
     }
     let program = match std::env::args().nth(2).as_deref() {
-        Some(mode @ ("uniform" | "probe" | "uniform-probe")) if target == "hair" => {
-            exchange::uniform_tiles(&program, mode)?
-        }
+        Some(
+            mode @ ("uniform" | "probe" | "uniform-probe" | "ballot" | "votes-before"
+            | "votes-after"),
+        ) if target == "hair" => exchange::uniform_tiles(&program, mode)?,
         None => program,
         _ => return Err("Unsupported SIMD variant".into()),
     };

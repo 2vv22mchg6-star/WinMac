@@ -58,7 +58,7 @@ static unsigned maskCoverage(id<MTLCommandQueue> queue,id<MTLTexture> flags,NSDa
     return changed;
 }
 
-static BOOL maskRun(NSDictionary *sample,NSString *variant,int count,NSString *output,BOOL exchange)
+static BOOL maskRun(NSDictionary *sample,NSString *variant,int count,NSString *output,NSString *mode)
 {
     BOOL hair=[variant isEqual:@"hair"];
     check(hair || [variant isEqual:@"nohair"],@"Invalid mask variant");
@@ -105,9 +105,9 @@ static BOOL maskRun(NSDictionary *sample,NSString *variant,int count,NSString *o
     uint64_t root[6]={0,0,256*32,0,blank.gpuAddress,table.gpuAddress};
     uint64_t args[]={1,1,1,(uintptr_t)root,48,104,58,1,threads.width,8,1};
     check(maskEligible(args,heap,hair),@"Rejected mask layout");
-    if (exchange) {
+    if ([mode isEqual:@"compare-exchange"] || [mode isEqual:@"compare-ballot"]) {
         check(hair,@"SIMD exchange requires HairOnly");
-        BOOL matched=exchangeRun(queue,descriptor,original,path,sample,flags,indices,heap,blank,table,root,count,output);
+        BOOL matched=exchangeRun(queue,descriptor,original,path,sample,flags,indices,heap,blank,table,root,count,output,[mode isEqual:@"compare-ballot"]);
         maskRelease(1);
         return matched;
     }

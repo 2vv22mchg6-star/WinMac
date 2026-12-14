@@ -316,6 +316,8 @@ if [ -n "${WINMAC_TEST_MASK_CACHE:-}" ]; then
     if "$tool" compare-exchange "$nohair" center.wmf2 1; then exit 1; fi
     "$tool" compare-exchange "$hair" center.wmf2 4 exchange-center
     "$tool" compare-exchange "$hair" all-mask.wmf2 4 exchange-full
+    if "$tool" compare-ballot "$nohair" center.wmf2 1; then exit 1; fi
+    "$tool" compare-ballot "$hair" all-mask.wmf2 4 ballot-full
     python3 - <<'PY'
 import json
 from pathlib import Path
@@ -339,6 +341,12 @@ for pattern, writes in [("center",30720), ("full",350976)]:
     assert all(len(stats["samples_ms"]) == 4 for stats in report["runs"].values())
     assert set(report["probe"]) == {"probe","uniform-probe","bounded-probe"}
     assert all(not diff["vs_cpu"] and not diff["vs_original"] for diff in report["probe"].values())
+report = json.loads(Path("ballot-full/report.json").read_text())
+assert report["match"] and report["threads"] == 386048
+assert set(report["runs"]) == {"uniform","ballot","votes-before","votes-after"}
+assert all(len(stats["samples_ms"]) == 4 for stats in report["runs"].values())
+assert set(report["probe"]) == {"votes-before","votes-after"}
+assert all(not diff["vs_cpu"] and not diff["vs_peer"] for diff in report["probe"].values())
 PY
 fi
 echo 'Frame replay checks passed'

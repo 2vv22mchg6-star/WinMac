@@ -1,11 +1,11 @@
 static BOOL exchangeRun(id<MTLCommandQueue> queue,MTLComputePipelineDescriptor *descriptor,
     id<MTLComputePipelineState> original,NSString *path,NSDictionary *sample,id<MTLTexture> flags,
     id<MTLTexture> indices,id<MTLBuffer> heap,id<MTLBuffer> blank,id<MTLBuffer> table,
-    const uint64_t *root,int count,NSString *output)
+    const uint64_t *root,int count,NSString *output,BOOL ballot)
 {
     id<MTLDevice> gpu=queue.device;
     NSMutableDictionary *pipelines=[NSMutableDictionary dictionary];
-    NSArray *names=@[@"uniform",@"probe",@"uniform-probe"];
+    NSArray *names=ballot ? @[@"uniform",@"ballot",@"votes-before",@"votes-after"] : @[@"uniform",@"probe",@"uniform-probe"];
     for (NSString *name in names) {
         NSString *file=[path.stringByDeletingLastPathComponent stringByAppendingPathComponent:[name stringByAppendingString:@".metallib"]];
         NSError *error=nil;
@@ -31,6 +31,7 @@ static BOOL exchangeRun(id<MTLCommandQueue> queue,MTLComputePipelineDescriptor *
     for (unsigned index=0; index<104*58; index++)
         ids[index]=(index%11==7) ? UINT32_MAX : 0x3f800000u+index;
     [indices replaceRegion:volume mipmapLevel:0 slice:0 withBytes:ids bytesPerRow:416 bytesPerImage:416*58];
+    __block id<MTLTexture> boundInput=flags;
     void (^encode)(id<MTLCommandBuffer>,id<MTLComputePipelineState>,BOOL)=
         ^(id<MTLCommandBuffer> commands,id<MTLComputePipelineState> state,BOOL bounded) {
             id<MTLComputeCommandEncoder> encoder=[commands computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -38,7 +39,7 @@ static BOOL exchangeRun(id<MTLCommandQueue> queue,MTLComputePipelineDescriptor *
             [encoder setBuffer:heap offset:0 atIndex:0];
             [encoder setBuffer:table offset:0 atIndex:1];
             [encoder setBytes:root length:48 atIndex:2];
-            [encoder useResource:flags usage:MTLResourceUsageRead];
+            [encoder useResource:boundInput usage:MTLResourceUsageRead];
             [encoder useResource:indices usage:MTLResourceUsageRead];
             [encoder useResource:blank usage:MTLResourceUsageRead];
             [encoder useResource:target usage:MTLResourceUsageWrite];
@@ -46,6 +47,10 @@ static BOOL exchangeRun(id<MTLCommandQueue> queue,MTLComputePipelineDescriptor *
             else [encoder dispatchThreadgroups:MTLSizeMake(104,58,1) threadsPerThreadgroup:MTLSizeMake(8,8,1)];
             [encoder endEncoding];
         };
+    if (ballot) {
+        [indices replaceRegion:volume mipmapLevel:0 slice:0 withBytes:blank.contents bytesPerRow:416 bytesPerImage:416*58];
+        return ballotRun(queue,sample,pipelines,target,entries,&boundInput,encode,count,output);
+    }
     NSMutableData *expected=[NSMutableData dataWithLength:832*464*16];
     const uint32_t *classification=[sample[@"flags"] bytes];
     unsigned active=0;
