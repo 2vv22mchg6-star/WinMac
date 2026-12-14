@@ -142,6 +142,11 @@ defaults. A new output size may need several starts to warm the shader cache.
 The profile is off by default. Other families and unavailable probes leave
 the launcher defaults unchanged. Omit `WINMAC_APPLE78` to turn it off.
 
+On M2 the profile also sets `WINMAC_METAL_DIRECT_INDIRECT_COMPUTE=2`.
+This puts a fence before an indirect dispatch when earlier GPU work may
+have written its arguments. It can increase frame time. Set the variable
+to `1` to compare the usual scheduling on the same scene.
+
 ### Output size (`WINMAC_OUTPUT`)
 
 The bridge keeps the temporal scaler the upscale last had made (sizes, formats and flags) beside
