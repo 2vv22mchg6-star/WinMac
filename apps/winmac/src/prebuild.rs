@@ -12,7 +12,7 @@
 //! interrupted pre-build keeps its work, and the next one finds those
 //! pipelines there.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -76,7 +76,7 @@ enum Job {
     Compute(usize),
 }
 
-pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
+pub fn run(paths: &[PathBuf], threads: usize, recent: bool) -> Result<()> {
     let started = Instant::now();
     let metal = std::env::var("WINMAC_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal"));
     pipeline::use_pipeline_cache(winmac_core::Config::load()?.cache_subdir("pipelines")?);
@@ -262,13 +262,20 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
     // with is made first.
     let lines: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let todo: Mutex<Vec<(bool, Job)>> = Mutex::new(Vec::new());
+    let selected = Mutex::new(HashSet::new());
     let listed = AtomicUsize::new(0);
     each(&jobs, threads, |job| match prepare(job) {
         Ok(p) if keys_only.is_some() => {
             lock(&lines).push(format!("{}\t{job:?}\t{}", p.key(), p.describe()))
         }
         Ok(p) if !metal && pipeline::prebuilt(&p.key()) => drop(listed.fetch_add(1, Ordering::Relaxed)),
-        Ok(p) => lock(&todo).push((!pipeline::wanted_early(&p.key()), job)),
+        Ok(p) => {
+            let key = p.key();
+            let early = pipeline::wanted_early(&key);
+            if !recent || (early && lock(&selected).insert(key)) {
+                lock(&todo).push((!early, job));
+            }
+        }
         Err(why) => {
             if keys_only.is_some() {
                 lock(&lines).push(format!("-\t{job:?}\t{}\t{why}", shaders_of(job)));
@@ -282,6 +289,20 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
         return Ok(());
     }
     let mut todo = todo.into_inner().unwrap_or_else(|e| e.into_inner());
+    if recent {
+        let unmatched: usize = lock(&skipped).values().sum();
+        println!(
+            "Recent pipelines: {} unique matches from {} pack records ({unmatched} unkeyed)",
+            todo.len(),
+            jobs.len()
+        );
+        // Report build failures only for the selected subset below.
+        lock(&skipped).clear();
+        if todo.is_empty() {
+            println!("No matching history. Play once with this cache before preparing recent pipelines.");
+            return Ok(());
+        }
+    }
     todo.sort_by_key(|&(later, _)| later);
     let todo: Vec<Job> = todo.into_iter().map(|(_, job)| job).collect();
 
@@ -319,7 +340,8 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
         let [hits, added, failed, saved] = pipeline::finish_metal_prebuild()
             .ok_or_else(|| anyhow::anyhow!("Metal prebuild did not create a device"))?;
         let done = resolved.into_inner();
-        println!("Metal pipelines: {done} of {} resolved, {} skipped, {hits} archive hits, {added} added, {failed} write failures, saved={saved}", jobs.len(), jobs.len() - done);
+        let total = if recent { todo.len() } else { jobs.len() };
+        println!("Metal pipelines: {done} of {} resolved, {} skipped, {hits} archive hits, {added} added, {failed} write failures, saved={saved}", total, total - done);
         for (why, n) in lock(&skipped).iter() {
             println!("  {n:>7}  skipped: {why}");
         }

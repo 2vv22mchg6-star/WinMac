@@ -466,9 +466,15 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
         return Ok(());
     }
     let threads = thread_count(jobs);
+    // Recent pipelines fetch their own shaders on demand. Leave the full
+    // shader pack completion marker alone, even on a cold cache.
+    if pipelines && mode == "recent" {
+        anyhow::ensure!(std::env::var("WINMAC_GPU").as_deref() == Ok("metal"), "recent pipelines require Metal");
+        return crate::prebuild::run(&paths, threads, true);
+    }
     // The pre-build's key listing (diagnostics) translates nothing.
     if pipelines && std::env::var_os("WINMAC_PREBUILD_KEYS").is_some() {
-        return crate::prebuild::run(&paths, threads);
+        return crate::prebuild::run(&paths, threads, false);
     }
     let started = std::time::Instant::now();
     let seen = Mutex::new(HashSet::new());
@@ -562,7 +568,7 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
         std::fs::write(path, b"ok")?;
     }
     if pipelines {
-        crate::prebuild::run(&paths, threads)?;
+        crate::prebuild::run(&paths, threads, false)?;
     }
     Ok(())
 }

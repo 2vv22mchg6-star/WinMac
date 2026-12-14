@@ -111,11 +111,18 @@ if [ "${1:-}" = run ] && [ "${2:-}" = --execute ] && [ "${WINMAC_GPU:-}" = metal
     mode=${WINMAC_PREWARM:-auto}
     case "$mode" in
         0) ;;
-        auto|1|only)
+        auto|1|only|recent)
             jobs=${WINMAC_PREWARM_JOBS:-4}
             case "$jobs" in ''|*[!0-9]*|0*) echo "Expected positive WINMAC_PREWARM_JOBS" >&2; exit 2 ;; esac
             pack=$(printf '%s' "$3" | tr '\\' '/')
             pack="${pack%/*}/shaders.rpf"
+            if [ "$mode" = recent ]; then
+                if [ -n "${WINMAC_METAL_NO_CACHE+x}" ] || [ "${WINMAC_METAL_CACHE:-}" = 0 ]; then
+                    echo "Recent pipeline preparation requires Metal caching" >&2
+                    exit 2
+                fi
+                exec "$WINE" "$target_dir/$TARGET/release/winmac.exe" translate --cache --pipelines --jobs "$jobs" "$pack"
+            fi
             if [ "$mode" = auto ] && { [ -n "${WINMAC_METAL_NO_CACHE+x}" ] || [ "${WINMAC_METAL_CACHE:-}" = 0 ]; }; then
                 echo "Skipping shader preparation with caching disabled" >&2
             elif WINMAC_PREWARM="$mode" bash tools/macos/prewarm-metal.sh "$WINE" "$target_dir/$TARGET/release/winmac.exe" "$pack" "$jobs"; then
@@ -126,7 +133,7 @@ if [ "${1:-}" = run ] && [ "${2:-}" = --execute ] && [ "${WINMAC_GPU:-}" = metal
                 echo "Shader preparation failed. Continuing with in-game translation." >&2
             fi
             ;;
-        *) echo "Expected WINMAC_PREWARM=auto, 0, 1 or only" >&2; exit 2 ;;
+        *) echo "Expected WINMAC_PREWARM=auto, 0, 1, only or recent" >&2; exit 2 ;;
     esac
 fi
 set --  "$WINE" "$target_dir/$TARGET/release/winmac.exe" "$@"
