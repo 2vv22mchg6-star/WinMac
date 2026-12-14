@@ -1727,6 +1727,9 @@ static void mfx_fg_init_once(void)
         } else {
             fprintf(stderr, "winmac_metal: WINMAC_METALFX_FG=1 requested but MTLFXFrameInterpolator is unavailable on this OS/GPU; falling back\n");
         }
+    } else {
+        fprintf(stderr, "winmac_metal: frame generation not asked for (WINMAC_METALFX_FG is %s; tools/macos/repro-native.sh and play-logged.sh set it to 1)\n",
+                fg && fg[0] ? fg : "unset");
     }
 }
 
@@ -1735,6 +1738,14 @@ static void mfx_fg_init(void)
 {
     static dispatch_once_t once;
     dispatch_once(&once, ^{ mfx_fg_init_once(); });
+}
+
+// Why frame generation makes no frame, said once for each reason (a log used to show nothing at all for most).
+static void fg_idle(unsigned reason, const char *why)
+{
+    static _Atomic unsigned said;
+    if (atomic_fetch_or(&said, 1u << reason) & (1u << reason)) return;
+    fprintf(stderr, "winmac_metal: frame generation makes no frame: %s\n", why);
 }
 
 struct fg_snap_args { uint32_t w, h; float mv_sx, mv_sy; uint32_t depth_rev, clean; };
@@ -2622,10 +2633,13 @@ static NTSTATUS present(void *p)
                                 fg_pace_dt = half_dt;
                                 drawable_interp = nil;
                             } else {
+                                fg_idle(6, "no texture for the frames it works on");
                                 drawable_interp = nil;
                             }
                         }
                     } else {
+                        fg_idle(7, fg ? "the snapshot textures lack a usage the interpolator needs"
+                                      : "the interpolator was not made for these sizes (see the creation failed line)");
                         drawable_interp = nil;
                     }
                 } else {
@@ -2640,6 +2654,11 @@ static NTSTATUS present(void *p)
                 atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
                 fg_need_reset = 1;
                 drawable_interp = nil;
+                // A minute of pictures and never a snapshot: the world is not upscaled by MetalFX temporal.
+                static u64 fg_bare;
+                if (src && !fg_interp_count && ++fg_bare == 1800)
+                    fg_idle(8, "1800 pictures shown and no MetalFX temporal upscale among them (frame generation "
+                               "needs the temporal upscaler: upscaler = temporal in settings.ini, WINMAC_FIDELITYFX_METALFX=temporal)");
             }
         }
         id<MTLCommandBuffer> commands = [queue commandBuffer];
@@ -4234,6 +4253,21 @@ static MTLFXTemporalScalerDescriptor *mfx_descriptor(struct mfx_temporal_key key
     desc.outputHeight = key.out_h;
     desc.autoExposureEnabled = (key.cfg_flags & 1) != 0;
     desc.requiresSynchronousInitialization = YES;
+    if (key.cfg_flags & 8) {
+        desc.inputContentPropertiesEnabled = YES;
+        float min_s = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:device];
+        float max_s = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:device];
+        desc.inputContentMinScale = min_s > 1.0f ? min_s : 1.0f;
+        desc.inputContentMaxScale = max_s < 3.0f ? max_s : 3.0f;
+    }
+    if (key.cfg_flags & 16) {
+        desc.reactiveMaskTextureEnabled = YES;
+        desc.reactiveMaskTextureFormat = key.reactive_fmt;
+    }
+    if ((key.cfg_flags & 2) && [desc respondsToSelector:@selector(setOutputResolutionMotionVectorsEnabled:)])
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(desc, @selector(setOutputResolutionMotionVectorsEnabled:), YES);
+    if ((key.cfg_flags & 4) && [desc respondsToSelector:@selector(setJitteredMotionVectorsEnabled:)])
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(desc, @selector(setJitteredMotionVectorsEnabled:), YES);
     return desc;
 }
 
@@ -4254,28 +4288,77 @@ static int mfx_hint(const char *hint, struct mfx_temporal_key *key)
 }
 
 static pthread_mutex_t prewarm_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t prewarm_done = PTHREAD_COND_INITIALIZER;
 static id<MTLFXTemporalScaler> prewarmed;
 static struct mfx_temporal_key prewarm_key;
 static id<MTLDevice> prewarm_device;
-static int prewarm_consumed;
+static int prewarm_consumed, prewarm_making;
 
+// The temporal scaler the title's upscale last had made, kept beside the shader cache: the next start makes the same
+// one in the background at its first present (the menus), so the first upscale in the world does not wait the
+// 0.5 to 1 s its making takes with the submit lock held. A key that no longer fits (another output or render size)
+// is simply not used, and the upscale makes its own as before.
+static NSString *mfx_key_path(void)
+{
+    return archive_root ? [archive_root stringByAppendingPathComponent:@"temporal-scaler.key"] : nil;
+}
+
+static void mfx_remember(struct mfx_temporal_key key)
+{
+    NSString *path = mfx_key_path();
+    if (!path) return;
+    NSData *now = [NSData dataWithBytes:&key length:sizeof(key)];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        if (![[NSData dataWithContentsOfFile:path] isEqualToData:now]) [now writeToFile:path atomically:YES];
+    });
+}
+
+static int mfx_remembered(struct mfx_temporal_key *key)
+{
+    NSString *path = mfx_key_path();
+    NSData *kept = path ? [NSData dataWithContentsOfFile:path] : nil;
+    if (kept.length != sizeof(*key)) return 0;
+    memcpy(key, kept.bytes, sizeof(*key));
+    return key->in_w && key->in_h && key->in_w <= key->out_w && key->in_h <= key->out_h
+        && key->out_w <= 8192 && key->out_h <= 8192 && key->cfg_flags < 32;
+}
+
+// WINMAC_METALFX_PREWARM: a size pair makes that scaler; 0 makes none; unset (or anything else) makes the one
+// remembered from the last start.
 static void mfx_prewarm(void)
 {
     struct mfx_temporal_key key;
     const char *mode = getenv("WINMAC_FIDELITYFX_METALFX");
-    if (!mfx_hint(getenv("WINMAC_METALFX_PREWARM"), &key) || !mode || strcmp(mode, "temporal") ||
-        !mfx_temporal_allowed() || ![MTLFXTemporalScalerDescriptor supportsDevice:device]) return;
+    const char *hint = getenv("WINMAC_METALFX_PREWARM");
+    if (hint && !strcmp(hint, "0")) return;
+    if (!mode || strcmp(mode, "temporal") || !mfx_temporal_allowed() ||
+        ![MTLFXTemporalScalerDescriptor supportsDevice:device]) return;
+    int remembered = 0;
+    if (!mfx_hint(hint, &key)) {
+        if (!mfx_remembered(&key)) return;
+        remembered = 1;
+    }
     id<MTLDevice> selected = device;
+    pthread_mutex_lock(&prewarm_lock);
+    prewarm_making = 1;
+    prewarm_key = key;
+    pthread_mutex_unlock(&prewarm_lock);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         @autoreleasepool {
+            u64 began = now_ns();
             id<MTLFXTemporalScaler> ready = [mfx_descriptor(key) newTemporalScalerWithDevice:selected];
             pthread_mutex_lock(&prewarm_lock);
             if (ready && !prewarm_consumed) {
                 prewarmed = ready;
-                prewarm_key = key;
                 prewarm_device = selected;
             }
+            prewarm_making = 0;
+            pthread_cond_broadcast(&prewarm_done);
             pthread_mutex_unlock(&prewarm_lock);
+            fprintf(stderr, "winmac_metal: MetalFX temporal scaler %lux%lu -> %lux%lu %s in the background in %.0f ms%s\n",
+                    (unsigned long)key.in_w, (unsigned long)key.in_h, (unsigned long)key.out_w, (unsigned long)key.out_h,
+                    ready ? "made" : "not made", (double)(now_ns() - began) / 1e6,
+                    remembered ? " (the last start's)" : "");
         }
     });
 }
@@ -4283,6 +4366,9 @@ static void mfx_prewarm(void)
 static id<MTLFXTemporalScaler> mfx_take_prewarmed(struct mfx_temporal_key want)
 {
     pthread_mutex_lock(&prewarm_lock);
+    // The one being made is the one wanted: the rest of its making is shorter than making a second beside it.
+    while (prewarm_making && !prewarm_consumed && !memcmp(&prewarm_key, &want, sizeof(want)))
+        pthread_cond_wait(&prewarm_done, &prewarm_lock);
     prewarm_consumed = 1;
     id<MTLFXTemporalScaler> ready = prewarmed;
     int match = ready && prewarm_device == device && !memcmp(&prewarm_key, &want, sizeof(want));
@@ -6272,27 +6358,11 @@ static NTSTATUS submit(void *p)
                             mfx_temporal = nil;
                         }
                         MTLFXTemporalScalerDescriptor *md = mfx_descriptor(want);
-                        if (dyn_res) {
-                            md.inputContentPropertiesEnabled = YES;
-                            float min_s = [MTLFXTemporalScalerDescriptor supportedInputContentMinScaleForDevice:device];
-                            float max_s = [MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:device];
-                            md.inputContentMinScale = min_s > 1.0f ? min_s : 1.0f;
-                            md.inputContentMaxScale = max_s < 3.0f ? max_s : 3.0f;
-                        }
-                        if (use_reactive) {
-                            md.reactiveMaskTextureEnabled = YES;
-                            md.reactiveMaskTextureFormat = want.reactive_fmt;
-                        }
-                        if (disp_mv && [md respondsToSelector:@selector(setOutputResolutionMotionVectorsEnabled:)]) {
-                            ((void (*)(id, SEL, BOOL))objc_msgSend)(md, @selector(setOutputResolutionMotionVectorsEnabled:), YES);
-                        }
-                        if (jit_mv && [md respondsToSelector:@selector(setJitteredMotionVectorsEnabled:)]) {
-                            ((void (*)(id, SEL, BOOL))objc_msgSend)(md, @selector(setJitteredMotionVectorsEnabled:), YES);
-                        }
                         mfx_temporal = mfx_take_prewarmed(want) ?: [md newTemporalScalerWithDevice:device];
                         if (mfx_temporal) {
                             mfx_temporal_k = want;
                             just_created = 1;
+                            mfx_remember(want);
                             fprintf(stderr, "winmac_metal: MetalFX temporal scaler created %lux%lu -> %lux%lu (cfmt=%lu dfmt=%lu mfmt=%lu rfmt=%lu auto_exp=%d dyn=%d)\n",
                                     (unsigned long)want.in_w, (unsigned long)want.in_h, (unsigned long)want.out_w, (unsigned long)want.out_h,
                                     (unsigned long)want.color_fmt, (unsigned long)want.depth_fmt, (unsigned long)want.motion_fmt,
@@ -6417,6 +6487,8 @@ static NTSTATUS submit(void *p)
                     int depth_is_r32f = (depth_tex.pixelFormat == MTLPixelFormatR32Float);
                     int depth_ok = depth_is_r32f || mfx_is_depth_format(depth_tex.pixelFormat);
                     int snap_active = atomic_load_explicit(&fg_snap_valid, memory_order_acquire);
+                    if (!depth_ok) fg_idle(1, "the upscale's depth texture has a format the snapshot cannot read");
+                    else if (sw < 64 || sh < 64) fg_idle(2, "the render size is under 64 pixels on a side");
                     if (depth_ok && sw >= 64 && sh >= 64
                         && (!snap_active || (u64)sw * (u64)sh >= (u64)fg_snap_w * (u64)fg_snap_h)) {
                         id<MTLComputePipelineState> spso = mfx_fg_snap_pipeline(depth_is_r32f);
@@ -6464,9 +6536,14 @@ static NTSTATUS submit(void *p)
                                 fg_snap_depth_rev = (uflags & 0x8ull) != 0 ? 1 : 0;
                                 fg_snap_reset = reset ? 1 : 0;
                                 atomic_store_explicit(&fg_snap_valid, 1, memory_order_release);
-                            }
-                        }
+                            } else fg_idle(3, "no texture for the depth and motion snapshot");
+                        } else fg_idle(4, "the snapshot pipeline was not made");
                     }
+                } else if (mfx_fg_enabled && mfx_fg_ok) {
+                    fg_idle(5, !depth_tex || !motion_tex ? "the upscale came without a depth or a motion texture"
+                        : depth_tex.width != motion_tex.width || depth_tex.height != motion_tex.height
+                            ? "the upscale's depth and motion textures differ in size"
+                            : "the upscale's depth or motion texture cannot be read by a shader");
                 }
                 // MetalFX Spatial fallback (when mode == 1 or temporal unavailable/unsupported).
                 if (!did_mfx && umode != 2 && [MTLFXSpatialScalerDescriptor supportsDevice:device]) {
