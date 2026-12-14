@@ -32,7 +32,27 @@ if [ "${WINMAC_BUILD_FSR4:-0}" = 1 ]; then
     set -- -mmacosx-version-min=26.0 -DWINMAC_HAVE_FSR4=1 -I"$fsr_dir" -x none "$fsr_dir/winmac_fsr4.o" -lc++
 fi
 
-/usr/bin/clang -arch x86_64 "$@" -O2 -g -fobjc-arc -fvisibility=hidden \
+# The launcher needs the same family before the title chooses its output size.
+cat > "$out/winmac-family.h" <<'HEADER'
+#import <Metal/Metal.h>
+static int winmac_family(id<MTLDevice> gpu)
+{
+    if (!gpu) return 0;
+    for (int family = 1010; family >= 1001; --family)
+        if ([gpu supportsFamily:(MTLGPUFamily)family]) return family;
+    return 0;
+}
+HEADER
+/usr/bin/clang -O2 -fobjc-arc -include "$out/winmac-family.h" -x objective-c - \
+    -framework Metal -framework Foundation -o "$out/gpu-family" <<'PROBE'
+#include <stdio.h>
+int main(void) {
+    @autoreleasepool { printf("%d\n", winmac_family(MTLCreateSystemDefaultDevice())); }
+    return 0;
+}
+PROBE
+
+/usr/bin/clang -include "$out/winmac-family.h" -arch x86_64 "$@" -O2 -g -fobjc-arc -fvisibility=hidden \
     -iquote "$(dirname "$0")/../metal/frame-replay" \
     -iquote "$(dirname "$0")/../metal/bridge" \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.so -o "$so" \
@@ -175,7 +195,8 @@ static void save_archive_at_exit(void);
 
 static void init_cache(const char *given)
 {
-    for (gpu_family = 1010; gpu_family > 1001 && ![device supportsFamily:(MTLGPUFamily)gpu_family]; gpu_family--) {}
+    gpu_family = winmac_family(device);
+    if (!gpu_family) gpu_family = 1001;
     ir_cache = [NSMutableDictionary new];
     if (getenv("WINMAC_METAL_NO_CACHE")) return;
     const char *named = getenv("WINMAC_METAL_CACHE");
