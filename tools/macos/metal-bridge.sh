@@ -769,6 +769,8 @@ static CGFloat window_scale(void)
     return scale >= 1 ? scale : layer.contentsScale;
 }
 
+static CGSize hud_window_points;
+
 // The layer's size in pixels from its bounds and its window's scale, on the main thread; set as its drawable size when
 // it differs (the window was resized, or moved to a screen of another scale).
 static CGSize fit_layer(void)
@@ -779,6 +781,7 @@ static CGSize fit_layer(void)
         if (mfx_fg_enabled && layer.maximumDrawableCount < 3)
             layer.maximumDrawableCount = 3;
         CGSize points = layer.bounds.size;
+        hud_window_points = points;
         CGFloat scale = window_scale();
         if (layer.contentsScale != scale) layer.contentsScale = scale;
         CGSize pixels = CGSizeMake(points.width * scale, points.height * scale);
@@ -1379,8 +1382,19 @@ static void hud_gib(char out[16], double gib)
     snprintf(out, 16, rounded == floor(rounded) ? "%.0fG" : "%.1fG", rounded);
 }
 
+// HUD coordinates are half-points, matching the original 2x layout. Use the full drawable
+// for pixel density and only the picture viewport for placement. Keep thin strokes at least one pixel.
+static void fit_fps_hud(struct fps_hud_uniform *hud, float width, float height, float view_w, float view_h)
+{
+    float sx = hud_window_points.width > 0 ? width / hud_window_points.width : 1.0f;
+    float sy = hud_window_points.height > 0 ? height / hud_window_points.height : 1.0f;
+    float minimum = 1.0f / hud->inv_target[2];
+    hud->inv_target[0] = fmaxf(minimum, 0.5f * sx) / view_w;
+    hud->inv_target[1] = fmaxf(minimum, 0.5f * sy) / view_h;
+}
+
 // The counter of a real frame. `fg_armed`: frame generation is on and this Mac has it (whether or not it made frames).
-static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float target_h, int fg_armed)
+static void fill_fps_hud(struct fps_hud_uniform *hud, int fg_armed)
 {
     static u64 ts[64];
     static int head = 0, count = 0;
@@ -1554,15 +1568,14 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     }
     hud->fps_chars = (uint32_t)fps_len;
 
-    // Drawable pixels a glyph pixel: 2 (small; 4 suits a Retina window, 3 a 1080p one).
-    // WINMAC_METAL_HUD_SCALE=1 to 6 sets it.
+    // WINMAC_METAL_HUD_SCALE=1 to 6 in half-points per glyph pixel. Default to one point.
     static float sc_env = -1.0f;
     if (sc_env < 0.0f) {
         const char *e = getenv("WINMAC_METAL_HUD_SCALE");
         int v = e ? atoi(e) : 0;
         sc_env = (v >= 1 && v <= 6) ? (float)v : 0.0f;
     }
-    float sc =sc_env > 0.0f ? sc_env : 2.0f;
+    float sc = sc_env > 0.0f ? sc_env : 2.0f;
     float text_w = (float)(max_len * 6u - 1u);
     hud->bar_frac = bar_frac;
     hud->bar_w = text_w;
@@ -1574,8 +1587,6 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     hud->rect[1] = margin;
     hud->rect[2] = box_w;
     hud->rect[3] = box_h;
-    hud->inv_target[0] = target_w > 0.0f ? (1.0f / target_w) : 0.0f;
-    hud->inv_target[1] = target_h > 0.0f ? (1.0f / target_h) : 0.0f;
     hud->inv_target[2] = sc;
     hud->inv_target[3] = 0.0f;
 
@@ -2643,6 +2654,7 @@ static NTSTATUS present(void *p)
                                 }
                                 // The frame-rate overlay as the last real frame had it (its samples are the real frames').
                                 if (fps_overlay_enabled() && fps_hud_pipeline && fg_hud_saved) {
+                                    fit_fps_hud(&fg_hud_last, itarget.width, itarget.height, iviewport.width, iviewport.height);
                                     [ienc setRenderPipelineState:fps_hud_pipeline];
                                     [ienc setVertexBytes:&fg_hud_last length:sizeof(fg_hud_last) atIndex:0];
                                     [ienc setFragmentBytes:&fg_hud_last length:sizeof(fg_hud_last) atIndex:0];
@@ -2764,7 +2776,8 @@ static NTSTATUS present(void *p)
         }
         if (fps_overlay_enabled() && fps_hud_pipeline) {
             struct fps_hud_uniform hud;
-            fill_fps_hud(&hud, (float)viewport.width, (float)viewport.height, mfx_fg_enabled && mfx_fg_ok);
+            fill_fps_hud(&hud, mfx_fg_enabled && mfx_fg_ok);
+            fit_fps_hud(&hud, target.width, target.height, viewport.width, viewport.height);
             fg_hud_last = hud; fg_hud_saved = 1;
             [encoder setRenderPipelineState:fps_hud_pipeline];
             [encoder setVertexBytes:&hud length:sizeof(hud) atIndex:0];
