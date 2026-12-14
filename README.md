@@ -64,7 +64,7 @@ Once setup finishes, choose your own game’s `.exe` under **Play**. Start with 
    ```bash
    WINMAC_GAME_EXE="/path/to/<title executable>.exe" tools/macos/play-logged.sh mysession
    ```
-5. **Let the shaders compile, then start again.** The first start translates every shader: 10 minutes or more at 1 to 15 fps, and until they are done some things (water, effects, some objects) may be missing. The frame-rate counter shows `Shaders N left · M done` with an ETA. When it reaches 0, quit and start again: later starts use the cache and run at full speed.
+5. **Wait for shader preparation.** On the first native Metal launch, WinMac translates the shader pack before starting the game automatically. This can take several minutes. Subsequent launches reuse the cache. Metal builds pipelines as you play, so new effects can still cause short pauses.
 
 Using an AI agent? Point it at [AGENTS.md](AGENTS.md): it has the setup, the run command, the defaults and what to tell you about the first run.
 
@@ -72,28 +72,30 @@ Using an AI agent? Point it at [AGENTS.md](AGENTS.md): it has the setup, the run
 
 ---
 
-## Optional Metal prewarm
+## Shader preparation
 
-Choose **Prepare Metal cache → Prepare only** in the launcher or run
+The launcher’s **Shader cache** setting defaults to **Automatic**. WinMac reads
+`shaders.rpf` beside the executable when needed. It skips the scan after a successful
+pass for the same pack revision, translator and translation settings. A missing
+pack or failed automatic pass falls back to in-game translation. Unsupported
+shaders and runtime variants may still need work during play.
+
+| Setting | Environment | Behavior |
+|---|---|---|
+| Automatic | `WINMAC_PREWARM=auto` | Prepare when needed, then launch |
+| Rescan before launch | `WINMAC_PREWARM=1` | Recheck the pack even if already prepared |
+| Prepare only | `WINMAC_PREWARM=only` | Recheck the pack and exit before gameplay |
+| Off | `WINMAC_PREWARM=0` | Skip preparation and use existing cache entries |
+
+To prepare shaders separately, use the same graphics settings as for play.
 
 ```sh
 WINMAC_PREWARM=only tools/macos/repro-native.sh "/path/to/game.exe"
 ```
 
-This reads shaders.rpf beside the executable, translates shader containers, then builds
-compute and graphics pipeline states. The progress window shows the current stage.
-Closing the window leaves the job running. Set `WINMAC_PREWARM_WINDOW=0` to use
-terminal progress alone. The first pass can take many minutes and use several GB.
-`WINMAC_PREWARM_JOBS` selects the worker count (default 4).
-
-After preparation select **Off** or launch normally to reuse the cache without a scan.
-Choose **Before launch** (`WINMAC_PREWARM=1`) to scan before every game session.
-Use the same graphics switches for preparation and play. The default Metal archive
-folder is target/metal-cache. A new pass reopens completed batches and reports
-hits, additions, write failures and skipped records. Gameplay opens prepared
-archives read-only and writes new pipelines to separate batches. Unsupported records and runtime
-variants can still require work during play. The Pipelines counter includes creation
-of live pipeline objects even for archive hits.
+Closing the progress window leaves preparation running. `WINMAC_PREWARM_WINDOW=0`
+hides it. `WINMAC_PREWARM_JOBS` sets the worker count (default 4). The launcher
+leaves Metal pipeline creation to gameplay.
 
 When updating an existing build, rebuild the bridge for ABI 32 before running.
 
@@ -152,7 +154,7 @@ The native Metal launchers take the lighting from `RAYS`, set in front of the co
 | **Experimental hybrid tracing** (`RAYS=hybrid`) runs one screen-probe pass in compute and keeps the remaining hardware replacements. It pays for both structure builders. | `RAYS=hybrid tools/macos/repro-native.sh "/path/to/<title executable>.exe"` |
 | The stand-in lighting even with replacements in place | `RAYS=0 tools/macos/repro-native.sh "/path/to/<title executable>.exe"` |
 
-**Hardware rays.** Run `tools/macos/winmac.sh --version` after updating to build the tracing shaders locally. Run `RAYS=1` on the native Metal backend. Wait for the shader counter to reach zero, then restart before measuring. The bundled tracing folder leaves the no-flag lighting default unchanged. Installing your own top-level `.compute.views` files or setting `WINMAC_SHADER_REPLACE_DIR` still selects hardware rays automatically.
+**Hardware rays.** Run `tools/macos/winmac.sh --version` after updating to build the tracing shaders locally. Run `RAYS=1` on the native Metal backend. Allow shader preparation to finish before measuring. The bundled tracing folder leaves the no-flag lighting default unchanged. Installing your own top-level `.compute.views` files or setting `WINMAC_SHADER_REPLACE_DIR` still selects hardware rays automatically.
 
 **Bundled compute shaders.** `RAYS=compute` enables [eight HLSL replacements](shaders/replace/README.md). They cover indirect lighting, material masks, clouds and other compute work. The title still traces rays in compute. This pack does not enable hardware ray tracing.
 
@@ -181,7 +183,7 @@ RAYS=compute WINMAC_OUTPUT=1280x720 tools/macos/repro-native.sh "/path/to/<title
 
 Frame generation is the F10 menu's row (MetalFX, macOS 26 or newer); with that row at `default`, `WINMAC_METALFX_FG=0` turns it off.
 
-**The first starts of `RAYS=compute` are slow.** Its switches change how shaders are translated, so it translates them again, beside the cache of the other modes: here about 4,900 programs over the first two starts of 2.5 minutes each, at 4 to 10 fps, with things missing or speckled meanwhile. Quit when the counter's `Shaders N left` reaches 0 and start again; later starts read the cache.
+**Compute lighting** changes translation settings and may trigger a separate shader preparation pass.
 
 ### Which to choose
 
@@ -247,7 +249,7 @@ The first line, `title profile`, says which profile was read and whether its BLA
 | With your title profile in place of the built-in tables | `WINMAC_TITLE_PROFILE="/path/to/profile.toml" tools/macos/repro-native.sh "$GAME"` |
 | With the built-in tables only (a profile in `<data_dir>/profiles/` ignored) | `WINMAC_TITLE_PROFILE=0 tools/macos/repro-native.sh "$GAME"` |
 
-A new output size or a new lighting mode translates shaders again on its first starts (slow, things missing meanwhile): play past it once, quit, and start again before you judge it.
+A new output size or lighting mode may trigger shader preparation before play.
 
 **4. A logged run and its score.** The run's log goes to `bench-logs/<name>.log` (git-ignored); the score is the frame rate of its 5-second windows (minimum, low percentiles, median, mean, and the share at 20, 25 and 30 fps), and the start-up lines say which patch was placed and from where.
 

@@ -422,6 +422,27 @@ pub fn run(
     Ok(())
 }
 
+/// The cache folder already identifies the translator. Include the pack
+/// revision and runtime variants so switching settings can warm another set.
+#[cfg(windows)]
+fn warm_stamp(dir: &Path, pack: &Path) -> Option<PathBuf> {
+    let meta = pack.metadata().ok()?;
+    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    let mut key = blake3::Hasher::new();
+    key.update(winmac_gpu::shader_warmup_key());
+    key.update(pack.as_os_str().as_encoded_bytes());
+    key.update(&meta.len().to_le_bytes());
+    key.update(&modified.as_nanos().to_le_bytes());
+    for name in ["WINMAC_SHADER_REPLACE", "WINMAC_SHADER_REPLACE_DIR", "WINMAC_TITLE_PROFILE",
+                 "WINMAC_OUTPUT", "WINMAC_CONSOLE", "WINMAC_CONSERVATIVE_HIZ"] {
+        key.update(&[0]);
+        if let Some(value) = std::env::var_os(name) {
+            key.update(value.as_encoded_bytes());
+        }
+    }
+    Some(dir.join(format!("warm-{}.done", key.finalize().to_hex())))
+}
+
 /// The warm-up (`--cache`): every distinct container found goes through
 /// the shader cache `run` reads (`<cache>/shaders`, decision 0003), by the
 /// same code, so a run finds it translated or refused. With `pipelines`,
@@ -433,6 +454,17 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
     let Some(dir) = winmac_gpu::shader_cache::use_shader_cache(shaders.clone()) else {
         anyhow::bail!("no shader cache in {}", shaders.display());
     };
+    let mode = std::env::var("WINMAC_PREWARM").unwrap_or_default();
+    let stamp = match paths.as_slice() {
+        [pack] if !pipelines && pack.is_file() && matches!(mode.as_str(), "auto" | "1" | "only") => {
+            warm_stamp(&dir, pack)
+        }
+        _ => None,
+    };
+    if mode == "auto" && stamp.as_ref().is_some_and(|p| std::fs::read(p).as_deref().ok() == Some(b"ok")) {
+        println!("Shader cache already prepared");
+        return Ok(());
+    }
     let threads = thread_count(jobs);
     // The pre-build's key listing (diagnostics) translates nothing.
     if pipelines && std::env::var_os("WINMAC_PREBUILD_KEYS").is_some() {
@@ -526,6 +558,9 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
         cached + translated + refused,
         started.elapsed().as_secs_f64()
     );
+    if let Some(path) = stamp.filter(|_| cached + translated > 0 && bytes > 0) {
+        std::fs::write(path, b"ok")?;
+    }
     if pipelines {
         crate::prebuild::run(&paths, threads)?;
     }
@@ -549,7 +584,7 @@ pub(crate) fn report<T>(
         return;
     }
     let terminal = std::io::stderr().is_terminal();
-    let live = terminal || std::env::var_os("WINMAC_OFFLINE_PIPELINES").is_some();
+    let live = terminal || std::env::var_os("WINMAC_PREWARM").is_some();
     let every = std::time::Duration::from_secs(if live { 1 } else { 10 });
     let line = || {
         // `next` counts jobs handed out; a worker still running holds one.

@@ -108,28 +108,25 @@ done
 # Warm with the final launch environment, including the selected switch set.
 # Resolve the pack after Wine path conversion using the launcher executable path.
 if [ "${1:-}" = run ] && [ "${2:-}" = --execute ] && [ "${WINMAC_GPU:-}" = metal ]; then
-    # A normal launch can consume a previous offline build without scanning
-    # the shader pack again. Respect explicit cache locations.
-    if [ -d "$ROOT/target/metal-cache" ] && [ -z "${WINMAC_CACHE_DIR:-}" ]; then
-        export WINMAC_METAL_CACHE="${WINMAC_METAL_CACHE:-$ROOT/target/metal-cache}"
-    fi
-    case "${WINMAC_PREWARM:-0}" in
+    mode=${WINMAC_PREWARM:-auto}
+    case "$mode" in
         0) ;;
-        1|only)
-            export WINMAC_METAL_CACHE="${WINMAC_METAL_CACHE:-${WINMAC_CACHE_DIR:-$ROOT/target/metal-cache}}"
-            if [ -n "${WINMAC_METAL_NO_CACHE+x}" ] || [ -n "${WINMAC_PREBUILD_KEYS+x}" ]; then
-                echo "Prewarming needs Metal caching enabled and WINMAC_PREBUILD_KEYS unset" >&2
-                exit 2
-            fi
+        auto|1|only)
             jobs=${WINMAC_PREWARM_JOBS:-4}
             case "$jobs" in ''|*[!0-9]*|0*) echo "Expected positive WINMAC_PREWARM_JOBS" >&2; exit 2 ;; esac
             pack=$(printf '%s' "$3" | tr '\\' '/')
             pack="${pack%/*}/shaders.rpf"
-            echo "Prewarming Metal shaders and pipelines with $jobs workers" >&2
-            bash tools/macos/prewarm-metal.sh "$WINE" "$target_dir/$TARGET/release/winmac.exe" "$pack" "$jobs"
-            [ "$WINMAC_PREWARM" != only ] || exit 0
+            if [ "$mode" = auto ] && { [ -n "${WINMAC_METAL_NO_CACHE+x}" ] || [ "${WINMAC_METAL_CACHE:-}" = 0 ]; }; then
+                echo "Skipping shader preparation with caching disabled" >&2
+            elif WINMAC_PREWARM="$mode" bash tools/macos/prewarm-metal.sh "$WINE" "$target_dir/$TARGET/release/winmac.exe" "$pack" "$jobs"; then
+                [ "$mode" != only ] || exit 0
+            else
+                status=$?
+                [ "$mode" = auto ] || exit "$status"
+                echo "Shader preparation failed. Continuing with in-game translation." >&2
+            fi
             ;;
-        *) echo "Expected WINMAC_PREWARM=0, 1 or only" >&2; exit 2 ;;
+        *) echo "Expected WINMAC_PREWARM=auto, 0, 1 or only" >&2; exit 2 ;;
     esac
 fi
 set --  "$WINE" "$target_dir/$TARGET/release/winmac.exe" "$@"

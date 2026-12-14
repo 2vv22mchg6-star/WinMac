@@ -12,15 +12,19 @@ export WINMAC_PREWARM_WINDOW=0
 cat > fake-wine <<'RUN'
 #!/bin/bash
 set -eu
-[[ $WINMAC_OFFLINE_PIPELINES == 1 && $* == 'app translate --cache --pipelines --jobs 4 Test Pack' ]]
-echo 'containers   10 in 1.3 s: 9 already cached, 0 translated, 1 refused'
-echo "Metal pipelines: 10 of 10 resolved, 0 skipped, 10 archive hits, 0 added, 0 write failures, saved=$SAVED"
+[[ $WINMAC_PREWARM == auto && $# == 6 && $* == 'app translate --cache --jobs 4 Test Pack' ]]
+case "$RESULT" in
+    fresh) echo 'containers   10 in 1.3 s: 0 already cached, 9 translated, 1 refused' ;;
+    ready) echo 'Shader cache already prepared' ;;
+    empty) echo 'containers   10 in 1.3 s: 0 already cached, 0 translated, 10 refused' ;;
+esac
 exit "$STATUS"
 RUN
 chmod +x fake-wine
-run() { bash tools/macos/prewarm-metal.sh ./fake-wine app "Test Pack" 4; }
-SAVED=1 STATUS=0 run
+run() { WINMAC_PREWARM=auto bash tools/macos/prewarm-metal.sh ./fake-wine app "Test Pack" 4; }
+RESULT=fresh STATUS=0 run
+RESULT=ready STATUS=0 run
 grep -q '^WINMAC_END 0' target/prewarm.*
-if SAVED=0 STATUS=0 run; then exit 1; fi
-if SAVED=1 STATUS=7 run; then exit 1; else [[ $? == 7 ]]; fi
+if RESULT=empty STATUS=0 run; then exit 1; fi
+if RESULT=fresh STATUS=7 run; then exit 1; else [[ $? == 7 ]]; fi
 grep -q '^WINMAC_END 7' target/prewarm.*

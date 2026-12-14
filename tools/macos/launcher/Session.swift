@@ -5,9 +5,9 @@ let root = Bundle.main.bundleURL.deletingLastPathComponent()
 let fm = FileManager.default
 let logs = root.appendingPathComponent("bench-logs")
 let shaderAdvice = """
-The first start can show a black screen for a minute, then run at 1–15 fps for 10 minutes or more. Water, effects and objects may be missing while shaders compile.
+WinMac prepares shaders before play and starts the game automatically. The first pass can take several minutes. Later starts reuse the cache until the shader pack, translator or translation settings change.
 
-Watch “Shaders left” and the ETA in the top left. At zero, quit the game and play again to use the cache. Changes to lighting, resolution or the shader translator can trigger another warm-up.
+Metal still builds pipelines during play, so you may see brief pauses when new effects appear.
 """
 
 @MainActor

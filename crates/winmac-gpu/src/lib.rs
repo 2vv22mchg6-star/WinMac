@@ -196,6 +196,13 @@ pub mod pager;
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
+
+/// Translation settings shared by a launch and its offline shader pass.
+#[cfg(windows)]
+pub fn shader_warmup_key() -> &'static [u8; 32] {
+    shader_cache::translation_build(shader_cache::runtime_options())
+}
+
 /// mac: replacement shaders in place of a named program's
 /// translation (`WINMAC_SHADER_REPLACE`).
 #[cfg(any(windows, test))]
