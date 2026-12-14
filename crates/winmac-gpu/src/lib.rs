@@ -55,6 +55,9 @@ pub mod bvh;
 mod capture;
 #[cfg(any(windows, test))]
 mod caption;
+
+/// The game window's base caption, including the Git revision when available.
+pub const WINDOW_TITLE: &str = env!("WINMAC_WINDOW_TITLE");
 #[cfg(any(windows, test))]
 mod census_fast;
 #[cfg(any(windows, test))]
