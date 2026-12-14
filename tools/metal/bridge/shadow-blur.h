@@ -59,6 +59,31 @@ static NSString *const shadowSource = @""
 
 static id<MTLComputePipelineState> shadowPipeline;
 static _Atomic uint64_t shadowHandles[2], shadowCounts[5];
+// An incompatible texture often persists for a whole scene. Keep each axis
+// independent so a rejected vertical pass cannot suppress horizontal work.
+static _Atomic unsigned shadowMisses[2], shadowPause[2];
+
+static inline BOOL shadowProbe(unsigned axis)
+{
+    unsigned left=atomic_load(&shadowPause[axis]);
+    while (left) {
+        if (atomic_compare_exchange_weak(&shadowPause[axis],&left,left-1)) return NO;
+    }
+    return YES;
+}
+
+static void shadowFeedback(unsigned axis, uint32_t reason)
+{
+    if (reason!=2) {
+        atomic_store(&shadowMisses[axis],0);
+    } else if (atomic_fetch_add(&shadowMisses[axis],1)>=2) {
+        atomic_store(&shadowMisses[axis],0);
+        atomic_store(&shadowPause[axis],60);
+        static _Atomic uint64_t pauses[2];
+        uint64_t count=atomic_fetch_add(&pauses[axis],1)+1;
+        if (!(count&(count-1))) fprintf(stderr,"shadow26: %s pauses=%llu\n",axis?"vertical":"horizontal",count);
+    }
+}
 
 static void shadowPrepare(id<MTLDevice> gpu, uint64_t handle, uint64_t hash)
 {
@@ -110,6 +135,7 @@ static id<MTLBuffer> shadowEncode(id<MTLCommandBuffer> commands, id<MTLComputeCo
         if (done.status!=MTLCommandBufferStatusCompleted) return;
         uint32_t reason=((const uint32_t *)route.contents)[3];
         if (reason>3) return;
+        shadowFeedback(vertical,reason);
         unsigned index=reason ? reason+1 : vertical;
         uint64_t count=atomic_fetch_add(&shadowCounts[index],1)+1;
         const char *names[]={"horizontal","vertical","params","extent","filter"};

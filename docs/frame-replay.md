@@ -191,6 +191,12 @@ Try radius 2.5 for paired sampling and 3.25 for indirect DXIL fallback.
 Check the counts before interpreting a match. A fallback compares DXIL
 against itself. These synthetic inputs cannot establish in-game hit rates.
 
+The optional live path uses `WINMAC_SHADOW_26=1`. Check the `shadow26:`
+log lines for successful horizontal and vertical dispatches, fallback reasons
+and pauses. Counts are printed at powers of two. Replay always measures the
+requested path. Only the live bridge pauses repeated extent failures.
+`tools/macos/tests/shadow-backoff.sh` checks pause length and axis independence.
+
 Set `WINMAC_TEST_SHADOW_CACHE` to the absolute shader cache directory
 containing the `f0` and `d3` subdirectories to run the optional comparisons
 in `tools/macos/tests/frame-replay.sh`.
@@ -234,6 +240,20 @@ values preserves the HairOnly entry calculations. Use the same converter
 setup and absolute HairOnly VSH2 path as for `compare-masks`. This command
 requires 32-lane SIMD execution and the exact supported shader revision.
 
+For the optional live path on macOS 26 or later, build the bridge and use
+your own cached shader. Keep the generated file outside the checkout.
+
+```sh
+out=$(mktemp -d)
+cargo run --quiet --locked --offline -p winmac-shader --example matmul_dxil -- hair uniform < "$hair" > "$out/uniform.dxil" &&
+WINMAC_EXCHANGE_28=1 WINMAC_EXCHANGE_DXIL="$out/uniform.dxil" tools/macos/repro-native.sh "$exe"
+```
+
+Look for `exchange28: uniform HairOnly active=1`. An early cache miss defers
+the pipeline until the game requests it. Leave `WINMAC_EARLY_CACHED` at its
+default. Run `tools/macos/tests/exchange-bridge.sh "$hair"` to check variant
+activation, cache retries and fallback with the installed local bridge.
+
 ```sh
 tool=tools/macos/frame-replay.sh
 out=$(mktemp -d)
@@ -261,7 +281,7 @@ these timings, so they measure early exits and exclude lighting.
 `compare-ballot` uses the same local HairOnly file and converter setup as
 `compare-exchange`. The offline experiment reuses the first vote for a
 repeated condition within each of nine groups in one shader revision.
-The runtime bridge is unchanged.
+Ballot reuse is limited to offline replay.
 
 ```sh
 tool=tools/macos/frame-replay.sh
