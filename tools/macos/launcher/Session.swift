@@ -77,11 +77,11 @@ final class Session: ObservableObject {
         if temporary, !running, let log { try? fm.removeItem(at: log) }
     }
 
-    func start() {
+    func start(prepareRecent: Bool = false) {
         guard !running else { return }
         if let issue = settings.problem(root: root) { error = issue; return }
         if checks.contains(where: { !$0.1 }) { error = "Missing components. See System for setup instructions."; return }
-        run(settings.process(root: root), setup: false)
+        run(settings.process(root: root, prepareRecent: prepareRecent), setup: false)
     }
 
     func setup() {

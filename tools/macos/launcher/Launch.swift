@@ -182,14 +182,16 @@ struct Settings: Codable {
         return nil
     }
 
-    func process(root: URL) -> Process {
+    func process(root: URL, prepareRecent: Bool = false) -> Process {
         let p = Process()
         p.currentDirectoryURL = root
         p.executableURL = root.appendingPathComponent(arguments[0])
         p.arguments = Array(arguments.dropFirst())
         var base = Self.baseEnvironment
         for key in ignoredOverrides { base.removeValue(forKey: key) }
-        p.environment = base.merging(environment) { _, new in new }
+        var launch = base.merging(environment) { _, new in new }
+        if prepareRecent { launch["WINMAC_PREWARM"] = "recent" }
+        p.environment = launch
         return p
     }
 

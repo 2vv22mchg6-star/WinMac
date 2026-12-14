@@ -90,6 +90,12 @@ struct Launcher: View {
                         case .play: play
                         case .graphics:
                             options(display)
+                            Button("Prepare recent pipelines") {
+                                s.start(prepareRecent: true)
+                                if s.running { page = .session }
+                            }.disabled(s.running || s.needsSetup || s.settings.exe.isEmpty)
+                            Text("Uses previous play history to rebuild matching Metal pipelines. This can take several minutes and leaves your Play settings unchanged.")
+                                .foregroundStyle(.secondary)
                             heading("World detail")
                             options(world)
                         case .controls:
