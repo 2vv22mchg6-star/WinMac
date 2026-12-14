@@ -72,24 +72,63 @@ Pads come from XInput (host slots 0 to 3). While no pad is connected, the keyboa
 
 ### PC layout (`WINMAC_KEYMAP=pc`, set by the launcher)
 
-Click the window to capture the mouse for the camera; F8 or Option+Esc gives the cursor back. The left and right buttons are the right and left triggers, each a full press.
+After LARP's "Classic PC" profile, for the title's **Default** controller scheme. Click the window to capture the mouse; F6 or Option+Esc gives the cursor back.
 
-| Key | Pad input |
+| Input | On foot |
 |---|---|
-| W / A / S / D | Left stick (Left Alt walks) |
-| I / J / K / L | Right stick (camera) |
-| Left Shift, Right Shift, Enter | A |
-| R, Backspace | B |
-| Space | X |
-| F | Y |
-| Tab | Left shoulder |
-| Q, E | Right shoulder |
-| Left Ctrl, C | Left stick click |
-| Z, middle button | Right stick click |
-| V | View |
-| Esc, P | Menu |
+| W A S D, G (held) | Move, walk |
+| Mouse | Camera (direct on supported builds) |
+| Left / right button, or Z for aim | Shoot / aim (RT / LT) |
+| 1 to 8 (top row or keypad) | Weapon wheel slot |
+| Tab (held) + mouse | Weapon wheel; middle click or Q turns its page |
+| Scroll wheel | Cycle weapons (d-pad left / right); while aiming, zoom the camera (up in, down out; letting go of aim ends it) |
+| Shift / Space / Ctrl | Sprint (L3) / jump (A) / crouch (B) |
+| F or E | Interact, enter or leave a vehicle (Y) |
+| Q or middle click | Cover (RB) |
+| B | Melee (X) |
+| R or Mouse5, Mouse4 (held) + mouse | Right / left stick drag, for puzzles |
+| Alt (held) + mouse | Mouse as the right stick, for minigames |
+| N / X or Caps Lock | Look behind (R3) / focus (L3+R3) |
+| V, M, Esc or P | Hotwire, view, menu |
+| Arrows or T / U / O / Y | D-pad (up / down / left / right), including while driving |
+| Backspace | B in play, including phone and menu prompts |
+| `[` / `]` | Mouse look slower / faster (the F10 Controls page's speed; aim speed, zoom and more are there too) |
+
+With no weapon out, the left button also presses X to fight (F10's "Left click fights").
+
+**At the wheel** (car, boat, bike): W / S gas / brake, A / D steer, Space handbrake, Shift / Ctrl lean, left button shoot (RB), G horn, Z or Q radio, H headlights. F5 switches back to the on-foot keys.
+
+Use **WASD** to drive while the arrows navigate the phone. Up opens the phone and Backspace goes back. The optional `drive_gas`, `drive_brake`, `drive_left` and `drive_right` bindings add extra driving keys and default to `none`.
+
+**Flying:** W / S throttle, A / D (or keypad 7 / 9) rudder, the mouse pitches and rolls (pull it down to climb; Alt held looks around), keypad 8 / 5 and 4 / 6 too (F10's "Fly the plane with" set to keys gives I / K pitch, J / L roll and I J K L the camera instead), Space or keypad 0 fire, G gear.
+
+**Map:** drag with the left button to pan, scroll to zoom, left click to select and right click to place a waypoint.
+
+In **WinMac.app → Controls → View and edit…**, filter by action or button. Enter comma-separated keys such as `F, E`, use `NONE` to unbind, or click the reset arrow for one row. The PC layout uses these bindings. Save and restart the game. F10’s Keys page lists the defaults.
+
+The editor uses `target/wineprefix-play/drive_c/users/crossover/AppData/Local/winmac/data/controls.ini` by default. Set `WINMAC_CONTROLS_FILE` to override the file. The editor labels actions for the Default scheme. In the file, `sprint` sends A (jump), `jump` sends X (melee), `crouch` sends L3 (sprint) and `reload` sends B (crouch).
+
+The bindings and options (`sensitivity`, `ads_sensitivity`, `invert_y`, `wheel_invert`, `keyboard_driving`, `vehicle_auto_center`, `walk_scale`, `soft_trigger_scale`, `lmb_melee`, `wheel_radial_panels`, `stick_drag_range`, `flight_mouse`, `scroll_zoom`), are in `controls.ini` in WinMac's data folder, written on the first start. `WINMAC_WHEEL_SLOTS` reorders the number keys' slots (angles clockwise from the top). Driving, flying, the direct camera and the map require a supported game build.
+
+On-screen button prompts show the bound keys in place of the pad's pictures (on supported builds, adapted from LARP). Choose **Button prompts** or set `WINMAC_PROMPTS` to `playstation`, `nintendo` or `xbox` for controller icons. Prompts follow the selected style and show the logical game button after remapping.
+
+### Xbox layout from before PR #21 (`WINMAC_KEYMAP=xbox`)
+
+In WinMac.app choose **Controls → Control layout → Xbox (pre-PR #21)** and restart the game. This bypasses the new camera, driving and prompt hooks. The game uses its own Xbox icons and the original fixed bindings. Your custom keyboard and controller mappings stay saved for when you switch back to PC. Connected controllers use separate slots by default, so disconnect them to use the keyboard.
+
+| Input | Xbox control |
+|---|---|
+| WASD, Left Alt to walk | Left stick |
+| Mouse or I J K L | Right stick |
+| Left / right click | RT / LT |
+| Shift or Enter, R or Backspace | A, B |
+| Space, F | X, Y |
 | Arrow keys | D-pad |
-| Left button / right button | Right trigger / left trigger |
+| Tab, Q or E | LB, RB |
+| Scroll up / down | LB / RB |
+| Left Ctrl or C, Z or middle click | L3, R3 |
+| V, Esc or P | View, Menu |
+| F8 or Option+Esc | Release mouse |
 
 ### Legacy layout (`WINMAC_KEYMAP=legacy`, or no `WINMAC_KEYMAP`)
 
@@ -117,20 +156,22 @@ Scripted key presses (`WINMAC_KEYS`) always use this table.
 
 ### Game controllers
 
+Connect the pad to macOS before play. **Controls → View and edit… → Controller** maps each physical button to a game button across all pads. For example, `pad_a = B` and `pad_b = A` swap Cross and Circle on DualSense. Analog triggers and stick axes keep their original functions. The launcher combines pads with keyboard and mouse by default. Set `WINMAC_ONE_PAD=0` for separate slots, or `WINMAC_HOST_PADS=0` for keyboard and mouse only.
+
 Run `./setup.sh` again to add controller support to an older install, then reconnect the controller and restart the title. Setup builds checksum-verified x86_64 SDL2 2.32.10 (controller, joystick and haptic support, without audio, video or rendering) and rebuilds Wine's HID bus. No game files or saves need to change.
 
 Wine's HID bus delegates gamepads to SDL; building it with `--without-sdl` can leave even an Xbox pad invisible to XInput. SDL supplies the controller mappings and macOS GameController support. A controller must first be recognized by macOS. The keyboard stand-in above remains available when no pad is connected.
 
 Tested: a wired Xbox 360 adapter (045e:028e) on an M1 Max (buttons, D-pad diagonals, sticks, triggers, rumble and menu input) and a wireless Xbox controller. The launcher sets `WINMAC_PAD_RUMBLE=0`; `WINMAC_PAD_RUMBLE=1` turns rumble on. An Xbox One S or Elite 2 controller that connects over Bluetooth LE but gives the title no input may need the optional `WINMAC_WINE_XBOX_BLE=1` build (see the switch reference).
 
-PlayStation pads (Sony, vendor 054C) need one registry value in the title's Wine prefix as well. For a DualShock 4 or DualSense, Wine's HID bus prefers the raw HID device over SDL's (`is_dualshock4_gamepad` and `is_dualsense_gamepad` in `dlls/winebus.sys`), and the raw device is not a gamepad to XInput, so the pad stays invisible even with SDL. Tell the bus to leave the pad to SDL, with the title not running:
+PlayStation pads (Sony, vendor 054C) need one registry value in the title's Wine prefix as well. For a DualShock 4 or DualSense, Wine's HID bus prefers the raw HID device over SDL's (`is_dualshock4_gamepad` and `is_dualsense_gamepad` in `dlls/winebus.sys`), and the raw device is not a gamepad to XInput, so the pad stays invisible even with SDL. The Mac launcher and setup set `DisableHidraw` to 1 in the dedicated play prefix if SDL is installed and the value is absent. Existing values and custom prefixes are left alone. Quit Wine and reopen the game if the bus was already running. To configure it manually with the game closed, run
 
 ```sh
 WINEPREFIX=<the title's prefix> target/wine-cx/bin/wine reg add \
   "HKLM\System\CurrentControlSet\Services\winebus" /v DisableHidraw /t REG_DWORD /d 1 /f
 ```
 
-`tools/macos/winmac.sh` uses `target/wineprefix-play` unless `WINEPREFIX` is set. `DisableHidraw` turns the raw HID bus off for every device. The narrower choice, not tested, is the DWORD value `Hidraw` = 0 in the key `HKLM\System\CurrentControlSet\Services\winebus\Devices\054C/09CC` (one pad model; `Devices\054C` covers every Sony device). Undo with `wine reg delete "HKLM\System\CurrentControlSet\Services\winebus" /v DisableHidraw /f`.
+`tools/macos/winmac.sh` uses `target/wineprefix-play` unless `WINEPREFIX` is set. `DisableHidraw` turns the raw HID bus off for every device. The narrower choice, not tested, is the DWORD value `Hidraw` = 0 in the key `HKLM\System\CurrentControlSet\Services\winebus\Devices\054C/09CC` (one pad model; `Devices\054C` covers every Sony device). To keep raw HID enabled, set the same DWORD to 0.
 
 With `DisableHidraw` = 1 and SDL2 2.32.10 in Wine's HID bus, a DualShock 4 (054C:09CC) shows `creating non-hidraw device 054c:09cc` in a `WINEDEBUG=+hid` trace, is connected in XInput slot 0 on the USB cable, and moves the player character and the camera in play over Bluetooth. A DualSense (054C:0CE6) works the same way on an M4 Max. Rumble on PlayStation pads is not tested.
 

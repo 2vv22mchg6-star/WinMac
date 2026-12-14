@@ -119,7 +119,7 @@ Everything below has a working default; change it only if your Mac or your taste
 | **Render quality** | **Graphics → Render quality** or `WINMAC_UPSCALER_MODE=quality` for the game’s original render size | Balanced (58%) |
 | **Output size** | `WINMAC_OUTPUT=1280x720` (or `1664x936`) | the title's own, 1920x1080 |
 | **Frame generation** | F10 > Frame generation (MetalFX, macOS 26 or newer), or `WINMAC_METALFX_FG=0` | on |
-| **Mouse look** | Click the window to capture the mouse; **F8** or **Option+Esc** releases it. F10 > Mouse look speed | on |
+| **Mouse look** | Click the window to capture the mouse; **F6** or **Option+Esc** releases it. F10 > Mouse look speed | on |
 | **Frame-rate counter** | F10 > Frame-rate counter, or `WINMAC_METAL_FPS_OVERLAY=0` | on |
 | **16 GB Macs** | `WINMAC_SET=16gb` before the launcher | Macs with 32 GB or less get a Metal budget of 45 % of memory automatically |
 
@@ -285,21 +285,13 @@ tools/macos/score-bench.sh bench-logs/ab-profile.log bench-logs/ab-builtin.log
 
 ## Controls (PC layout, the default)
 
-| Input | Action |
-|---|---|
-| Click in the window | Capture the mouse for the camera (F8 or Option+Esc gives the cursor back; plain Esc is the pause menu) |
-| Mouse / trackpad movement | Camera |
-| Left / right click | Right / left trigger |
-| W A S D | Move |
-| Shift / Space / F / R | A / X / Y / B |
-| Tab / Q or E | Left / right shoulder |
-| Left Ctrl or C / Z | Left / right stick click |
-| V / Esc or P | View / Menu |
-| Arrow keys | D-pad |
-| I J K L | Camera from the keyboard |
-| F10 | Settings menu |
+W A S D move, mouse looks, left / right button shoot / aim, 1 to 8 pick from the weapon wheel, W / S drive. The full table and `controls.ini` are in [docs/macos.md](docs/macos.md#controls). F10 opens the settings menu.
 
-`WINMAC_KEYMAP=legacy` brings back the older keyboard layout. Xbox and PlayStation pads work through SDL in Wine: see [docs/macos.md](docs/macos.md).
+Open **WinMac.app → Controls → View and edit…** to change keyboard, mouse and controller buttons. Save and restart the game. WASD drives while the arrow keys navigate the phone. Backspace sends B during gameplay and in menus. F6 or Option+Esc releases the mouse.
+
+For the controls from before PR #21, select **Controls → Control layout → Xbox (pre-PR #21)** or set `WINMAC_KEYMAP=xbox`. This restores Xbox prompts, the fixed key layout, stick-based mouse look and F8 for mouse release. The separate Legacy layout remains available.
+
+Pair a DualSense, DualShock 4, Xbox or other SDL-compatible pad with macOS. Select **Controls → Button prompts** for PlayStation, Xbox or Nintendo icons. See [Game controllers](docs/macos.md#game-controllers) for setup and troubleshooting.
 
 ---
 

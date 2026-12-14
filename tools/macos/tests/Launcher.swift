@@ -61,6 +61,16 @@ struct LauncherTests {
             precondition(p.terminationStatus == 0)
             return String(decoding: output, as: UTF8.self)
         }
+        var controls = settings
+        controls.values["WINMAC_PROMPTS"] = "playstation"
+        controls.values["WINMAC_ONE_PAD"] = "1"
+        controls.values["WINMAC_KEYMAP"] = "xbox"
+        let xbox = controls.process(root: repo).environment!
+        precondition(xbox["WINMAC_KEYMAP"] == "xbox")
+        precondition(xbox["WINMAC_PROMPTS"] == "xbox" && xbox["WINMAC_ONE_PAD"] == "0")
+        controls.values["WINMAC_KEYMAP"] = "pc"
+        precondition(controls.environment["WINMAC_PROMPTS"] == "playstation")
+        precondition(controls.environment["WINMAC_ONE_PAD"] == "1")
         let setup = repo.appendingPathComponent("setup.sh")
         try """
         [[ -f ./tools/macos/winmac.sh ]] || exit 1

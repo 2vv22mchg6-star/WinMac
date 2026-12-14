@@ -37,6 +37,9 @@ ditto -x -k "$zip" unpacked
     swiftc -module-cache-path "$work/build/launcher-cache" tools/macos/launcher/Launch.swift \
         tools/macos/tests/Launcher.swift -o "$work/test-launcher"
     "$work/test-launcher"
+    swiftc -module-cache-path "$work/build/launcher-cache" tools/macos/launcher/Bindings.swift \
+        tools/macos/tests/BindingTests.swift -o "$work/test-bindings"
+    "$work/test-bindings"
     swiftc -module-cache-path "$work/build/launcher-cache" tools/macos/launcher/Update.swift \
         tools/macos/tests/Updates.swift -o "$work/test-updates"
     "$work/test-updates"

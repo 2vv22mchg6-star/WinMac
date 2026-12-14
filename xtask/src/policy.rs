@@ -176,6 +176,7 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let launcher_source = matches!(
         path,
         "Build Launcher.command"
+            | "tools/macos/tests/BindingTests.swift"
             | "tools/macos/tests/Launcher.swift"
             | "tools/macos/tests/Updates.swift"
             | "tools/macos/launcher/Info.plist"

@@ -29,6 +29,11 @@ final class Session: ObservableObject {
     init() {
         var saved = (try? JSONDecoder().decode(Settings.self, from: UserDefaults.standard.data(forKey: "settings") ?? Data())) ?? Settings()
         saved.migrateAspectRatio()
+        for id in ["WINMAC_HOST_PADS", "WINMAC_ONE_PAD", "WINMAC_PROMPTS"] {
+            if let value = saved.extra.removeValue(forKey: id) {
+                saved.values[id] = ["ps4", "ps5"].contains(value) ? "playstation" : value
+            }
+        }
         // Older launchers saved Balanced as an explicit menu choice.
         if saved.values[renderQuality.id] == "balanced" { saved.values[renderQuality.id] = nil }
         settings = saved

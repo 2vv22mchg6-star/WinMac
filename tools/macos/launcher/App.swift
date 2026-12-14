@@ -154,8 +154,8 @@ struct Launcher: View {
                             heading("World detail")
                             options(world)
                         case .controls:
-                            options(inputOptions)
-                            Panel { Text("Click the game window to capture the mouse. F8 or Option + Esc releases it. Left and right clicks act as triggers. Open settings with F10 or the controller’s View and Menu buttons together.") }
+                            Controls(settings: s.settings)
+                            options(inputOptions.filter { opt in s.settings.active.contains { $0.id == opt.id } })
                         case .performance: options(memoryOptions)
                         case .system: system
                         case .session: session

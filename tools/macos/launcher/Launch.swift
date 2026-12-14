@@ -14,6 +14,7 @@ struct Option: Identifiable {
         case "WINMAC_OUTPUT": "Game default"
         case "RAYS": "Automatic"
         case "WINMAC_PREWARM": "Automatic (default)"
+        case "WINMAC_KEYMAP": "PC (default)"
         case "WINMAC_KEYS": "On (default)"
         default: "Default"
         }
@@ -65,8 +66,13 @@ let world = [
     Option("DRAW_SCALE", "Draw distance", percentages(20))
 ]
 let inputOptions = [
+    Option("KEYMAP", "Control layout", "pc:PC|xbox:Xbox (pre-PR #21)|legacy:Legacy",
+           "Xbox restores the original controls and icons. Change layouts before launching."),
     Option("KEYS", "Press Enter on startup", ":Off", "By default, presses Enter after 20, 30 and 40 seconds."),
-    Option("KEYMAP", "Keyboard layout", "pc:PC|legacy:Legacy"),
+    Option("PROMPTS", "Button prompts", "keyboard:Keyboard|xbox:Xbox|playstation:PlayStation|nintendo:Nintendo",
+           "Default uses keyboard prompts on PC and Xbox on Legacy. Custom icons require a supported game build. Keyboard icons use the PC layout."),
+    Option("HOST_PADS", "Game controllers", "1:On|0:Off", "Pair a DualSense, Xbox or other SDL-compatible controller with macOS before play."),
+    Option("ONE_PAD", "Combine keyboard and controllers", "1:On|0:Off", "On by default. Turn off to expose separate controllers."),
     Option("MOUSE_PAD", "Mouse look"),
     Option("MOUSE_SENS", "Mouse speed", "0.5|0.75|1|1.25|1.5|1.75|2|2.5|3"),
     Option("MOUSE_DEADZONE", "Mouse dead zone", "0|0.05|0.1|0.15|0.2|0.25|0.3"),
@@ -157,8 +163,13 @@ struct Settings: Codable {
     static var frameGeneration = ProcessInfo.processInfo.isOperatingSystemAtLeast(
         .init(majorVersion: 26, minorVersion: 0, patchVersion: 0))
 
+    var xboxLayout: Bool { values["WINMAC_KEYMAP"] == "xbox" }
+
     var active: [Option] {
         var options = quick + display + world + inputOptions + memoryOptions
+        if xboxLayout {
+            options.removeAll { ["WINMAC_PROMPTS", "WINMAC_ONE_PAD"].contains($0.id) }
+        }
         switch values["RAYS"] {
         case "compute": options += compute
         case "hybrid": options += hybrid
@@ -184,6 +195,10 @@ struct Settings: Codable {
             result[upscaler.id] = "temporal"
             result["WINMAC_FSR4"] = "412"
             result["WINMAC_FSR4_MODE"] = mode
+        }
+        if xboxLayout {
+            result["WINMAC_PROMPTS"] = "xbox"
+            result["WINMAC_ONE_PAD"] = "0"
         }
         result["WINMAC_GPU"] = "metal"
         if hardwareRays {

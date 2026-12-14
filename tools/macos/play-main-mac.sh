@@ -78,9 +78,11 @@ d WINMAC_VIEW_INLINE all
 d WINMAC_HALVES_LDS_ROUNDS 1;     d WINMAC_PLACED_AT_ONCE keep
 d WINMAC_INPUT_LATCH 1;           d WINMAC_INPUT_REFOCUS 1
 # PC keyboard and mouse controls: click the window to capture the mouse for the camera, left / right click are the
-# triggers, F8 or Option+Esc gives the cursor back. The settings menu's Controls page (F10) sets the mouse speed.
-# WINMAC_KEYMAP=legacy turns the PC layout off.
+# triggers, F6 or Option+Esc gives the cursor back. The settings menu's Controls page (F10) sets the mouse speed.
+# WINMAC_KEYMAP=xbox restores the pre-PR #21 layout, including F8 and separate controller slots.
 d WINMAC_KEYMAP pc
+# Keep keyboard and mouse available when a controller connects.
+if [ "$WINMAC_KEYMAP" = xbox ]; then d WINMAC_ONE_PAD 0; else d WINMAC_ONE_PAD 1; fi
 d WINMAC_INPUT_WATCH 1;           d WINMAC_STICK_DEADZONE 0.15
 d WINMAC_TIME_STEP_MAX 0.25;     d WINMAC_DESCRIPTOR_AS_DATA 1
 d WINMAC_PAD_REARM 1;            d WINMAC_PAD_RUMBLE 0
