@@ -41,7 +41,8 @@ int main(int argc, char **argv) {
         char reason[512]={};
         if (!load_converter(reason,sizeof reason)) { fprintf(stderr,"%s\n",reason); return 1; }
         NSData *data=NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
-        if (data.length!=66612 && data.length!=3860 && data.length!=195984 && data.length!=281460) return 1;
+        if (data.length!=66612 && data.length!=3860 && data.length!=195984 && data.length!=281460 &&
+            data.length!=281080 && data.length!=11060 && data.length!=10684) return 1;
         IRCompiler *compiler=ir.CompilerCreate();
         if (!compiler) return 1;
         configure(compiler);
@@ -71,3 +72,9 @@ OBJC
     -Wl,-stack_size,0x4000000 -x objective-c - -o "$work/convert"
 (cd "$root" && cargo run --quiet --locked --offline -p winmac-shader --example matmul_dxil -- "$target") < "$cache" |
     "$work/convert" "$work/original.metallib"
+if [[ "$target" == hair && "${4:-}" == exchange ]]; then
+    for variant in uniform probe uniform-probe; do
+        (cd "$root" && cargo run --quiet --locked --offline -p winmac-shader --example matmul_dxil -- hair "$variant") < "$cache" |
+            "$work/convert" "$work/$variant.metallib"
+    done
+fi

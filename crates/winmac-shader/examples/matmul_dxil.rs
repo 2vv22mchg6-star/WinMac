@@ -1,3 +1,5 @@
+#[path = "matmul_dxil/exchange.rs"]
+mod exchange;
 use std::io::{Read, Write};
 use winmac_shader::emit::StaticSampler;
 use winmac_shader::emit::root::{
@@ -88,6 +90,13 @@ fn main() -> Result<(), String> {
     if hash != expected {
         return Err(format!("Unexpected {target} DXIL fingerprint {hash:016x}"));
     }
+    let program = match std::env::args().nth(2).as_deref() {
+        Some(mode @ ("uniform" | "probe" | "uniform-probe")) if target == "hair" => {
+            exchange::uniform_tiles(&program, mode)?
+        }
+        None => program,
+        _ => return Err("Unsupported SIMD variant".into()),
+    };
     std::io::stdout()
         .write_all(&program)
         .map_err(|err| err.to_string())

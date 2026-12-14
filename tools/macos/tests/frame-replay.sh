@@ -313,6 +313,9 @@ if [ -n "${WINMAC_TEST_MASK_CACHE:-}" ]; then
     "$tool" compare-masks "$hair" hair empty-mask.wmf2 4 mask-empty
     "$tool" compare-masks "$nohair" nohair all-mask.wmf2 4 mask-full
     "$tool" compare-masks "$nohair" nohair center.wmf2 70 mask-inverse
+    if "$tool" compare-exchange "$nohair" center.wmf2 1; then exit 1; fi
+    "$tool" compare-exchange "$hair" center.wmf2 4 exchange-center
+    "$tool" compare-exchange "$hair" all-mask.wmf2 4 exchange-full
     python3 - <<'PY'
 import json
 from pathlib import Path
@@ -329,6 +332,13 @@ for name, grid, active, count in [
         assert 0 < report["probes"] < 10
     else:
         assert report["probes"] == count
+for pattern, writes in [("center",30720), ("full",350976)]:
+    report = json.loads(Path("exchange-"+pattern,"report.json").read_text())
+    assert report["match"] and report["expected_writes"] == writes
+    assert set(report["runs"]) == {"original","uniform","bounded27","bounded28"}
+    assert all(len(stats["samples_ms"]) == 4 for stats in report["runs"].values())
+    assert set(report["probe"]) == {"probe","uniform-probe","bounded-probe"}
+    assert all(not diff["vs_cpu"] and not diff["vs_original"] for diff in report["probe"].values())
 PY
 fi
 echo 'Frame replay checks passed'

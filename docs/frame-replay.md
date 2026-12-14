@@ -197,3 +197,32 @@ The results cover dispatch and early exits only. They cannot establish final
 shadow quality or game performance. To run the optional regression cases,
 set `WINMAC_TEST_MASK_CACHE` to the absolute cache directory containing
 the `97` and `26` subdirectories and run `tools/macos/tests/frame-replay.sh`.
+
+## HairOnly SIMD exchange
+
+`compare-exchange` checks whether replacing group exchanges with lane-local
+values preserves the HairOnly entry calculations. Use the same converter
+setup and absolute HairOnly VSH2 path as for `compare-masks`. This command
+requires 32-lane SIMD execution and the exact supported shader revision.
+
+```sh
+tool=tools/macos/frame-replay.sh
+out=$(mktemp -d)
+"$tool" masks "$out/center.wmf2" center
+"$tool" compare-exchange "$hair" "$out/center.wmf2" 100 "$out/result"
+```
+
+The converter generates the optimized program and two diagnostic variants
+locally. Each diagnostic records coordinates, an index and a classification
+value. The tool compares all 832×464 positions against a CPU reference and
+the original diagnostic, including positions expected to remain zero.
+`probe`, `uniform-probe` and `bounded-probe` cover the original, optimized
+and optimized cropped paths. A mismatch returns exit status 2.
+
+The optional new output directory receives `report.json`. `expected_writes`
+is the CPU count. `vs_cpu` and `vs_original` count differing positions.
+Timing runs rotate four paths after four warmups each. `original` and
+`uniform` use the full grid. `bounded27` and `bounded28` apply the bounds
+scan to the original and optimized shaders respectively. The iteration
+count defaults to 100 and accepts 1–1000. Screen dimensions are zero for
+these timings, so they measure early exits and exclude lighting.
