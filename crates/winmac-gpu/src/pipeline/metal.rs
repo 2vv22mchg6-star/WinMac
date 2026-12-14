@@ -465,6 +465,11 @@ impl MetalPipeline {
         };
         let result = match glass.as_deref() {
             Some(bytes) => m.render_pipeline(first, Some(bytes), &targets, &inputs).or_else(|error| {
+                // An early cache-only miss is retried at first use. The caller
+                // discards any fallback built during that probe.
+                if crate::metal::not_cached() {
+                    return Err(error);
+                }
                 tracing::warn!(%error, "WINMAC_GLASS_LIMIT: retrying the original pipeline");
                 m.render_pipeline(first, fragment, &targets, &inputs)
             }),
