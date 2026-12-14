@@ -1075,7 +1075,7 @@ static NTSTATUS make_layer(void *p)
 // an optional live FPS HUD pill (disable with WINMAC_METAL_FPS_OVERLAY=0).
 static id<MTLRenderPipelineState> present_pipeline, present_linear_pipeline, overlay_pipeline, fps_hud_pipeline, panel_pipeline;
 // The counter's rows: 0 the frame rate and time,
-// 1 the Mac's CPU and the program's memory, 2 and 3 the shader queue while pipelines are being made, with a bar under
+// 1 the Mac's CPU and the program's memory, 2 and 3 the pipeline queue while pipelines are being made, with a bar under
 // them. 32 glyphs a row; a glyph's top bit marks it dim (labels, units), the next one marks it on a chip of its own
 // (WinMac's: frame generation making frames).
 struct fps_hud_uniform {
@@ -1237,7 +1237,7 @@ static NSString *const PRESENT_SOURCE = @
     "            return float4(fg, 0.98 * edge_a);\n"
     "        }\n"
     "    }\n"
-    // The shader queue's progress: a thin bar under the last row.
+    // The pipeline queue's progress: a thin bar under the last row.
     "    if (h.bar_on != 0u && gp.y >= 39 && gp.y < 41 && gp.x >= 0 && float(gp.x) < h.bar_w) {\n"
     "        bool full = float(gp.x) < h.bar_w * h.bar_frac;\n"
     "        return full ? float4(1.00, 0.80, 0.30, 0.95 * edge_a) : float4(1.0, 1.0, 1.0, 0.14 * edge_a);\n"
@@ -1320,7 +1320,7 @@ static void fg_note_shown(void)
     fg_shown_ts[fg_shown_head++ & 63] = now_ns();
 }
 
-// The shader queue as the PE side last told it (each present): pipelines queued and not made yet, and made so far.
+// The pipeline queue as the PE side last told it (each present): pipelines queued and not made yet, and made so far.
 static _Atomic u64 hud_pipes_left, hud_pipes_done;
 
 // The counter of a real frame. `fg_armed`: frame generation is on and this Mac has it (whether or not it made frames).
@@ -1420,7 +1420,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     else snprintf(ram, sizeof(ram), "--.-G");
     snprintf(row1, sizeof(row1), "\x01" "CPU\x01 %s\x01 | RAM\x01 %s", cpu, ram);
 
-    // The shader queue: a session runs from the first queued pipeline until the queue has been empty for 3 s. Its rows
+    // The pipeline queue: a session runs from the first queued pipeline until the queue has been empty for 3 s. Its rows
     // are shown while pipelines are queued and 0.75 s after (so a queue emptied and filled again does not blink). ETA
     // from the last 20 s of progress.
     static u64 sess_start = 0, sess_done0 = 0, empty_since = 0, last_busy = 0;
@@ -1448,7 +1448,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     float bar_frac = 0.0f;
     if (compiling && sess_start != 0) {
         u64 done_s = pipes_done > sess_done0 ? pipes_done - sess_done0 : 0;
-        snprintf(row2, sizeof(row2), "Shaders %llu\x01 left | \x01%llu\x01 done",
+        snprintf(row2, sizeof(row2), "Pipelines %llu\x01 left | \x01%llu\x01 done",
                  (unsigned long long)pipes_left, (unsigned long long)done_s);
         u64 spent = (now - sess_start) / 1000000000ull;
         double rate = 0.0;
@@ -2319,7 +2319,7 @@ static void set_picture_viewport(id<MTLRenderCommandEncoder> encoder, MTLViewpor
     [encoder setScissorRect:(MTLScissorRect){ viewport.originX, viewport.originY, viewport.width, viewport.height }];
 }
 
-// `pipes_left` and `pipes_done`: the PE side's pipeline queue, for the counter's shader rows.
+// `pipes_left` and `pipes_done`: the PE side's pipeline queue, for the counter's pipeline rows.
 struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns, pipes_left, pipes_done; };
 static void mfx_prewarm(void);
 static NTSTATUS present(void *p)

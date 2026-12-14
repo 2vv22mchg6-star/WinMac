@@ -45,7 +45,7 @@ Each change takes effect at once and is written at once to `settings.ini`. `defa
 | Frame generation | off, on | MetalFX frame interpolation, macOS 26 or newer. Doubles the frames shown; fast pans show streaks at the edges |
 | FG motion clean-up | off, on | Mended motion vectors for frame generation: less flicker behind fast-moving things |
 | Window scaling | nearest, linear, metalfx | How the picture is scaled to the window |
-| Frame-rate counter | off, on | The counter at the top: fps, frame time, CPU, memory, shader progress, `FG` when frame generation runs |
+| Frame-rate counter | off, on | The counter at the top: fps, frame time, CPU, memory, Metal pipeline progress, `FG` when frame generation runs |
 
 ### Controls page
 
@@ -275,7 +275,7 @@ A value the option does not take is reported in the log and ignored. Keys from o
 | Input stops right after an update, or the mouse does nothing | Build the Metal bridge again (`sh tools/macos/metal-bridge.sh target/metal <mingw compiler>`). A bridge older than the program reads the wrong fields |
 | A crash some seconds into the start after an update | The same: rebuild the bridge |
 | Skin or other surfaces in one flat colour, `BCPack requests fail` in the log | The BCPack tables did not load: unset `WINMAC_BCPACK_TABLES`, or check the file it names (section 6) |
-| Very slow first minutes | Shaders are being translated; watch the counter's `Shaders N left` |
+| Very slow first minutes | The in-game `Pipelines` row shows pending Metal pipelines. This queue can grow as you encounter new scenes, even after the shader pack scan finishes. |
 | Black window | `WINMAC_METAL_RETINA=0` |
 | Runs slow down after hours of play | App Nap or the wire limit: see [SLOW-RUNS.md](SLOW-RUNS.md) |
 | A pad is not seen | [macos.md](macos.md), game controllers |

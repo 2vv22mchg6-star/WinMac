@@ -20,7 +20,7 @@ final class Prewarm: NSObject, NSWindowDelegate {
         self.file = file
         self.parent = parent
         super.init()
-        panel.title = "WinMac • Shader preparation"
+        panel.title = "WinMac • Shader pack"
         panel.delegate = self
         panel.isReleasedWhenClosed = false
         let content = panel.contentView!
@@ -48,17 +48,16 @@ final class Prewarm: NSObject, NSWindowDelegate {
             bar.widthAnchor.constraint(equalTo: stack.widthAnchor)
         ])
         panel.center()
-        panel.makeKeyAndOrderFront(nil)
     }
 
     func update(_ line: String) {
         if line.hasPrefix("WINMAC_END ") {
             finished = true
             let ok = line == "WINMAC_END 0"
-            stage.stringValue = ok ? "Preparation finished" : "Preparation failed"
+            stage.stringValue = ok ? "Shader pack processed" : "Preparation failed"
             percent.stringValue = ""
             bar.isHidden = true
-            counts.stringValue = ok ? "Shader cache ready" : "See the launch log for details."
+            counts.stringValue = ok ? "Metal builds pipelines during play." : "See the launch log for details."
             detail.stringValue = ""
             if ok { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { NSApp.terminate(nil) } }
             return
@@ -67,11 +66,11 @@ final class Prewarm: NSObject, NSWindowDelegate {
         guard let m = pattern.firstMatch(in: line, range: NSRange(location: 0, length: text.length)),
               let done = Int(text.substring(with: m.range(at: 1))),
               let total = Int(text.substring(with: m.range(at: 2))), total > 0 else { return }
-        stage.stringValue = "Preparing shaders"
+        stage.stringValue = "Processing shader pack"
         let value = Double(done) / Double(total) * 100
         percent.stringValue = "\(Int(value))%"
         counts.stringValue = "\(done.formatted()) of \(total.formatted())   ·   \((total - done).formatted()) left"
-        detail.stringValue = "Checking and translating shaders"
+        detail.stringValue = "Metal pipelines are built separately during play."
         bar.stopAnimation(nil)
         bar.isIndeterminate = false
         bar.doubleValue = value
@@ -98,5 +97,7 @@ app.setActivationPolicy(.regular)
 let observer = Prewarm(file: file, parent: parent)
 observer.poll()
 Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in observer.poll() }
+if observer.finished { exit(0) }
+observer.panel.makeKeyAndOrderFront(nil)
 app.activate(ignoringOtherApps: true)
 app.run()

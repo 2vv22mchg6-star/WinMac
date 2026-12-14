@@ -462,7 +462,7 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
         _ => None,
     };
     if mode == "auto" && stamp.as_ref().is_some_and(|p| std::fs::read(p).as_deref().ok() == Some(b"ok")) {
-        println!("Shader cache already prepared");
+        println!("Shader pack scan skipped (previously processed). Metal pipelines are built during play.");
         return Ok(());
     }
     let threads = thread_count(jobs);

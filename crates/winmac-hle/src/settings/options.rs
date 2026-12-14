@@ -123,7 +123,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_counter",
         page: Page::Picture,
         label: "Frame-rate counter",
-        about: "The counter in the window's top left corner, all of it: the frame rate and frame time (with frame generation making frames, the rate shown, marked FG), the Mac's CPU and the program's memory, and while shaders are being made, how many are left and done.",
+        about: "The counter in the window's top left corner, all of it: the frame rate and frame time (with frame generation making frames, the rate shown, marked FG), the Mac's CPU and the program's memory, and while Metal pipelines are being built, how many are pending and done.",
         target: Target::FrameCounter,
         choices: SWITCH,
         when: When::Now,

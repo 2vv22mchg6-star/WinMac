@@ -5,9 +5,9 @@ let root = Bundle.main.bundleURL.deletingLastPathComponent()
 let fm = FileManager.default
 let logs = root.appendingPathComponent("bench-logs")
 let shaderAdvice = """
-WinMac prepares shaders before play and starts the game automatically. The first pass can take several minutes. Later starts reuse the cache until the shader pack, translator or translation settings change.
+WinMac translates shaders from the game’s shader pack before play. The first scan can take several minutes. Later starts skip it when the pack and translation settings match.
 
-Metal still builds pipelines during play, so you may see brief pauses when new effects appear.
+The in-game Pipelines counter tracks separate work. Metal builds pipelines as scenes load. The first few runs can be slow, and new effects can add more work later.
 """
 
 @MainActor
