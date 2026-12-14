@@ -9117,6 +9117,19 @@ impl<'a> Lower<'a> {
                     self.as_int(x)
                 };
                 let mask = self.src(inst, 1)?;
+                // Sign-symmetric classes on the actual post-modifier bits.
+                if !f16 && self.x.mac.native_metal
+                    && let Some(mask) = self.s.m.int_value(mask).map(|v| v & 1023)
+                    && matches!(mask, 516 | 504) // both infinities or all finite values
+                {
+                    let abs = self.s.m.i32(0x7fff_ffff);
+                    let mag = self.s.m.bin(c, Bin::And, x, abs);
+                    let inf = self.s.m.i32(0x7f80_0000);
+                    let p = if mask == 516 { pred::EQ } else { pred::IULT };
+                    let r = self.s.m.cmp(c, p, mag, inf);
+                    self.lane_bits_for(inst, r);
+                    return Ok(());
+                }
                 let k = |l: &mut Self, v: u32| l.s.m.i32(v);
                 let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
                     (10, 15, 0x1F, 0x03FF, 0x0200)
