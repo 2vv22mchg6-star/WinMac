@@ -22,6 +22,7 @@ so="$out/x86_64-unix/winmac_metal.so"
 dll="$out/x86_64-windows/winmac_metal.dll"
 
 /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
+    -iquote "$(dirname "$0")/../metal/frame-replay" \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.so -o "$so" \
     -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit <<'OBJC'
 // The unix side of WinMac's Metal backend. Wine calls these entries from
@@ -2325,6 +2326,22 @@ static void set_picture_viewport(id<MTLRenderCommandEncoder> encoder, MTLViewpor
     [encoder setScissorRect:(MTLScissorRect){ viewport.originX, viewport.originY, viewport.width, viewport.height }];
 }
 
+#include "frame-capture.h"
+
+static BOOL replay_request(unsigned long long frame)
+{
+    static unsigned long long wanted;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *value = getenv("WINMAC_FRAME_AT");
+        if (value && *value && !value[strspn(value, "0123456789")]) {
+            unsigned long long parsed = strtoull(value, NULL, 10);
+            if (parsed <= UINT32_MAX) wanted = parsed;
+        }
+    });
+    return wanted && frame == wanted;
+}
+
 // `pipes_left` and `pipes_done`: the PE side's pipeline queue, for the counter's pipeline rows.
 struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns, pipes_left, pipes_done; };
 static void mfx_prewarm(void);
@@ -2382,6 +2399,7 @@ static NTSTATUS present(void *p)
         int filter = pipeline ? present_filter() : 0;
         id<MTLTexture> present_src = src;
         int fg_seeded_this_frame = 0;
+        BOOL replayGuard = NO;
         int fg_paced_real = 0;
         double fg_pace_dt = 0.0;
         id<MTLTexture> fg_seed_dst = nil;
@@ -2542,6 +2560,7 @@ static NTSTATUS present(void *p)
                                 if (fit) set_picture_viewport(ienc, iviewport);
                                 [ienc waitForFence:fence beforeStages:MTLRenderStageFragment];
                                 if (fg_guard_pipeline && !reset_fg) {
+                                    replayGuard = !iscaled;
                                     uint32_t linear = filter == 1;
                                     [ienc setRenderPipelineState:fg_guard_pipeline];
                                     [ienc setFragmentTexture:fg_prev_color atIndex:1];
@@ -2677,6 +2696,24 @@ static NTSTATUS present(void *p)
         draw_panels(encoder, viewport);
         [encoder updateFence:fence afterStages:MTLRenderStageFragment];
         [encoder endEncoding];
+        if (replay_request(a->frame)) {
+            const char *folder = getenv("WINMAC_FRAME_DIR");
+            NSString *path = folder && *folder ? [NSString stringWithFormat:@"%s/frame-%llu.wmf1", folder, a->frame] : nil;
+            BOOL linear = filter == 1 && present_linear_pipeline && !scaled;
+            id<MTLTexture> current = scaled ?: plane;
+            NSMutableDictionary *inputs = [NSMutableDictionary dictionary];
+            if (current) inputs[@"current"] = current;
+            if (replayGuard && !scaled) {
+                inputs[@"middle"] = fg_interp_out;
+                inputs[@"previous"] = fg_curr_color;
+                inputs[@"depth"] = fg_depth_r32f;
+                inputs[@"motion"] = fg_motion_snap;
+            }
+            if (!current || !replay_capture(path, a->frame, commands, inputs, target.width, target.height,
+                    linear, fit, linear ? present_linear_pipeline : pipeline,
+                    replayGuard && !scaled ? fg_guard_pipeline : nil, fence, NO))
+                fprintf(stderr, "frame capture unavailable: check output directory, existing frame, plane and texture formats\n");
+        }
         int lv_frame = frame_levels_on() && pipeline && plane;
         if (lv_frame) frame_levels(commands, plane);
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
