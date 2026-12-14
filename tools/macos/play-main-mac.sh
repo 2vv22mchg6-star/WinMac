@@ -50,6 +50,7 @@ if [ "${WINMAC_GPU:-}" = metal ] && [ "$WINMAC_AMBIENT" = estimate ]; then
   d WINMAC_METAL_AMBIENT_RECIP 1; d WINMAC_METAL_AMBIENT_SHADE 1
   # The bridge keeps 8x8 groups if the shading pipeline cannot dispatch 1024 threads.
   d WINMAC_METAL_AMBIENT_LARGE_GROUPS 1
+  d WINMAC_METAL_AMBIENT_DEPTH_CACHE 1
   d WINMAC_METAL_AMBIENT_UNROLL 1
 fi
 d WINMAC_MAPDATA_BUDGET 40;       d WINMAC_COPY_ORDER split

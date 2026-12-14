@@ -12,7 +12,7 @@ for name in repro-native play-main-mac rays rays-compute; do
 done
 cat >"$dir/winmac.sh" <<'STUB'
 #!/bin/sh
-printf '%s/%s/%s/%s/%s\n' "$WINMAC_AMBIENT" "${WINMAC_METAL_AMBIENT_RECIP-unset}" "${WINMAC_METAL_AMBIENT_SHADE-unset}" "${WINMAC_METAL_AMBIENT_LARGE_GROUPS-unset}" "${WINMAC_METAL_AMBIENT_UNROLL-unset}"
+printf '%s/%s/%s/%s/%s/%s\n' "${WINMAC_METAL_AMBIENT_DEPTH_CACHE-unset}" "$WINMAC_AMBIENT" "${WINMAC_METAL_AMBIENT_RECIP-unset}" "${WINMAC_METAL_AMBIENT_SHADE-unset}" "${WINMAC_METAL_AMBIENT_LARGE_GROUPS-unset}" "${WINMAC_METAL_AMBIENT_UNROLL-unset}"
 STUB
 chmod +x "$dir/winmac.sh"
 
@@ -25,15 +25,17 @@ check() {
         exit 1
     fi
 }
-check estimate/1/1/1/1
-check estimate/1/1/1/0 WINMAC_METAL_AMBIENT_UNROLL=0
-check estimate/1/1/0/1 WINMAC_METAL_AMBIENT_LARGE_GROUPS=0
-check estimate/0/1/1/1 WINMAC_METAL_AMBIENT_RECIP=0
-check estimate/1/0/1/1 WINMAC_METAL_AMBIENT_SHADE=0
-check estimate/0/0/1/1 WINMAC_METAL_AMBIENT_RECIP=0 WINMAC_METAL_AMBIENT_SHADE=0
-check /unset/unset/unset/unset WINMAC_AMBIENT=
-check /unset/unset/unset/unset RAYS=compute
-check /unset/unset/unset/unset RAYS=1 WINMAC_SHADER_REPLACE_DIR="$fixture"
+check 1/estimate/1/1/1/1
+check 1/estimate/1/1/1/1 RAYS=0
+check 0/estimate/1/1/1/1 RAYS=0 WINMAC_METAL_AMBIENT_DEPTH_CACHE=0
+check 1/estimate/1/1/1/0 WINMAC_METAL_AMBIENT_UNROLL=0
+check 1/estimate/1/1/0/1 WINMAC_METAL_AMBIENT_LARGE_GROUPS=0
+check 1/estimate/0/1/1/1 WINMAC_METAL_AMBIENT_RECIP=0
+check 1/estimate/1/0/1/1 WINMAC_METAL_AMBIENT_SHADE=0
+check 1/estimate/0/0/1/1 WINMAC_METAL_AMBIENT_RECIP=0 WINMAC_METAL_AMBIENT_SHADE=0
+check unset//unset/unset/unset/unset WINMAC_AMBIENT=
+check unset//unset/unset/unset/unset RAYS=compute
+check unset//unset/unset/unset/unset RAYS=1 WINMAC_SHADER_REPLACE_DIR="$fixture"
 cat >"$dir/winmac.sh" <<'STUB'
 #!/bin/sh
 printf '%s/%s/%s\n' "${WINMAC_BVH_BRANCH-unset}" "${WINMAC_SHADER_REPLACE-unset}" "${WINMAC_METAL_RT-unset}"
