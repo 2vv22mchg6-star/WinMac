@@ -1771,6 +1771,9 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
         arg_places.clear();
         *r = Recording { pipeline: pipeline as usize, arg_buf, arg_places, stage_args, ..Default::default() };
     });
+    if crate::mask_count::on() {
+        crate::mask_count::reset(this, pipeline);
+    }
     drop(old);
     crate::object::S_OK
 }
@@ -1781,6 +1784,9 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     with_state(this, |r| r.pipeline = pipeline as usize);
+    if crate::mask_count::on() {
+        crate::mask_count::pipeline(this, pipeline);
+    }
 }
 
 extern "system" fn topology(this: This, topology: u32) {
@@ -1982,6 +1988,7 @@ impl Recording {
 
 extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
     super::count_draw();
+    super::count_masked(this);
     with(this, |r| {
         if r.topology == RECTANGLE_LIST
             && crate::pipeline::metal_pipeline(r.pipeline as This).is_some_and(|p| !p.rect_inputs.is_empty())
@@ -2009,6 +2016,7 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
 
 extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
     super::count_draw();
+    super::count_masked(this);
     with(this, |r| {
         let Ok(geometry) = r.geometry_draw() else {
             return;
@@ -2043,6 +2051,7 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
 
 extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
     super::count_draw();
+    super::count_masked(this);
     with(this, |r| {
         if let Some(p) = r.bind_draw().filter(|p| p.mesh) {
             r.current.stream.draw_mesh([x, y, z], p.threads);
@@ -2854,7 +2863,9 @@ impl Recording {
     /// (`metal-bridge.sh`, as `crate::indirect` clamps them). False if it
     /// cannot run (counted as an indirect call dropped): other signatures,
     /// records or a count outside the wraps, geometry pipelines.
-    fn indirect(&mut self, signature: This, max: u32, records: This, offset: u64, count: This, count_offset: u64) -> bool {
+    fn indirect(
+        &mut self, list: This, signature: This, max: u32, (records, offset): (This, u64), (count, count_offset): (This, u64),
+    ) -> bool {
         use crate::metal::stream::Indirect;
         static WHY_LOG: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
         let topo = self.topology;
@@ -2876,6 +2887,10 @@ impl Recording {
             10 => 3,
             _ => return why(1, "unknown kind"),
         };
+        // One recorded graphics call, regardless of how many GPU records run.
+        if kind != 2 {
+            super::count_masked(list);
+        }
         if max == 0 {
             return true;
         }
@@ -3079,7 +3094,7 @@ impl Recording {
 extern "system" fn execute_indirect(this: This, signature: This, max: u32, records: This, offset: u64, count: This, count_offset: u64) {
     super::count_draw();
     with(this, |r| {
-        let _ = r.indirect(signature, max, records, offset, count, count_offset);
+        let _ = r.indirect(this, signature, max, (records, offset), (count, count_offset));
     });
 }
 
