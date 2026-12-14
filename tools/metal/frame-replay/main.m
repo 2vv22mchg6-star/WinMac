@@ -231,8 +231,8 @@ int main(int argc, char **argv)
         check(argc >= 3, usage);
         NSString *mode = @(argv[1]);
         if ([mode isEqual:@"shadow"]) {
-            check(argc == 4, @"shadow FILE RADIUS");
-            shadowFixture(absolute_path(@(argv[2])), argv[3]);
+            check(argc == 4 || argc == 5, @"shadow FILE RADIUS [256|512]");
+            shadowFixture(absolute_path(@(argv[2])), argv[3], argc == 5 ? argv[4] : NULL);
             return 0;
         }
         if ([mode isEqual:@"masks"]) {

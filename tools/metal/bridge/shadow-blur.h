@@ -27,15 +27,24 @@ static NSString *const shadowSource = @""
     "    auto params=constants+((root[4]>>5)+101);\n"
     "    uint reason=0;\n"
     "    float radius=0, scale=0;\n"
+    "    uint4 seen=0;\n"
     "    if (params->length<1092 || !params->data) reason=1;\n"
     "    else {\n"
     "        radius=params->data[271];\n"
     "        scale=params->data[272];\n"
-    "        if (input.get_width()!=256 || input.get_height()!=256 || output.get_width()!=256 ||\n"
+    "        seen=uint4(input.get_width()<<16|input.get_height(),output.get_width()<<16|output.get_height(),\n"
+    "                   input.get_num_mip_levels(),slot);\n"
+    "        // The original samples at the target's texel centres in normalized coordinates, so a 512x512\n"
+    "        // source (the game's vertical pass) takes the same taps: each one a filtered 2x2 average.\n"
+    "        uint side=input.get_width();\n"
+    "        if ((side!=256 && side!=512) || input.get_height()!=side || output.get_width()!=256 ||\n"
     "            output.get_height()!=256 || input.get_num_mip_levels()!=1) reason=2;\n"
     "        else if (scale!=1.0f/512.0f || !(radius>=1 && radius<=16) || floor(radius*2)!=radius*2) reason=3;\n"
     "    }\n"
-    "    if (all(threadPos==0)) *route=uint4(reason ? 32 : 0,32,1,reason);\n"
+    "    if (all(threadPos==0)) {\n"
+    "        route[0]=uint4(reason ? 32 : 0,32,1,reason);\n"
+    "        route[1]=seen;\n"
+    "    }\n"
     "    if (reason) return;\n"
     "    uint2 step=vertical ? uint2(0,1) : uint2(1,0);\n"
     "    uint2 pos=threadPos+step*threadPos;\n"
@@ -129,13 +138,23 @@ static BOOL shadowEligible(const uint64_t *args, id<MTLBuffer> heap)
 static id<MTLBuffer> shadowEncode(id<MTLCommandBuffer> commands, id<MTLComputeCommandEncoder> encoder,
                                  id<MTLComputePipelineState> original, id<MTLBuffer> heap, uint32_t vertical)
 {
-    id<MTLBuffer> route=[commands.device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> route=[commands.device newBufferWithLength:32 options:MTLResourceStorageModeShared];
     if (!route || !shadowPipeline) return nil;
     [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
         if (done.status!=MTLCommandBufferStatusCompleted) return;
         uint32_t reason=((const uint32_t *)route.contents)[3];
         if (reason>3) return;
         shadowFeedback(vertical,reason);
+        if (reason==2) {
+            // Name the textures that were refused: the first few distinct sizes on each axis.
+            const uint32_t *seen=(const uint32_t *)route.contents+4;
+            static _Atomic uint64_t last[2];
+            static _Atomic unsigned said[2];
+            uint64_t key=((uint64_t)seen[0]<<32|seen[1])^((uint64_t)seen[2]<<56);
+            if (atomic_exchange(&last[vertical],key)!=key && atomic_fetch_add(&said[vertical],1)<16)
+                fprintf(stderr,"shadow26: %s extent input=%ux%u mips=%u output=%ux%u slot=%u\n",vertical?"vertical":"horizontal",
+                        seen[0]>>16,seen[0]&65535,seen[2],seen[1]>>16,seen[1]&65535,seen[3]);
+        }
         unsigned index=reason ? reason+1 : vertical;
         uint64_t count=atomic_fetch_add(&shadowCounts[index],1)+1;
         const char *names[]={"horizontal","vertical","params","extent","filter"};

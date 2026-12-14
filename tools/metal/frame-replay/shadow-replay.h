@@ -1,30 +1,41 @@
-static void shadowFixture(NSString *path,const char *arg)
+static void shadowFixture(NSString *path,const char *arg,const char *size)
 {
     char *end=NULL;
     float radius=strtof(arg,&end);
     check(end!=arg && !*end && isfinite(radius) && radius>=0 && radius<=32,@"Invalid radius");
     check(replay_outside_tree(path),@"Choose a path outside WinMac");
-    NSMutableData *input=[NSMutableData dataWithLength:256*256*8];
+    // The game also blurs a 512x512 source into the 256x256 target: the same pattern at that size.
+    unsigned extent=size ? (unsigned)atoi(size) : 256;
+    check(extent==256 || extent==512,@"Invalid input size (256 or 512)");
+    NSMutableData *input=[NSMutableData dataWithLength:extent*extent*8];
     __fp16 *values=input.mutableBytes;
     uint32_t seed=26;
-    for (unsigned pixel=0; pixel<65536; pixel++) {
+    for (unsigned pixel=0; pixel<extent*extent; pixel++) {
         seed=seed*1664525u+1013904223u;
         values[4*pixel]=(seed>>16)/65536.0f;
-        values[4*pixel+1]=(pixel%256<93) ? 0 : 1;
-        values[4*pixel+2]=(pixel/256==175) ? 4 : (pixel/256)/256.0f;
+        values[4*pixel+1]=(pixel%extent<93*extent/256) ? 0 : 1;
+        values[4*pixel+2]=(pixel/extent==175*extent/256) ? 4 : (pixel/extent)/(float)extent;
         values[4*pixel+3]=1;
     }
-    NSDictionary *record=@{@"kernel":@"density_shadow",@"version":@2,@"synthetic":@YES,@"radius":@(radius),@"input":input};
+    NSDictionary *record=@{@"kernel":@"density_shadow",@"version":@2,@"synthetic":@YES,@"radius":@(radius),@"input":input,
+        @"extent":@(extent)};
     NSData *data=[NSPropertyListSerialization dataWithPropertyList:record format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
     check([data writeToFile:path options:NSDataWritingWithoutOverwriting error:nil],@"Cannot write shadow sample");
 }
 
+static unsigned shadowExtent(NSDictionary *sample)
+{
+    return [sample[@"extent"] isKindOfClass:NSNumber.class] ? [sample[@"extent"] unsignedIntValue] : 256;
+}
+
 static void shadowValidate(NSDictionary *sample)
 {
+    unsigned extent=shadowExtent(sample);
+    check(extent==256 || extent==512,@"Bad shadow fixture");
     check([sample[@"synthetic"] isEqual:@YES] && [sample[@"radius"] isKindOfClass:NSNumber.class] &&
           [sample[@"radius"] floatValue]>=0 && [sample[@"radius"] floatValue]<=32 &&
-          [sample[@"input"] isKindOfClass:NSData.class] && [sample[@"input"] length]==256*256*8,@"Bad shadow fixture");
-    printf("version=2 synthetic=1 density_shadow 256x256 radius=%g\n",[sample[@"radius"] floatValue]);
+          [sample[@"input"] isKindOfClass:NSData.class] && [sample[@"input"] length]==extent*extent*8,@"Bad shadow fixture");
+    printf("version=2 synthetic=1 density_shadow %ux%u radius=%g\n",extent,extent,[sample[@"radius"] floatValue]);
 }
 
 static BOOL shadowRun(NSDictionary *sample,NSString *axis,int count,NSString *output)
@@ -45,7 +56,8 @@ static BOOL shadowRun(NSDictionary *sample,NSString *axis,int count,NSString *ou
     check(original!=nil,error.description);
     shadowPrepare(gpu,1,vertical ? 0x8fc77a7b0f9d3c54ull : 0x44a3ac0f2cbcd297ull);
     check(shadowPipeline!=nil,@"Native shadow pipeline unavailable");
-    id<MTLTexture> input=upload(gpu,MTLPixelFormatRGBA16Float,256,256,sample[@"input"]);
+    unsigned extent=shadowExtent(sample);
+    id<MTLTexture> input=upload(gpu,MTLPixelFormatRGBA16Float,extent,extent,sample[@"input"]);
     MTLTextureDescriptor *desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:256 height:256 mipmapped:NO];
     desc.storageMode=MTLStorageModeShared;
     desc.usage=MTLTextureUsageShaderWrite|MTLTextureUsageShaderRead;

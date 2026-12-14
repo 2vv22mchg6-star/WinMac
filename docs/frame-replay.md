@@ -164,9 +164,10 @@ Keep samples, cache files, binaries, traces and reports outside the repository.
 
 ## Density shadow blur
 
-`shadow FILE RADIUS` writes a synthetic 256×256 RGBA16Float texture with
-random values, a hard edge and a bright row. The radius must be finite
-and between 0 and 32. Use `inspect` to check the sample. Comparison needs
+`shadow FILE RADIUS [256|512]` writes a synthetic 256×256 RGBA16Float
+texture with random values, a hard edge and a bright row. The radius must
+be finite and between 0 and 32. `512` makes the source 512×512, as the
+game's vertical pass reads it. The target stays 256×256. Use `inspect` to check the sample. Comparison needs
 your own horizontal or vertical VSH2 file and the same local converter
 setup as `compare-dxil`. Set `horizontal` and `vertical` to the respective
 absolute file paths. The helper checks each file's size and SHA-256 digest
@@ -193,7 +194,8 @@ against itself. These synthetic inputs cannot establish in-game hit rates.
 
 The optional live path uses `WINMAC_SHADOW_26=1`. Check the `shadow26:`
 log lines for successful horizontal and vertical dispatches, fallback reasons
-and pauses. Counts are printed at powers of two. Replay always measures the
+and pauses. Counts are printed at powers of two. A refused texture is named
+once per size (`extent input=... output=...`). Replay always measures the
 requested path. Only the live bridge pauses repeated extent failures.
 `tools/macos/tests/shadow-backoff.sh` checks pause length and axis independence.
 

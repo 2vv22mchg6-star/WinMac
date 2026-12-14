@@ -254,6 +254,7 @@ fi
 "$tool" inspect blur.wmf2
 if "$tool" shadow blur.wmf2 3; then exit 1; fi
 if "$tool" shadow invalid-radius.wmf2 nan; then exit 1; fi
+if "$tool" shadow invalid-size.wmf2 4 300; then exit 1; fi
 if "$tool" replay blur.wmf2 1; then exit 1; fi
 if [ -n "${WINMAC_TEST_SHADOW_CACHE:-}" ]; then
     horizontal=$(find "$WINMAC_TEST_SHADOW_CACHE/f0" -name '79bd82084a62*' -type f -print -quit)
@@ -265,6 +266,9 @@ if [ -n "${WINMAC_TEST_SHADOW_CACHE:-}" ]; then
     "$tool" compare-shadow "$vertical" vertical blur.wmf2 3 across
     "$tool" compare-shadow "$horizontal" horizontal fractional.wmf2 3 fractional
     "$tool" compare-shadow "$vertical" vertical fallback.wmf2 3 restored
+    "$tool" shadow source512.wmf2 4 512
+    "$tool" inspect source512.wmf2 | grep -q '512x512'
+    "$tool" compare-shadow "$vertical" vertical source512.wmf2 3 source512 | grep -q 'native=3 fallback=0 changed=0/'
     python3 - <<'PY'
 import json
 import struct
