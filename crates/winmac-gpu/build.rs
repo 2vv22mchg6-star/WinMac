@@ -4,7 +4,11 @@ use std::{env, path::PathBuf, process::Command};
 // so the DXC path is not built or tested there: it is checked by hand with the
 // ignored test `hardware_uses_precompiled_clamp` (see docs/macos.md).
 fn main() {
-    let title = window_title().unwrap_or_else(|| "WinMac".into());
+    let name = concat!("WinMac v", env!("CARGO_PKG_VERSION"));
+    let title = match git_revision() {
+        Some(revision) => format!("{name} | {revision}"),
+        None => name.to_owned(),
+    };
     println!("cargo:rustc-env=WINMAC_WINDOW_TITLE={title}");
     println!("cargo:rustc-check-cfg=cfg(winmac_dxc_clamp)");
     println!("cargo:rustc-check-cfg=cfg(winmac_dxc_metal)");
@@ -86,7 +90,7 @@ fn main() {
 }
 
 /// Watch both HEAD (branch switches) and its ref (new commits), including in linked worktrees.
-fn window_title() -> Option<String> {
+fn git_revision() -> Option<String> {
     fn git(args: &[&str]) -> Option<String> {
         let output = Command::new("git").args(args).output().ok()?;
         output.status.success().then_some(())?;
@@ -101,10 +105,10 @@ fn window_title() -> Option<String> {
     println!("cargo:rerun-if-changed={head}");
     let hash = git(&["rev-parse", "--short=7", "HEAD"])?;
     let Some(reference) = git(&["symbolic-ref", "-q", "HEAD"]) else {
-        return Some(format!("WinMac | {hash} (detached)"));
+        return Some(format!("{hash} (detached)"));
     };
     let path = git(&["rev-parse", "--git-path", &reference])?;
     println!("cargo:rerun-if-changed={path}");
     let branch = reference.strip_prefix("refs/heads/")?;
-    Some(format!("WinMac | {hash} ({branch})"))
+    Some(format!("{hash} ({branch})"))
 }
