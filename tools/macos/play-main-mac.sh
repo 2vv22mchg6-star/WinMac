@@ -99,6 +99,9 @@ case " $* " in *series-s*) d WINMAC_PRESENT_PLANE 0; d WINMAC_PRESENT_COMPOSITE 
 if [ "${WINMAC_GPU:-}" = metal ]; then
   # Wine can wake the spatial mixer before a full period fits in its buffer.
   d WINMAC_AUDIO_STEADY 1
+  # Merge larger batches under backlog and reuse unchanged encoder bindings.
+  d WINMAC_PACKET_WINDOW 1
+  d WINMAC_BIND_REUSE 1
   # Off unless set: WINMAC_METAL_NATIVE_SAMPLES=1 leaves compute shaders' biased samples to Apple's converter (the
   # rewrite as gradient samples, WINMAC_BIAS_AS_GRADIENTS, is for D3DMetal, and its DerivFineX/Y are wrong where compute
   # threads are not quads and across a cube's faces) and the bridge keeps the converter's sample-NaN-to-zero flag on
