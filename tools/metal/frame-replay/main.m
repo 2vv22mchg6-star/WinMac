@@ -101,6 +101,13 @@ static void fixture(NSString *path, id<MTLCommandQueue> queue, id<MTLLibrary> li
 }
 
 #include "compute-replay.h"
+#include <stdatomic.h>
+#include "matmul-dispatch.h"
+#include "matmul-replay.h"
+#include "matmul-native.h"
+#include "matmul-dxil.h"
+#include "matmul-layout.h"
+
 
 static NSDictionary *load(NSString *path)
 {
@@ -113,7 +120,9 @@ static NSDictionary *load(NSString *path)
     check([frame isKindOfClass:NSDictionary.class], @"Invalid frame");
     NSUInteger version = number(frame[@"version"], 2);
     if (version == 2) {
-        v2Validate(frame);
+        if ([frame[@"kernel"] isEqual:layoutName]) layoutValidate(frame);
+        else if ([frame[@"kernel"] isEqual:mmName]) mmValidate(frame);
+        else v2Validate(frame);
         return frame;
     }
     check(version == 1, @"Unsupported frame");
@@ -210,27 +219,48 @@ static BOOL run(NSDictionary *frame, id<MTLCommandQueue> queue, id<MTLLibrary> l
 int main(int argc, char **argv)
 {
     @autoreleasepool {
-        NSString *usage = @"frame-replay.sh fixture|single|motion|depth-motion|lighting|reflection|inspect FILE  or  replay|compare|profile|compare-raise|profile-raise FILE [iterations [new-output-directory]]  or  trace FILE OUTPUT.gputrace";
+        NSString *usage = @"frame-replay.sh fixture|single|motion|depth-motion|lighting|reflection|matmul|inspect FILE  or  matmul-layout|matmul-wide FILE [M K N]  or  compare-dxil|compare-mixed VSH2_FILE FILE [iterations [new-output-directory]]  or  replay|compare|profile|compare-raise|profile-raise|compare-matmul FILE [iterations [new-output-directory]]  or  trace FILE OUTPUT.gputrace";
         check(argc >= 3, usage);
         NSString *mode = @(argv[1]);
+        if ([mode isEqual:@"matmul-layout"] || [mode isEqual:@"matmul-wide"]) {
+            check(argc == 3 || argc == 6, @"matmul-layout|matmul-wide FILE [M K N] (multiples of 8)");
+            layoutFixture(absolute_path(@(argv[2])),argc == 6 ? argv+3 : NULL,[mode isEqual:@"matmul-wide"]);
+            return 0;
+        }
         BOOL compare = [mode isEqual:@"compare"];
         BOOL compareRaise = [mode isEqual:@"compare-raise"] || [mode isEqual:@"profile-raise"];
         BOOL split = [mode isEqual:@"profile"] || [mode isEqual:@"profile-raise"];
-        BOOL play = [mode isEqual:@"replay"] || compare || split || compareRaise, inspect = [mode isEqual:@"inspect"], single = [mode isEqual:@"single"];
+        BOOL original = [mode isEqual:@"compare-dxil"];
+        BOOL compareMatrix = [mode isEqual:@"compare-matmul"] || original;
+        BOOL play = [mode isEqual:@"replay"] || compare || split || compareRaise || compareMatrix, inspect = [mode isEqual:@"inspect"], single = [mode isEqual:@"single"];
         NSString *kernel = @{@"motion":v2Motion, @"depth-motion":v2MotionDepth, @"lighting":v2GatherFast, @"reflection":v2Hold}[mode];
         BOOL trace = [mode isEqual:@"trace"];
+        if ([mode isEqual:@"matmul"]) {
+            check(argc == 3,usage);
+            mmFixture(absolute_path(@(argv[2])));
+            return 0;
+        }
         check(trace ? argc == 4 : play ? argc <= 5 : argc == 3 && (kernel || inspect || single || [mode isEqual:@"fixture"]), usage);
         NSString *path = absolute_path(@(argv[2]));
         NSDictionary *frame = play || inspect || trace ? load(path) : nil;
         if (inspect) return 0;
         BOOL compute = kernel || [frame[@"version"] isEqual:@2];
+        BOOL aligned = [frame[@"kernel"] isEqual:layoutName];
+        if (original) check(aligned, @"compare-dxil requires a matmul-layout sample");
+        BOOL matrix = aligned || (compute && [frame[@"kernel"] isEqual:mmName]);
+        if (compareMatrix) check(matrix, @"compare-matmul requires a matrix fixture");
+        if (matrix) check(trace || compareMatrix || [mode isEqual:@"replay"],usage);
         if (split) check(compute, @"profile requires a V2 frame");
         if (compare || compareRaise) check(v2IsLighting(frame[@"kernel"]), @"compare requires a V2 lighting frame");
         id<MTLDevice> gpu = MTLCreateSystemDefaultDevice();
         id<MTLCommandQueue> queue = [gpu newCommandQueue];
         check(queue != nil, @"Metal device unavailable");
         NSError *error = nil;
-        id<MTLLibrary> library = compute ? v2Library(gpu, kernel ?: frame[@"kernel"]) :
+        MTLCompileOptions *options = [MTLCompileOptions new];
+        if (aligned) options.mathMode = MTLMathModeSafe;
+        id<MTLLibrary> library = aligned ? [gpu newLibraryWithSource:layoutSource options:options error:&error] :
+            matrix ? [gpu newLibraryWithSource:mmSource options:nil error:&error] :
+            compute ? v2Library(gpu, kernel ?: frame[@"kernel"]) :
             [gpu newLibraryWithSource:PRESENT_SOURCE options:nil error:&error];
         check(library != nil, error.description);
         printf("device=%s\n", gpu.name.UTF8String);
@@ -245,7 +275,9 @@ int main(int argc, char **argv)
             desc.destination = MTLCaptureDestinationGPUTraceDocument;
             desc.outputURL = [NSURL fileURLWithPath:destination];
             check([manager startCaptureWithDescriptor:desc error:&error], error.description);
-            BOOL match = compute ? v2Run(frame, queue, library, 1, nil, NO, NO, NO) : run(frame, queue, library, 1, nil);
+            BOOL match = aligned ? layoutRun(frame,queue,library,1,nil,YES,NO) :
+                matrix ? mmRun(frame,queue,library,1,nil,YES) :
+                compute ? v2Run(frame, queue, library, 1, nil, NO, NO, NO) : run(frame, queue, library, 1, nil);
             [manager stopCapture];
             check([NSFileManager.defaultManager fileExistsAtPath:destination], @"No trace written");
             return match ? 0 : 2;
@@ -264,7 +296,9 @@ int main(int argc, char **argv)
                   [NSFileManager.defaultManager createDirectoryAtPath:output withIntermediateDirectories:NO attributes:nil error:nil],
                   @"Choose a new output directory outside WinMac");
         }
-        BOOL match = compute ? v2Run(frame, queue, library, (int)count, output, compare, split, compareRaise) :
+        BOOL match = aligned ? layoutRun(frame,queue,library,(int)count,output,compareMatrix,original) :
+            matrix ? mmRun(frame,queue,library,(int)count,output,compareMatrix) :
+            compute ? v2Run(frame, queue, library, (int)count, output, compare, split, compareRaise) :
             run(frame, queue, library, (int)count, output);
         return match ? 0 : 2;
     }

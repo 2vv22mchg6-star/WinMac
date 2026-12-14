@@ -117,4 +117,137 @@ status=0
 "$tool" replay reference.wmf2 2 > result || status=$?
 test "$status" = 2
 grep 'light changed=1/386048' result
+"$tool" matmul matrix.wmf2
+"$tool" inspect matrix.wmf2
+"$tool" compare-matmul matrix.wmf2 5 matrices
+python3 - <<'PY'
+import json
+import plistlib
+from pathlib import Path
+
+fixture = plistlib.loads(Path("matrix.wmf2").read_bytes())
+report = json.loads(Path("matrices/report.json").read_text())
+assert report["synthetic"] and report["match"]
+assert set(report["runs"]) == {"reference","encoded","preset24","tiled"}
+for name, stats in report["runs"].items():
+    assert stats["diff"]["changed"] == 0
+    assert stats["diff"]["elements"] == 221184
+    assert len(stats["samples_ms"]) == len(stats["cpu_samples_ms"]) == 5
+    assert Path("matrices",name+".bin").read_bytes() == fixture["expected"]
+original = fixture["expected"]
+fixture["expected"] = bytes([original[0]^1])+original[1:]
+Path("wrong.wmf2").write_bytes(plistlib.dumps(fixture,fmt=plistlib.FMT_BINARY))
+fixture["constants"] = bytes(1200)
+Path("unsafe-layout.wmf2").write_bytes(plistlib.dumps(fixture,fmt=plistlib.FMT_BINARY))
+PY
+if "$tool" inspect unsafe-layout.wmf2; then exit 1; fi
+if "$tool" compare-matmul lighting.wmf2 1; then exit 1; fi
+status=0
+"$tool" replay wrong.wmf2 1 > result || status=$?
+test "$status" = 2
+grep 'changed=1/221184' result
+"$tool" matmul-layout aligned.wmf2 72 264 120
+if "$tool" matmul-layout bad.wmf2 64 258 64; then exit 1; fi
+if "$tool" matmul-layout aligned.wmf2; then exit 1; fi
+"$tool" replay aligned.wmf2 3
+python3 - <<'PY'
+import plistlib
+import struct
+from pathlib import Path
+
+frame = plistlib.loads(Path("aligned.wmf2").read_bytes())
+def save(name, **updates):
+    Path(name).write_bytes(plistlib.dumps({**frame, **updates}, fmt=plistlib.FMT_BINARY))
+
+params = frame["constants"]
+assert struct.unpack("<16I", params) == (7,9,13,0,72,264,120,0,7,9,13,0,72,264,120,1)
+save("bad-segment.wmf2", constants=params[:32]*2)
+save("short.wmf2", right=frame["right"][:-2])
+left = bytearray(len(frame["left"]))
+right = bytearray(len(frame["right"]))
+initial = bytearray(frame["initial"])
+truth = bytearray(initial)
+for row in range(72):
+    struct.pack_into("<e", left, 2*(72+row*264+row), 1)
+    struct.pack_into("<e", left, 2*(72+row*264+256+row%8), 2)
+    for col in range(120):
+        struct.pack_into("<e", right, 2*(104+row*120+col), row-col)
+        struct.pack_into("<e", right, 2*(104+(256+row%8)*120+col), row%8+col)
+        offset = 2*(56+row*120+col)
+        struct.pack_into("<e", initial, offset, 3)
+        struct.pack_into("<e", truth, offset, 3+row-col+2*(row%8+col))
+save("exact.wmf2", left=bytes(left), right=bytes(right), initial=bytes(initial), expected=bytes(truth))
+PY
+if "$tool" inspect bad-segment.wmf2; then exit 1; fi
+if "$tool" inspect short.wmf2; then exit 1; fi
+"$tool" compare-matmul exact.wmf2 3 exact
+status=0
+"$tool" compare-matmul aligned.wmf2 3 aligned || status=$?
+python3 - "$status" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+for name in ("exact", "aligned"):
+    report = json.loads(Path(name, "report.json").read_text())
+    assert report["segments"] == 2 and report["synthetic"]
+    assert set(report["runs"]) == {"reference", "half4", "simd"}
+    for mode, stats in report["runs"].items():
+        diff = stats["diff"]
+        assert diff["guards_intact"] and not diff["nonfinite"]
+        assert diff["elements"] == 72*120 and len(stats["samples_ms"]) == 3
+        if name == "exact" or mode == "reference":
+            assert diff["changed"] == 0
+    assert report["match"] == all(not stats["diff"]["changed"] for stats in report["runs"].values())
+assert int(sys.argv[1]) == (0 if report["match"] else 2)
+PY
+if "$tool" compare-dxil aligned.wmf2 exact.wmf2 1; then exit 1; fi
+if [ -n "${WINMAC_TEST_MATMUL_CACHE:-}" ]; then
+    "$tool" compare-dxil "$WINMAC_TEST_MATMUL_CACHE" exact.wmf2 3 converted
+    "$tool" matmul-wide matrix-wide.wmf2 128 768 128
+    status=0
+    "$tool" compare-dxil "$WINMAC_TEST_MATMUL_CACHE" matrix-wide.wmf2 3 matrix-wide || status=$?
+    python3 - "$status" <<'PY'
+import json
+import plistlib
+import sys
+from pathlib import Path
+
+for name, fixture in [("converted","exact"), ("matrix-wide","matrix-wide")]:
+    directory = Path(name)
+    report = json.loads((directory/"report.json").read_text())
+    assert report["dxil_fnv"] == "e78e489732c0cf68"
+    assert report["wide"] == (name == "matrix-wide")
+    assert set(report["runs"]) == {"dxil","half4","reference"}
+    baseline = (directory/"dxil.bin").read_bytes()
+    assert baseline == plistlib.loads(Path(fixture+".wmf2").read_bytes())["expected"]
+    for mode, stats in report["runs"].items():
+        assert stats["stable"] and len(stats["samples_ms"]) == 3
+        assert stats["diff"]["guards_intact"] and not stats["diff"]["nonfinite"]
+        if mode == "dxil":
+            continue
+        candidate = (directory/(mode+".bin")).read_bytes()
+        changes = sum(candidate[pos:pos+2] != baseline[pos:pos+2] for pos in range(0,len(baseline),2))
+        assert changes == stats["vs_dxil"]["changed"]
+        if mode == "reference" or name == "converted":
+            assert changes == 0
+assert int(sys.argv[1]) == (0 if report["match"] else 2)
+PY
+    "$tool" matmul-wide native.wmf2 64 1536 128
+    "$tool" compare-mixed "$WINMAC_TEST_MATMUL_CACHE" native.wmf2 3 native
+    WINMAC_REPLAY_TEST_STRIDE=1 "$tool" compare-mixed "$WINMAC_TEST_MATMUL_CACHE" native.wmf2 3 stride
+    "$tool" compare-mixed "$WINMAC_TEST_MATMUL_CACHE" exact.wmf2 3 grid
+    python3 - <<'PY'
+import json
+from pathlib import Path
+
+for name, hits, fallback in [("native",18,0), ("stride",0,18), ("grid",0,6)]:
+    folder = Path(name)
+    report = json.loads((folder/"report.json").read_text())
+    stats = report["runs"]["preset25"]
+    assert report["match"] and stats["stable"] and stats["diff"]["guards_intact"]
+    assert stats["native_dispatches"] == hits and stats["fallback_dispatches"] == fallback
+    assert (folder/"preset25.bin").read_bytes() == (folder/"dxil.bin").read_bytes()
+PY
+fi
 echo 'Frame replay checks passed'

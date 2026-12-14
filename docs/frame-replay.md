@@ -70,3 +70,65 @@ lighting path. This tool does not install live capture hooks or load
 
 Run `tools/macos/tests/frame-replay.sh` on a compatible Mac with Python 3
 to check fixture generation, replay, reference mismatches and invalid inputs.
+
+## Matrix multiplication
+
+Use the V2 matrix fixtures to compare dispatch overhead and numerical
+results separately. The following commands generate synthetic inputs.
+The fixed dispatch benchmark and converted pipeline need macOS 26 or
+later. The aligned paths require 32-lane SIMD groups.
+
+```sh
+tool=tools/macos/frame-replay.sh
+out=$(mktemp -d "${TMPDIR:-/tmp}/winmac-matrix.XXXXXX")
+"$tool" matmul "$out/jobs.wmf2"
+"$tool" compare-matmul "$out/jobs.wmf2" 100 "$out/jobs"
+"$tool" matmul-layout "$out/layout.wmf2" 64 520 128
+"$tool" inspect "$out/layout.wmf2"
+"$tool" compare-matmul "$out/layout.wmf2" 100 "$out/layout"
+```
+
+`matmul` records 30 synthetic dispatches in five groups of six, with
+FP16 inputs and FP32 outputs. Compare the reference, encoded, preset24
+and tiled paths using both GPU and CPU encoding times.
+
+`matmul-layout` takes M, K and N in that order, defaulting to 64, 520
+and 128. All must be multiples of eight. M and N are limited to 256
+and K to 1,536. Each K segment covers at most 256 elements. The tool
+restores the same nonzero initial output before each run. `matmul-wide`
+uses a wider range of input magnitudes to expose rounding differences.
+
+The aligned comparison uses an explicit mixed-precision reference,
+`half4` and SIMD matrix operations. Exit status 2 can be an expected
+numerical difference. Inspect `report.json` for changed elements,
+maximum absolute error, RMSE, nonfinite differences and guard integrity.
+Use `replay` to run only the reference path.
+
+### Optional local DXIL comparison
+
+These commands require a matching local MatMul VSH2 file, an x86_64
+Metal IR Converter, Rosetta on Apple Silicon and cached Cargo dependencies.
+Set `WINMAC_MSC_LIB` if the converter is outside the checkout's Wine
+installation. The helper checks the input size and SHA-256, rebuilds
+the root signature, verifies the resulting DXIL fingerprint and removes
+the temporary converted library on exit. No cache or converter is bundled.
+
+```sh
+"$tool" matmul-wide "$out/wide.wmf2" 64 1536 128
+"$tool" compare-dxil "$cache" "$out/wide.wmf2" 100 "$out/dxil"
+"$tool" compare-mixed "$cache" "$out/wide.wmf2" 100 "$out/mixed"
+```
+
+Set `cache` to the local VSH2 path before running these commands.
+`compare-dxil` compares the converted shader with `half4` and the
+reference. `compare-mixed` replaces the `half4` candidate with a guarded
+mixed-precision path labeled `preset25`. Check `native_dispatches` and
+`fallback_dispatches` before interpreting its times. The converted and
+native paths use different resource bindings and synchronization, so the
+timings include more than arithmetic. The matrices are synthetic even
+when the shader comes from a cache.
+
+`tools/macos/tests/matmul-dispatch.sh` checks dispatch boundaries with a
+mock encoder. Set `WINMAC_TEST_MATMUL_CACHE` to the verified cache path
+to include the optional converter checks in `tools/macos/tests/frame-replay.sh`.
+Keep samples, cache files, binaries, traces and reports outside the repository.
