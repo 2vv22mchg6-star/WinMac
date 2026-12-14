@@ -173,7 +173,7 @@ pub(super) fn open<T>(
     mut lower: impl FnMut(Stages<'_>, bool) -> Result<T, ShaderError>,
 ) -> Option<T> {
     let mut form: Option<Form> = None;
-    for _ in 0..ROUNDS {
+    for round in 0..ROUNDS {
         let next = {
             let cur = match &form {
                 Some(f) => (&f.p, &f.st, &f.io, &f.res),
@@ -181,27 +181,42 @@ pub(super) fn open<T>(
             };
             // Where this form asks for a hand-over and not every lane runs.
             let (made, wanted) = lower::exchanges_wanted(|| lower(cur, true));
+            if let Err(e) = &made {
+                note_why(format!("walk round {round}: lowering to find hand-overs failed: {e}"));
+            }
             made.ok()?;
             // Nothing to open, or the program is exact as it stands (what
             // was asked for there is a value nothing ends up needing).
-            if wanted.is_empty() || form.is_none() && lower(cur, false).is_ok() {
+            if wanted.is_empty() {
+                note_why(format!("walk round {round}: no hand-over to open"));
+                return None;
+            }
+            if form.is_none() && lower(cur, false).is_ok() {
+                note_why("walk: exact as it stands".to_owned());
                 return None;
             }
             let mut around = vec![false; cur.0.blocks.len()];
             for b in wanted {
                 around[b] = true;
             }
-            let (p, skips) = ir::walk::walked(cur.0, &around)?;
+            let Some((p, skips)) = ir::walk::walked_with(cur.0, &around, &cur.1.restored) else {
+                note_why(format!("walk round {round}: a hand-over's skip cannot be left out"));
+                return None;
+            };
             let st = structure::structure(&p).ok()?;
             if !idle(&p, &st, &skips, whole_wave) {
+                note_why(format!(
+                    "walk round {round}: a lane outside EXEC would act in an opened region (idle)"
+                ));
                 return None;
             }
             let res = resource::track(&p, &native.layout, native.stage, Some(&st)).ok()?;
             let io = io::raise(&p, native).ok()?;
             Form { p, st, io, res }
         };
-        if let Ok(made) = lower((&next.p, &next.st, &next.io, &next.res), false) {
-            return Some(made);
+        match lower((&next.p, &next.st, &next.io, &next.res), false) {
+            Ok(made) => return Some(made),
+            Err(e) => note_why(format!("walk round {round}: opened form still refused: {e}")),
         }
         form = Some(next);
     }

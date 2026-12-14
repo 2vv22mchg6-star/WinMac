@@ -391,6 +391,9 @@ impl Lower<'_> {
         if self.halves && !self.x.halves_local.reads {
             Err(what)
         } else {
+            if self.halves {
+                crate::emit::note_half_read(what);
+            }
             Ok(())
         }
     }

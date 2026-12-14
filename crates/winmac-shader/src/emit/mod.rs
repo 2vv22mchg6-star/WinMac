@@ -1457,6 +1457,58 @@ pub fn emit_with(
     )
 }
 
+use std::cell::RefCell;
+
+thread_local! {
+    /// Reads across the halves a lowering answered from the reader's own half
+    /// (diagnostic, [`last_halves_report`]).
+    static HALF_READS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    static HALVES_REPORT: RefCell<Option<String>> = const { RefCell::new(None) };
+    static HALVES_WHY: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Why a walk or lockstep form was not kept (diagnostic, [`last_halves_report`]).
+pub(crate) fn note_why(why: String) {
+    HALVES_WHY.with(|r| r.borrow_mut().push(why));
+}
+
+/// A read across the halves answered by the reader's own half
+/// (`Lower::same_half`), noted for [`last_halves_report`].
+pub(crate) fn note_half_read(why: &'static str) {
+    HALF_READS.with(|r| r.borrow_mut().push(why));
+}
+
+/// What the last translation on this thread did about the two 32-lane
+/// halves of a console wave64: which form was kept (`walk`, `lockstep`, or
+/// `form`: the program as it stands) and, for `form`, how many reads across
+/// the halves it answers from the reader's own half (an approximation), by
+/// reason. Diagnostic only (`WINMAC_HALVES_REPORT`).
+pub fn last_halves_report() -> Option<String> {
+    HALVES_REPORT.with(|r| r.borrow_mut().take())
+}
+
+fn set_halves_report(form: &str, reads: &[&'static str]) {
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for &w in reads {
+        match counts.iter_mut().find(|c| c.0 == w) {
+            Some(c) => c.1 += 1,
+            None => counts.push((w, 1)),
+        }
+    }
+    let why = HALVES_WHY.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    let text = if counts.is_empty() {
+        format!("form={form} half_local_reads=none")
+    } else {
+        let list: Vec<String> = counts.iter().map(|(w, n)| format!("{w} x{n}")).collect();
+        format!(
+            "form={form} half_local_reads=[{}] why_not_exact=[{}]",
+            list.join("; "),
+            why.join(" | ")
+        )
+    };
+    HALVES_REPORT.with(|r| *r.borrow_mut() = Some(text));
+}
+
 fn emit_pruned(
     input: &EmitInput<'_>,
     options: Options,
@@ -1468,14 +1520,23 @@ fn emit_pruned(
     // Mac (`Options::halves_walk`): the program with its hand-overs opened
     // to every lane, where that makes it exact.
     if keep.is_none() {
+        HALVES_WHY.with(|r| r.borrow_mut().clear());
         if let Some(exact) = walk::exact(input, options) {
+            set_halves_report("walk", &[]);
             return Ok(exact);
         }
         if let Some(exact) = lockstep::exact(input, options) {
+            set_halves_report("lockstep", &[]);
             return Ok(exact);
         }
     }
-    emit_form(input, options, keep)
+    HALF_READS.with(|r| r.borrow_mut().clear());
+    let made = emit_form(input, options, keep);
+    if keep.is_none() {
+        let reads = HALF_READS.with(|r| std::mem::take(&mut *r.borrow_mut()));
+        set_halves_report("form", &reads);
+    }
+    made
 }
 
 /// [`emit_pruned`] of the program as `input` has it.
