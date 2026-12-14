@@ -5,7 +5,7 @@ bridge="$root/tools/macos/metal-bridge.sh"
 source_dir="$root/tools/metal/frame-replay"
 binary="$root/target/frame-replay"
 rebuild=0
-for input in "$bridge" "$0" "$source_dir/../bridge/shadow-blur.h" "$source_dir"/*.h "$source_dir/main.m" "$source_dir"/*.metal; do
+for input in "$bridge" "$0" "$source_dir/../bridge/shadow-blur.h" "$source_dir/../bridge/shadow-mask.h" "$source_dir"/*.h "$source_dir/main.m" "$source_dir"/*.metal; do
     if [ ! -x "$binary" ] || [ "$input" -nt "$binary" ]; then
         rebuild=1
         break
@@ -39,20 +39,21 @@ if [ "$rebuild" = 1 ]; then
     trap - EXIT
 fi
 if [ "${1:-}" = trace ]; then export MTL_CAPTURE_ENABLED=1; fi
-if [ "${1:-}" = compare-shadow ]; then
+if [ "${1:-}" = compare-shadow ] || [ "${1:-}" = compare-masks ]; then
+    mode=$1
     if [ $# -lt 4 ] || [ $# -gt 6 ]; then
-        echo 'compare-shadow VSH2_FILE horizontal|vertical FILE [iterations [new-output-directory]]' >&2
+        echo 'compare-shadow VSH2_FILE horizontal|vertical FILE ... or compare-masks VSH2_FILE hair|nohair FILE ...' >&2
         exit 1
     fi
-    case "$3" in
-        horizontal|vertical) ;;
-        *) echo 'Expected horizontal or vertical' >&2; exit 1 ;;
+    case "$mode-$3" in
+        compare-shadow-horizontal|compare-shadow-vertical|compare-masks-hair|compare-masks-nohair) ;;
+        *) echo "Invalid shader variant" >&2; exit 1 ;;
     esac
     temporary=$(mktemp -d "${TMPDIR:-/tmp}/winmac-shadow.XXXXXX")
     trap 'rm -f "$temporary/convert" "$temporary/original.metallib"; rmdir "$temporary"' EXIT
     /bin/bash "$root/tools/macos/matmul-convert.sh" "$2" "$temporary" "$3"
     shift 2
-    WINMAC_REPLAY_METALLIB="$temporary/original.metallib" "$binary" compare-shadow "$@"
+    WINMAC_REPLAY_METALLIB="$temporary/original.metallib" "$binary" "$mode" "$@"
     exit 0
 fi
 if [ "${1:-}" = compare-dxil ] || [ "${1:-}" = compare-mixed ]; then

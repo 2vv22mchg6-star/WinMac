@@ -7,11 +7,13 @@ use winmac_shader::emit::root::{
 fn main() -> Result<(), String> {
     let mut cache = Vec::new();
     std::io::stdin()
-        .take(66594)
+        .take(281474)
         .read_to_end(&mut cache)
         .map_err(|err| err.to_string())?;
     let target = std::env::args().nth(1).unwrap_or_else(|| "matmul".into());
     let (size, end, expected) = match target.as_str() {
+        "hair" => (281473, 281180, 0x62263841688637ba),
+        "nohair" => (195997, 195704, 0x79cff452a9d03aef),
         "matmul" => (66593, 66540, 0xe78e489732c0cf68u64),
         "horizontal" => (3884, 3760, 0x44a3ac0f2cbcd297),
         "vertical" => (3884, 3760, 0x8fc77a7b0f9d3c54),
@@ -41,7 +43,7 @@ fn main() -> Result<(), String> {
         samplers: vec![],
         flags: RootLayout::flags_for(true),
     };
-    if target != "matmul" {
+    if matches!(target.as_str(), "horizontal" | "vertical") {
         root.params.truncate(1);
         let sampler = StaticSampler::from_words([0x92, 0xc00000, 0x14500000, 0]);
         root.samplers.push(RootSampler {
@@ -51,6 +53,33 @@ fn main() -> Result<(), String> {
             space: 0,
             visibility: Visibility::All,
         });
+    }
+    if matches!(target.as_str(), "hair" | "nohair") {
+        let bytes = cache
+            .get(end + 108..end + 268)
+            .ok_or("Missing static samplers")?;
+        for (index, entry) in bytes.chunks_exact(40).enumerate() {
+            let words: [u32; 10] = std::array::from_fn(|slot| {
+                u32::from_le_bytes(entry[slot * 4..slot * 4 + 4].try_into().unwrap())
+            });
+            let sampler = StaticSampler {
+                filter: words[0],
+                address: [words[1], words[2], words[3]],
+                mip_lod_bias: f32::from_bits(words[4]),
+                max_anisotropy: words[5],
+                comparison: words[6],
+                border: words[7],
+                min_lod: f32::from_bits(words[8]),
+                max_lod: f32::from_bits(words[9]),
+            };
+            root.samplers.push(RootSampler {
+                sampler,
+                filter: sampler.filter_for_host(true),
+                register: index as u32,
+                space: 0,
+                visibility: Visibility::All,
+            });
+        }
     }
     let program = with_root_signature(&cache[12..end], &root.serialize())?;
     let hash = program.iter().fold(1469598103934665603u64, |value, byte| {

@@ -165,3 +165,35 @@ against itself. These synthetic inputs cannot establish in-game hit rates.
 Set `WINMAC_TEST_SHADOW_CACHE` to the absolute shader cache directory
 containing the `f0` and `d3` subdirectories to run the optional comparisons
 in `tools/macos/tests/frame-replay.sh`.
+
+## Shadow mask dispatch coverage
+
+`masks FILE PATTERN` writes a synthetic 52×29 classification texture.
+Choose `empty`, `corner`, `center`, `edge`, `scattered` or `full`.
+Patterns describe the hair tiles. The `nohair` shader uses the opposite
+classification. Set `hair` and `nohair` to absolute paths to your own
+matching VSH2 files and use the converter setup described above.
+
+```sh
+tool=tools/macos/frame-replay.sh
+out=$(mktemp -d)
+"$tool" masks "$out/center.wmf2" center
+"$tool" inspect "$out/center.wmf2"
+"$tool" compare-masks "$hair" hair "$out/center.wmf2" 70 "$out/hair"
+"$tool" compare-masks "$nohair" nohair "$out/center.wmf2" 70 "$out/nohair"
+```
+
+The helper checks the cache digest and reconstructed DXIL fingerprint.
+After three warmups per path, the tool rotates between full dispatch
+(`dxil`), scanning every time (`bounded`) and adaptive scanning (`adaptive`).
+Specify 1–1000 measured iterations per path (default 100). An optional
+new output directory receives `report.json`. `expected_grid` describes
+the CPU reference bounds. `probes` counts measured adaptive scans.
+`coverage_changed` counts differences between a separate GPU coverage
+probe and the CPU reference. A bounds or coverage mismatch exits with 2.
+
+Effective screen dimensions are zero so the shader exits before lighting.
+The results cover dispatch and early exits only. They cannot establish final
+shadow quality or game performance. To run the optional regression cases,
+set `WINMAC_TEST_MASK_CACHE` to the absolute cache directory containing
+the `97` and `26` subdirectories and run `tools/macos/tests/frame-replay.sh`.

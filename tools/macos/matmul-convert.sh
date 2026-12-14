@@ -10,6 +10,8 @@ if [[ ! -f "$WINMAC_MSC_LIB" ]]; then
 fi
 target=${3:-matmul}
 case "$target" in
+    nohair) size=195997; hash=c53e59faa0dc6ad82bacf96146176b7f11b5dd6533bac8aaa86b59caefc4342e ;;
+    hair) size=281473; hash=e073d4e55f0ea3d7a8878c3fabcad3ca1f5f5a3ab4b5b92d38c2a242213100ce ;;
     matmul) size=66593; hash=47dce8e4779d89e38377d3f235a82e281f6b45cf551a120deb1f29094a8e9a20 ;;
     vertical) size=3884; hash=6878ec2630e6cfe193c0367d06435c02127b67c93576bdcf859bf04e92282374 ;;
     horizontal) size=3884; hash=3e80c6f37cb47cb94f63896a93d024a1387e26907ae63078ccd87b830beb1f35 ;;
@@ -39,7 +41,7 @@ int main(int argc, char **argv) {
         char reason[512]={};
         if (!load_converter(reason,sizeof reason)) { fprintf(stderr,"%s\n",reason); return 1; }
         NSData *data=NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
-        if (data.length!=66612 && data.length!=3860) return 1;
+        if (data.length!=66612 && data.length!=3860 && data.length!=195984 && data.length!=281460) return 1;
         IRCompiler *compiler=ir.CompilerCreate();
         if (!compiler) return 1;
         configure(compiler);

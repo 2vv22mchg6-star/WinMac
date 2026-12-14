@@ -287,4 +287,48 @@ for name in ("along", "across", "fractional", "restored"):
         assert edge[3] == 0.0
 PY
 fi
+"$tool" masks center.wmf2 center
+"$tool" masks edge.wmf2 edge
+"$tool" masks empty-mask.wmf2 empty
+"$tool" masks all-mask.wmf2 full
+"$tool" inspect center.wmf2
+if "$tool" masks center.wmf2 corner; then exit 1; fi
+if "$tool" masks invalid.wmf2 invalid; then exit 1; fi
+if "$tool" replay center.wmf2 1; then exit 1; fi
+python3 - <<'PY'
+import plistlib
+from pathlib import Path
+
+record = plistlib.loads(Path("center.wmf2").read_bytes())
+record["flags"] = record["flags"][:-4]
+Path("short-mask.wmf2").write_bytes(plistlib.dumps(record,fmt=plistlib.FMT_BINARY))
+PY
+if "$tool" inspect short-mask.wmf2; then exit 1; fi
+if [ -n "${WINMAC_TEST_MASK_CACHE:-}" ]; then
+    hair=$(find "$WINMAC_TEST_MASK_CACHE/97" -name 'cc8861c77b19*' -type f -print -quit)
+    nohair=$(find "$WINMAC_TEST_MASK_CACHE/26" -name 'e7d5e671c11e*' -type f -print -quit)
+    if "$tool" compare-masks "$hair" nohair center.wmf2 1; then exit 1; fi
+    "$tool" compare-masks "$hair" hair center.wmf2 70 mask-center
+    "$tool" compare-masks "$hair" hair edge.wmf2 70 mask-edge
+    "$tool" compare-masks "$hair" hair empty-mask.wmf2 4 mask-empty
+    "$tool" compare-masks "$nohair" nohair all-mask.wmf2 4 mask-full
+    "$tool" compare-masks "$nohair" nohair center.wmf2 70 mask-inverse
+    python3 - <<'PY'
+import json
+from pathlib import Path
+
+for name, grid, active, count in [
+    ("center", [64,40], 528, 70), ("edge", [104,58], 4, 70),
+    ("empty", [0,1], 0, 4), ("full", [0,1], 0, 4), ("inverse", [104,58], 5504, 70),
+]:
+    report = json.loads(Path("mask-"+name,"report.json").read_text())
+    assert report["bounds_match"] and not report["coverage_changed"]
+    assert report["active_groups"] == active and report["expected_grid"] == grid
+    assert all(len(run["samples_ms"]) == count for run in report["runs"].values())
+    if grid == [104,58]:
+        assert 0 < report["probes"] < 10
+    else:
+        assert report["probes"] == count
+PY
+fi
 echo 'Frame replay checks passed'
