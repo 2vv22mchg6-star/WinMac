@@ -134,6 +134,7 @@ static dispatch_queue_t archive_save_queue;
 static u64 archive_generation; // protected by archive_lock
 static _Atomic u64 archive_hits, archive_added, archive_failed, archive_saved;
 static int gpu_family;
+static int fence_depth_copies;
 static id<MTLBuffer> ambient_cells, ambient_points;
 static id<MTLBuffer> ambient_depth;
 static id<MTLComputePipelineState> cached_gather, cached_raise;
@@ -707,6 +708,9 @@ static NTSTATUS init(void *p)
                 if (keep_ms() > 1) { pthread_t th; if (!pthread_create(&th, NULL, keep_worker, NULL)) pthread_detach(th); }
             }
             a->cache[sizeof a->cache - 1] = 0;
+            const char *depth_fence = getenv("WINMAC_METAL_DEPTH_FENCE");
+            fence_depth_copies = depth_fence && !strcmp(depth_fence, "1");
+            if (fence_depth_copies) fprintf(stderr, "winmac_metal: fencing depth copies before subsequent work\n");
             init_cache(a->cache);
         }
         if (!device || !queue || !event || !fence || !residency) {
@@ -5738,6 +5742,7 @@ static NTSTATUS submit(void *p)
         u64 cur_raster[7] = {0}, cur_blend[2] = {0}, cur_sref[2] = {0};
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
         const int profile_cpu = ct_on();
+        int depth_pending = 0;
         int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0;
         int compute_conc = 0, want_conc = 0;
         // Serial compute encoders match D3DMetal (`[commands computeCommandEncoder]`)
@@ -5788,7 +5793,7 @@ static NTSTATUS submit(void *p)
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
 #define RESET_RENDER_CACHE() do { if (reuse_args) { has_info = object_scratch = false; memset(vertex_slots, 0, sizeof vertex_slots); } \
     cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; } while (0)
-#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; rt_run.buffer = 0; enc_is_decode = 0; compute_dirty = 0; compute_conc = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; RESET_COMPUTE_CACHE(); }
+#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; depth_pending = 0; rt_run.buffer = 0; enc_is_decode = 0; compute_dirty = 0; compute_conc = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; }
 #define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
 #define COMPUTE if (compute && compute_conc != want_conc) { END_COMPUTE } \
@@ -6011,6 +6016,10 @@ static NTSTATUS submit(void *p)
                 && (kind == K_DRAW || kind == K_DRAW_INDEXED || kind == K_DRAW_MESH || kind == K_DRAW_GEOMETRY))
                 gt_cur->calls++;
             if (kind != K_RT_DECODE && kind != K_RT_POSITIONS) rt_run.buffer = 0;
+            // Consecutive depth copies can share an encoder. End that encoder
+            // before unrelated work so its fence covers the copies, including
+            // when the next dispatch reads the twin through a bindless table.
+            if (depth_pending && kind != K_SYNC_DEPTH) { END_COMPUTE }
             switch (kind) {
             case K_INDIRECT: {
                 if (len != 17) { ok = 0; break; }
@@ -7258,6 +7267,7 @@ static NTSTATUS submit(void *p)
                     if (!sp) break;
                     COMPUTE
                     if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+                    depth_pending = fence_depth_copies;
                     [compute setComputePipelineState:sp];
                     cur_cpipe = 0;
                     [compute setTexture:OBJ(o[1]) atIndex:0];
