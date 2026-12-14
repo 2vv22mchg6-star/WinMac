@@ -65,8 +65,37 @@ Presentation and motion sources come from `tools/macos/metal-bridge.sh`.
 The lighting fixture uses its own 96×54 grid and requires 32 SIMD lanes.
 The wide variant also requires support for 768 threads in a 16×48 group.
 These timings describe the fixture, not game FPS or the runtime's 160×90
-lighting path. This tool does not install live capture hooks or load
+lighting path. This tool does not load
 [D3D12 replay](replay.md) directories.
+
+## Capture one presentation frame
+
+Rebuild the Metal bridge and set both variables in the launch environment.
+Capture is off by default. Choose a positive frame number up to 4294967295
+and an existing absolute directory outside the checkout.
+
+```sh
+export WINMAC_FRAME_DIR="$(mktemp -d)"
+export WINMAC_FRAME_AT=120
+```
+
+After launching normally, wait for `frame saved` in the log. The writer
+runs asynchronously and refuses to overwrite an existing file. Keep the
+file local because it can contain rendered game content. Unset both
+variables before the next launch to disable capture.
+
+```sh
+sample="$WINMAC_FRAME_DIR/frame-$WINMAC_FRAME_AT.wmf1"
+tools/macos/frame-replay.sh inspect "$sample"
+tools/macos/frame-replay.sh replay "$sample" 3
+```
+
+The V1 file includes the presented input and an offscreen reference
+without overlays. If the interpolation guard ran without extra spatial
+scaling, it also includes previous and intermediate colors, depth, motion
+and a guard reference. Replay does not rerun MetalFX interpolation.
+Unsupported textures and captures over the 256 MiB texture budget are
+skipped. The extra copies and reference draws affect frame timing.
 
 Run `tools/macos/tests/frame-replay.sh` on a compatible Mac with Python 3
 to check fixture generation, replay, reference mismatches and invalid inputs.

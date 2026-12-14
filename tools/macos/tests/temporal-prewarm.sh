@@ -39,5 +39,6 @@ int main(void)
 }
 TEST
 } | /usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -fobjc-arc -x objective-c - \
+    -iquote tools/metal/frame-replay \
     -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -o "$work/test"
 "$work/test"
