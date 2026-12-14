@@ -1392,24 +1392,10 @@ impl MetalHeap {
             // SAFETY: the stride table holds a dword per slot.
             unsafe { strides.at.cast::<u32>().add(idx_u).write_volatile(stride_val) };
         }
-        if meta.missed_va != 0 {
-            let heap_addr = self as *const MetalHeap as usize;
-            let page = meta.missed_va >> 16;
-            let retry_now = {
-                note_missed_slot(page, heap_addr, index);
-                crate::metal::memory::wrap_epoch() != epoch_before
-                    && crate::metal::memory::translate(meta.missed_va, 1).is_some()
-            };
-            if retry_now {
-                self.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
-                self.forgotten.lock().unwrap_or_else(|e| e.into_inner()).push(index);
-                self.forgotten_epoch.store(u64::MAX, Ordering::Release);
-            } else {
-                self.keys[idx_u].store(if has_view { key } else { 0 }, Ordering::Release);
-            }
-        } else {
-            self.keys[idx_u].store(if has_view { key } else { 0 }, Ordering::Release);
-        }
+        self.publish_key(index, if has_view { key } else { 0 }, meta.missed_va, || {
+            crate::metal::memory::wrap_epoch() != epoch_before
+                && crate::metal::memory::translate(meta.missed_va, 1).is_some()
+        });
         if revisit {
             // As a slot whose wrap was missed: mirrored again at the next sync.
             self.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
@@ -1422,6 +1408,21 @@ impl MetalHeap {
             old_depth,
         ));
         (drop_item, wrap_noted, cached)
+    }
+
+    /// A page may arrive before registration (caught by the recheck) or after it
+    /// (caught by wraps_arrived). The latter must be able to invalidate the key.
+    fn publish_key(&self, index: u32, key: u64, missed_va: u64, arrived: impl FnOnce() -> bool) {
+        let slot = &self.keys[index as usize];
+        slot.store(key, Ordering::Release);
+        if missed_va != 0 {
+            note_missed_slot(missed_va >> 16, self as *const Self as usize, index);
+            if arrived() {
+                slot.store(FORGOTTEN_KEY, Ordering::Release);
+                self.forgotten.lock().unwrap_or_else(|e| e.into_inner()).push(index);
+                self.forgotten_epoch.store(u64::MAX, Ordering::Release);
+            }
+        }
     }
 
     /// Whether entries of views of record generation `generation` are kept:
@@ -4262,6 +4263,37 @@ mod tests {
         partly_wrapped_view_waits("a_raw_buffer_view_that_is_only_partly_wrapped_waits_for_the_rest", |at, meta| {
             buffer_view(at, 2 << 16, None, false, meta)
         });
+    }
+
+    #[test]
+    fn a_wrap_after_the_miss_check_still_refreshes_the_slot() {
+        let Some(h) = MetalHeap::new(false, 1) else {
+            println!("SKIPPED a_wrap_after_the_miss_check_still_refreshes_the_slot: no Metal bridge");
+            return;
+        };
+        // SAFETY: a fresh page of ours.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(at, 0);
+        let [i, generation] = super::super::inline::words(&View::Constant(at, 256), false).unwrap();
+        let record = [VIEW_TAG, i, generation, 0, 0, 0, 0, 0];
+        let key = (u64::from(generation) << 32) | u64::from(i);
+        h.publish_key(0, key, at, || {
+            // A real wrap lands between the negative lookup and the writer returning.
+            let arrived = crate::metal::memory::translate(at, 1).is_some();
+            std::thread::spawn(move || crate::metal::memory::wrap(at as usize, 1 << 16)).join().unwrap();
+            arrived
+        });
+        let invalidated = h.keys[0].load(Ordering::Acquire);
+        h.sync_forgotten(record.as_ptr() as u64, size_of::<[u32; 8]>() as u64);
+        // SAFETY: the only slot of the heap, after both threads have finished writing.
+        let gpu = unsafe { h.entries.read().gpu };
+        let restored = h.keys[0].load(Ordering::Acquire);
+        crate::metal::memory::unwrap(at as usize, 0);
+        // SAFETY: the page is ours and is no longer wrapped.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        assert_eq!(invalidated, FORGOTTEN_KEY, "the writer overwrote the wake");
+        assert_eq!(restored, key);
+        assert_ne!(gpu, 0, "sync kept the stand-in");
     }
 
     /// A view over three pages with the first two
