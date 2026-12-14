@@ -7421,6 +7421,27 @@ impl<'a> Lower<'a> {
             }
             "v_max3_f32" | "v_min3_f32" | "v_med3_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
+                if name == "v_med3_f32" && self.x.mac.native_metal
+                    && self.src0.is_none() && v.sdwa.is_none() && v.dpp.is_none()
+                    && v.abs == 0 && v.neg == 0 && v.opsel == 0 && !v.clamp && v.omod == 0
+                {
+                    let arg = |k| scalar_constant(v.src[k]);
+                    if let (Some(lo), Some(hi)) = (
+                        (0..3).find(|&k| arg(k) == Some(0)),
+                        (0..3).find(|&k| arg(k) == Some(0x3f80_0000)),
+                    ) {
+                        let x = self.ftz([a, bb, cc][3 - lo - hi]);
+                        let zero = self.s.m.f32(0);
+                        let one = self.s.m.f32(0x3f80_0000);
+                        // Ordered comparisons send NaNs and either zero to +0.
+                        let positive = self.s.m.cmp(c, pred::OGT, x, zero);
+                        let high = self.s.m.cmp(c, pred::OGE, x, one);
+                        let r = self.s.m.select(c, high, one, x);
+                        let r = self.s.m.select(c, positive, r, zero);
+                        self.note_flushed(r);
+                        return float(self, r);
+                    }
+                }
                 let r = match name {
                     "v_max3_f32" => {
                         let t = self.max_min(true, a, bb);

@@ -2343,3 +2343,19 @@ fn metal_class_masks_must_include_both_signs() {
         }
     }
 }
+
+#[test]
+fn metal_median_requires_unmodified_positive_zero_and_one() {
+    let mut args = [257, 128, 242]; // v1, +0, +1
+    for _ in 0..3 {
+        let [a, b, c] = args;
+        let body = [0xD557_0000, a | (b << 9) | (c << 18)]; // v_med3_f32
+        let (base, metal) = (metal_valu(&body, false), metal_valu(&body, true));
+        assert!(metal.shape.instructions < base.shape.instructions);
+        args.rotate_left(1);
+    }
+    for operands in [257 | (128 << 9) | (244 << 18), 257 | (128 << 9) | (242 << 18) | (2 << 29)] {
+        let body = [0xD557_0000, operands]; // upper bound 2 or lower bound -0
+        assert!(metal_valu(&body, false).dxil == metal_valu(&body, true).dxil);
+    }
+}
