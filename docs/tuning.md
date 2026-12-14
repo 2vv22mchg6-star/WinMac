@@ -207,6 +207,7 @@ If memory is tight or textures turn to coloured noise:
 |---|---|---|
 | `WINMAC_FIDELITYFX_METALFX` | `temporal` | `spatial`, `bilinear`, or `0` for the title's own upscaler |
 | `WINMAC_METALFX_FG` | `1` | MetalFX frame generation; `0` off |
+| `WINMAC_METALFX_FG_FALLBACK` | off | Set `1` to use the first drawable for the rendered frame when the second request fails during frame generation. This skips interpolation for that pair and lets the normal single-frame path refresh history. It does not shorten the wait for the second drawable. |
 | `WINMAC_METALFX_FG_CLEAN` | `1` | Motion-vector clean-up for frame generation |
 | `WINMAC_METALFX_FG_PRESERVE` | `1` | With motion clean-up on, keep valid motion at vehicle edges and repair invalid vectors. Set `0` to widen foreground motion by one pixel. |
 | `WINMAC_METALFX_FG_GUARD` | `1` | Reduce seams and duplicate outlines in generated frames when both rendered frames agree. Set `0` to disable this correction if fast-moving detail looks soft. |

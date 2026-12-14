@@ -2346,6 +2346,17 @@ static BOOL replay_request(unsigned long long frame)
 
 // `pipes_left` and `pipes_done`: the PE side's pipeline queue, for the counter's pipeline rows.
 struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns, pipes_left, pipes_done; };
+static BOOL fg_drawable_fallback(void)
+{
+    static dispatch_once_t once;
+    static BOOL enabled;
+    dispatch_once(&once, ^{
+        const char *value = getenv("WINMAC_METALFX_FG_FALLBACK");
+        enabled = value && !strcmp(value, "1");
+    });
+    return enabled;
+}
+
 static void mfx_prewarm(void);
 static NTSTATUS present(void *p)
 {
@@ -2369,6 +2380,10 @@ static NTSTATUS present(void *p)
         id<CAMetalDrawable> drawable_interp = want_fg ? [layer nextDrawable] : nil;
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         a->waited_ns = now_ns() - asked;
+        if (!drawable && drawable_interp && fg_drawable_fallback()) {
+            drawable = drawable_interp;
+            drawable_interp = nil;
+        }
         if (!drawable) {
             drawable_interp = nil;
             a->cpu_ns = now_ns() - start;
