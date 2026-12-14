@@ -57,13 +57,15 @@ dll="$out/x86_64-windows/winmac_metal.dll"
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#include <dirent.h>
 
 typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 28
+#define ABI 31
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -77,90 +79,177 @@ static int mfx_fg_enabled;
 static id<MTLResidencySet> residency;
 static os_unfair_lock residency_lock = OS_UNFAIR_LOCK_INIT;
 static int residency_dirty;
-// Metal IR (converted MTLLibrary + reflection) and MTLBinaryArchive disk cache.
+// Metal IR (converted MTLLibrary + reflection) and MTLBinaryArchive disk cache, in a folder named by the GPU family
+// and the converter: the folder WINMAC_METAL_CACHE names (0: none), else WINMAC_CACHE_DIR, else the one WinMac
+// passes at init (its cache folder's `metal`). WINMAC_METAL_NO_CACHE: none.
+//
+// The compiled pipelines are kept as batches: new pipelines go into an archive of their own, written out alone
+// (`pipelines-*.metallib`), and every batch on disk is read back at the start. Writing one archive of every pipeline
+// again after each batch took longer each time (1.4 s for 105 MB, the bridge's lock held meanwhile, every 8 s of a
+// first run).
 static NSString *ir_cache_dir;
-static NSString *archive_path;
+static NSString *archive_root;
 static NSMutableDictionary<NSString *, NSArray *> *ir_cache;
 static os_unfair_lock ir_cache_lock = OS_UNFAIR_LOCK_INIT;
-static id<MTLBinaryArchive> binary_archive;
+// The batch new pipelines are added to, how many it holds, and every archive a pipeline is looked up in (the batch
+// last). Changed under the write lock; read under the read lock.
+static id<MTLBinaryArchive> archive_batch;
+static u64 archive_batch_count;
+static NSArray<id<MTLBinaryArchive>> *archive_lookup;
 static pthread_rwlock_t archive_lock = PTHREAD_RWLOCK_INITIALIZER;
 static dispatch_queue_t archive_save_queue;
-static _Atomic u64 archive_dirty_count, archive_save_scheduled;
+static _Atomic u64 archive_dirty_count, archive_save_scheduled, archive_saves;
 static int gpu_family;
 static id<MTLBuffer> ambient_cells, ambient_points;
 static BOOL ambient_large_groups; // initialized by ambient_pipeline's dispatch_once
 
-static void init_cache(void)
+// More batch files than this at the start: they are all removed and the archive starts again (macOS keeps compiled
+// functions in a cache of its own, so the pipelines come back quickly). About one file a minute of a first run.
+#define ARCHIVE_MAX_FILES 256
+// A batch is written out at this many pipelines, or this long after its first.
+#define ARCHIVE_BATCH 256
+#define ARCHIVE_BATCH_SECONDS 30
+
+// `raw` as an absolute POSIX folder into `buf` (a Wine `Z:\...` path is turned into one): 1, else 0.
+static int posix_folder(const char *raw, char *buf, size_t size)
+{
+    if (!raw || !raw[0]) return 0;
+    size_t i = 0, o = 0;
+    if ((raw[0] == 'Z' || raw[0] == 'z') && raw[1] == ':') i = 2;
+    for (; raw[i] && o + 1 < size; i++) buf[o++] = raw[i] == '\\' ? '/' : raw[i];
+    buf[o] = 0;
+    return buf[0] == '/';
+}
+
+// What names the converter: its file's size and time, so a converter of another D3DMetal never reads IR the old
+// one wrote.
+static u64 converter_id(void)
+{
+    struct stat st;
+    const char *path = getenv("WINMAC_MSC_LIB");
+    if (!path || stat(path, &st) != 0) return 0;
+    u64 h = 0xcbf29ce484222325ull;
+    u64 parts[3] = {(u64)st.st_size, (u64)st.st_mtimespec.tv_sec, (u64)st.st_mtimespec.tv_nsec};
+    for (int i = 0; i < 3; i++) { h ^= parts[i]; h *= 0x100000001b3ull; }
+    return h;
+}
+
+static void save_archive_at_exit(void);
+
+static void init_cache(const char *given)
 {
     for (gpu_family = 1010; gpu_family > 1001 && ![device supportsFamily:(MTLGPUFamily)gpu_family]; gpu_family--) {}
     ir_cache = [NSMutableDictionary new];
     if (getenv("WINMAC_METAL_NO_CACHE")) return;
-    const char *raw = getenv("WINMAC_METAL_CACHE");
-    if (!raw || !raw[0]) raw = getenv("WINMAC_CACHE_DIR");
-    if (!raw || !raw[0]) return;
-    // Convert Wine Z:\... paths to POSIX /...
+    const char *named = getenv("WINMAC_METAL_CACHE");
+    if (named && !strcmp(named, "0")) return;
     char buf[1024];
-    size_t i = 0, o = 0;
-    if ((raw[0] == 'Z' || raw[0] == 'z') && raw[1] == ':') i = 2;
-    for (; raw[i] && o + 1 < sizeof(buf); i++) buf[o++] = raw[i] == '\\' ? '/' : raw[i];
-    buf[o] = 0;
-    if (buf[0] != '/') return;
+    if (!posix_folder(named, buf, sizeof buf) && !posix_folder(getenv("WINMAC_CACHE_DIR"), buf, sizeof buf)
+        && !posix_folder(given, buf, sizeof buf))
+        return;
     NSString *base = [NSString stringWithUTF8String:buf];
-    NSString *tag = [NSString stringWithFormat:@"metal-cache-v1-f%d", gpu_family];
+    NSString *tag = [NSString stringWithFormat:@"metal-cache-v2-f%d-c%016llx", gpu_family, converter_id()];
     NSString *root = [base stringByAppendingPathComponent:tag];
-    ir_cache_dir = [root stringByAppendingPathComponent:@"ir"];
-    archive_path = [root stringByAppendingPathComponent:@"pipelines.metallib"];
+    NSFileManager *fm = [NSFileManager defaultManager];
     NSError *err = nil;
-    if (![[NSFileManager defaultManager] createDirectoryAtPath:ir_cache_dir withIntermediateDirectories:YES attributes:nil error:&err]) {
-        ir_cache_dir = nil;
-        archive_path = nil;
+    if (![fm createDirectoryAtPath:[root stringByAppendingPathComponent:@"ir"] withIntermediateDirectories:YES attributes:nil error:&err]) {
+        fprintf(stderr, "winmac_metal: no shader cache at %s: %s\n", root.UTF8String, err.localizedDescription.UTF8String ?: "?");
         return;
     }
-    archive_save_queue = dispatch_queue_create("winmac.metal.archive_save", DISPATCH_QUEUE_SERIAL);
-    MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
-    if ([[NSFileManager defaultManager] fileExistsAtPath:archive_path]) {
-        bd.url = [NSURL fileURLWithPath:archive_path];
-        binary_archive = [device newBinaryArchiveWithDescriptor:bd error:&err];
-        if (!binary_archive) {
-            fprintf(stderr, "winmac_metal: binary archive reload failed (%s), starting fresh\n",
-                    err.localizedDescription.UTF8String ?: "?");
-            bd.url = nil;
-            binary_archive = [device newBinaryArchiveWithDescriptor:bd error:&err];
+    ir_cache_dir = [root stringByAppendingPathComponent:@"ir"];
+    archive_root = root;
+    NSMutableArray *names = [NSMutableArray new];
+    for (NSString *name in [fm contentsOfDirectoryAtPath:root error:nil])
+        if ([name hasPrefix:@"pipelines"] && [name hasSuffix:@".metallib"]) [names addObject:name];
+    if (names.count > ARCHIVE_MAX_FILES) {
+        fprintf(stderr, "winmac_metal: %lu pipeline archives: removed, they are made again\n", (unsigned long)names.count);
+        for (NSString *name in names) unlink([root stringByAppendingPathComponent:name].UTF8String);
+        [names removeAllObjects];
+    }
+    NSMutableArray<id<MTLBinaryArchive>> *list = [NSMutableArray new];
+    u64 refused = 0;
+    for (NSString *name in names) {
+        NSString *path = [root stringByAppendingPathComponent:name];
+        MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
+        bd.url = [NSURL fileURLWithPath:path];
+        id<MTLBinaryArchive> a = [device newBinaryArchiveWithDescriptor:bd error:&err];
+        if (a) {
+            [list addObject:a];
+        } else {
+            // Made by another macOS or GPU driver: of no use again.
+            unlink(path.UTF8String);
+            refused++;
         }
+    }
+    archive_batch = [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&err];
+    if (!archive_batch) return;
+    [list addObject:archive_batch];
+    archive_lookup = [list copy];
+    archive_save_queue = dispatch_queue_create("winmac.metal.archive_save", DISPATCH_QUEUE_SERIAL);
+    // The last batch too, when the title quits before its time is up.
+    atexit(save_archive_at_exit);
+    fprintf(stderr, "winmac_metal: shader cache %s: %lu pipeline archives read%s\n", root.UTF8String,
+            (unsigned long)(list.count - 1), refused ? ", some made by another macOS removed" : "");
+}
+
+// Writes out the batch of new pipelines, if it has any, and starts the next. `at_exit`: only if the lock is free
+// (a thread stopped at the exit may hold it), else nothing.
+static void save_archive(int at_exit)
+{
+    if (!archive_batch || !archive_root) return;
+    atomic_store(&archive_dirty_count, 0);
+    if (at_exit) {
+        if (pthread_rwlock_trywrlock(&archive_lock) != 0) return;
     } else {
-        binary_archive = [device newBinaryArchiveWithDescriptor:bd error:&err];
+        pthread_rwlock_wrlock(&archive_lock);
+    }
+    id<MTLBinaryArchive> full = archive_batch_count ? archive_batch : nil;
+    id<MTLBinaryArchive> next = full ? [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:nil] : nil;
+    if (next) {
+        archive_batch = next;
+        archive_batch_count = 0;
+        archive_lookup = [archive_lookup arrayByAddingObject:next];
+    }
+    pthread_rwlock_unlock(&archive_lock);
+    if (!next) return;
+    // `full` takes no more pipelines. Written under the read lock: lookups go on, only additions to the next batch
+    // wait for it.
+    u64 n = atomic_fetch_add(&archive_saves, 1);
+    NSString *name = [NSString stringWithFormat:@"pipelines-%llx-%d-%llu.metallib", (u64)time(NULL), (int)getpid(), n];
+    NSString *path = [archive_root stringByAppendingPathComponent:name];
+    NSString *tmp = [path stringByAppendingString:@".tmp"];
+    NSError *err = nil;
+    if (at_exit) {
+        if (pthread_rwlock_tryrdlock(&archive_lock) != 0) return;
+    } else {
+        pthread_rwlock_rdlock(&archive_lock);
+    }
+    BOOL ok = [full serializeToURL:[NSURL fileURLWithPath:tmp] error:&err];
+    pthread_rwlock_unlock(&archive_lock);
+    if (ok) {
+        rename(tmp.UTF8String, path.UTF8String);
+    } else {
+        unlink(tmp.UTF8String);
+        static _Atomic int said;
+        if (atomic_fetch_add(&said, 1) < 2)
+            fprintf(stderr, "winmac_metal: a pipeline archive was not written: %s\n", err.localizedDescription.UTF8String ?: "?");
     }
 }
 
-static void save_archive_now(void)
-{
-    if (!binary_archive || !archive_path) return;
-    u64 dirty = atomic_exchange(&archive_dirty_count, 0);
-    if (!dirty) return;
-    NSString *tmp = [NSString stringWithFormat:@"%@.tmp.%d", archive_path, (int)getpid()];
-    NSURL *tmp_url = [NSURL fileURLWithPath:tmp];
-    NSError *err = nil;
-    pthread_rwlock_wrlock(&archive_lock);
-    BOOL ok = [binary_archive serializeToURL:tmp_url error:&err];
-    pthread_rwlock_unlock(&archive_lock);
-    if (ok) {
-        rename(tmp.UTF8String, archive_path.UTF8String);
-    } else {
-        unlink(tmp.UTF8String);
-    }
-}
+static void save_archive_now(void) { save_archive(0); }
+static void save_archive_at_exit(void) { save_archive(1); }
 
 static void mark_archive_dirty(void)
 {
     u64 n = atomic_fetch_add(&archive_dirty_count, 1) + 1;
     if (!archive_save_queue) return;
-    if (n >= 128 && atomic_exchange(&archive_save_scheduled, 1) == 0) {
+    if (n >= ARCHIVE_BATCH && atomic_exchange(&archive_save_scheduled, 1) == 0) {
         dispatch_async(archive_save_queue, ^{
             save_archive_now();
             atomic_store(&archive_save_scheduled, 0);
         });
     } else if (atomic_exchange(&archive_save_scheduled, 1) == 0) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8LL * NSEC_PER_SEC), archive_save_queue, ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ARCHIVE_BATCH_SECONDS * NSEC_PER_SEC), archive_save_queue, ^{
             save_archive_now();
             atomic_store(&archive_save_scheduled, 0);
         });
@@ -541,7 +630,8 @@ static void make_resident(id<MTLAllocation> allocation)
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
-struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char name[64]; char err[128]; };
+// `cache`: the folder for the shader cache (a POSIX path; empty: none unless the environment names one).
+struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char name[64]; char err[128]; char cache[512]; };
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -574,7 +664,8 @@ static NTSTATUS init(void *p)
                 if (!detach_on()) [queue addResidencySet:residency];
                 if (keep_ms() > 1) { pthread_t th; if (!pthread_create(&th, NULL, keep_worker, NULL)) pthread_detach(th); }
             }
-            init_cache();
+            a->cache[sizeof a->cache - 1] = 0;
+            init_cache(a->cache);
         }
         if (!device || !queue || !event || !fence || !residency) {
             SAY(a->err, "no Metal device, queue, event or residency set");
@@ -953,6 +1044,15 @@ static NTSTATUS make_layer(void *p)
             }
             macdrv->on_main_thread(^{
                 layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+                // The title writes sRGB-encoded colour. A layer with no colour space (the default, and Wine's
+                // view sets none) is not colour matched, so a wide-gamut (Display P3) screen shows it
+                // over-saturated. `WINMAC_METAL_COLORSPACE=0` leaves the layer unmatched, as before.
+                const char *cs = getenv("WINMAC_METAL_COLORSPACE");
+                if (!(cs && strcmp(cs, "0") == 0)) {
+                    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                    layer.colorspace = srgb;
+                    CGColorSpaceRelease(srgb);
+                }
                 // `WINMAC_METAL_DISPLAY_SYNC=0` presents without waiting for the display's refresh,
                 // lifting the cap at the display rate (tearing possible). Default: on, as before.
                 const char *ds = getenv("WINMAC_METAL_DISPLAY_SYNC");
@@ -2412,6 +2512,21 @@ static NTSTATUS present(void *p)
                                 ipass.colorAttachments[0].loadAction = fit ? MTLLoadActionClear : MTLLoadActionDontCare;
                                 if (fit) ipass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
                                 MTLViewport iviewport = picture_viewport(itarget.width, itarget.height, fit);
+                                // The made frame goes through the spatial scaler as the real one does below
+                                // (WINMAC_METAL_PRESENT_FILTER=metalfx). Drawn nearest, every other frame was
+                                // scaled another way than the real ones.
+                                id<MTLTexture> iscaled = filter == 2
+                                    ? fx_prepare(out_c, itarget.pixelFormat, iviewport.width, iviewport.height) : nil;
+                                if (iscaled) {
+                                    id<MTLBlitCommandEncoder> iblit = [cb_interp blitCommandEncoder];
+                                    [iblit waitForFence:fence];
+                                    [iblit copyFromTexture:out_c toTexture:fx_in];
+                                    [iblit endEncoding];
+                                    fx_scaler.colorTexture = fx_in;
+                                    fx_scaler.outputTexture = fx_out;
+                                    fx_scaler.inputContentWidth = fx_iw; fx_scaler.inputContentHeight = fx_ih;
+                                    [fx_scaler encodeToCommandBuffer:cb_interp];
+                                }
                                 id<MTLRenderCommandEncoder> ienc = [cb_interp renderCommandEncoderWithDescriptor:ipass];
                                 if (fit) set_picture_viewport(ienc, iviewport);
                                 [ienc waitForFence:fence beforeStages:MTLRenderStageFragment];
@@ -2424,7 +2539,7 @@ static NTSTATUS present(void *p)
                                 } else {
                                     [ienc setRenderPipelineState:(filter == 1 && present_linear_pipeline) ? present_linear_pipeline : pipeline];
                                 }
-                                [ienc setFragmentTexture:out_c atIndex:0];
+                                [ienc setFragmentTexture:iscaled ?: out_c atIndex:0];
                                 [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                                 if (a->overlay && overlay_pipeline) {
                                     [ienc setRenderPipelineState:overlay_pipeline];
@@ -3198,7 +3313,7 @@ static int use_binary_archive(void)
 {
     static int on = -1;
     if (on < 0) on = !getenv("MTL_SHADER_VALIDATION");
-    return on && binary_archive != nil;
+    return on && archive_batch != nil;
 }
 
 // WINMAC_METAL_CONCURRENT_PIPES=<fnv,fnv,...> (the FNV-1a hashes `WINMAC_METAL_GPU_TIMES=1` logs for each
@@ -3245,8 +3360,8 @@ static NTSTATUS make_pipeline(void *p)
         if (use_binary_archive()) {
             MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
             cd.computeFunction = function;
-            cd.binaryArchives = @[binary_archive];
-            pthread_rwlock_rdlock(&archive_lock);
+                        pthread_rwlock_rdlock(&archive_lock);
+            cd.binaryArchives = archive_lookup;
             pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
             pthread_rwlock_unlock(&archive_lock);
             if (!pipeline) {
@@ -3255,7 +3370,7 @@ static NTSTATUS make_pipeline(void *p)
                 RETRY_COMPILE("compute", pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&error]);
                 if (pipeline) {
                     pthread_rwlock_wrlock(&archive_lock);
-                    [binary_archive addComputePipelineFunctionsWithDescriptor:cd error:nil];
+                    if ([archive_batch addComputePipelineFunctionsWithDescriptor:cd error:nil]) archive_batch_count++;
                     pthread_rwlock_unlock(&archive_lock);
                     mark_archive_dirty();
                 }
@@ -3400,8 +3515,8 @@ static NTSTATUS make_graphics(void *p)
                     d.vertexDescriptor = v;
                 }
                 if (use_binary_archive()) {
-                    d.binaryArchives = @[binary_archive];
-                    pthread_rwlock_rdlock(&archive_lock);
+                                        pthread_rwlock_rdlock(&archive_lock);
+                    d.binaryArchives = archive_lookup;
                     pipeline = [device newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
                     pthread_rwlock_unlock(&archive_lock);
                     if (!pipeline) {
@@ -3410,7 +3525,7 @@ static NTSTATUS make_graphics(void *p)
                         RETRY_COMPILE("render", pipeline = [device newRenderPipelineStateWithDescriptor:d error:&error]);
                         if (pipeline) {
                             pthread_rwlock_wrlock(&archive_lock);
-                            [binary_archive addRenderPipelineFunctionsWithDescriptor:d error:nil];
+                            if ([archive_batch addRenderPipelineFunctionsWithDescriptor:d error:nil]) archive_batch_count++;
                             pthread_rwlock_unlock(&archive_lock);
                             mark_archive_dirty();
                         }
@@ -3432,8 +3547,8 @@ static NTSTATUS make_graphics(void *p)
                 u64 threads = a->threads[0] * (a->threads[1] ? a->threads[1] : 1) * (a->threads[2] ? a->threads[2] : 1);
                 if (threads) d.maxTotalThreadsPerMeshThreadgroup = threads;
                 if (use_binary_archive()) {
-                    d.binaryArchives = @[binary_archive];
-                    pthread_rwlock_rdlock(&archive_lock);
+                                        pthread_rwlock_rdlock(&archive_lock);
+                    d.binaryArchives = archive_lookup;
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
                     pthread_rwlock_unlock(&archive_lock);
                     if (!pipeline) {
@@ -3442,7 +3557,7 @@ static NTSTATUS make_graphics(void *p)
                         RETRY_COMPILE("mesh", pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error]);
                         if (pipeline) {
                             pthread_rwlock_wrlock(&archive_lock);
-                            [binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:nil];
+                            if ([archive_batch addMeshRenderPipelineFunctionsWithDescriptor:d error:nil]) archive_batch_count++;
                             pthread_rwlock_unlock(&archive_lock);
                             mark_archive_dirty();
                         }
@@ -3468,8 +3583,8 @@ static NTSTATUS make_graphics(void *p)
                 d.rasterSampleCount = a->samples ? a->samples : 1;
                 d.alphaToCoverageEnabled = a->alpha_to_coverage != 0;
                 if (use_binary_archive()) {
-                    d.binaryArchives = @[binary_archive];
-                    pthread_rwlock_rdlock(&archive_lock);
+                                        pthread_rwlock_rdlock(&archive_lock);
+                    d.binaryArchives = archive_lookup;
                     pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
                     pthread_rwlock_unlock(&archive_lock);
                     if (!pipeline) {
@@ -3478,7 +3593,7 @@ static NTSTATUS make_graphics(void *p)
                         RETRY_COMPILE("mesh", pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error]);
                         if (pipeline) {
                             pthread_rwlock_wrlock(&archive_lock);
-                            [binary_archive addMeshRenderPipelineFunctionsWithDescriptor:d error:nil];
+                            if ([archive_batch addMeshRenderPipelineFunctionsWithDescriptor:d error:nil]) archive_batch_count++;
                             pthread_rwlock_unlock(&archive_lock);
                             mark_archive_dirty();
                         }
@@ -3610,6 +3725,8 @@ enum {
                          // in the copy, its vertices, the buffer unmapped title memory resolves to (0: none), then the
                          // geometry's 13 words as the build has them (rt_bottom): its triangles' positions into the copy
     K_DRAIN = 42,    // WINMAC_DRAIN_BEFORE: commit the command buffer here; 1: and wait until the GPU has run it
+    K_RESOLVE = 43,  // ResolveSubresource: multisample texture, slice, level, single-sample texture, slice, level
+    K_CLEAR_RECT = 44, // target, first slice, level, slices, type (0 float, 1 unsigned, 2 signed), x|y, w|h, v0|v1, v2|v3
  // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
 };
 
@@ -4062,6 +4179,60 @@ static id<MTLComputePipelineState> clear_uav_pipeline(u64 mode)
         }
     });
     return mode < 11 ? made[mode] : nil;
+}
+
+// K_CLEAR_RECT: ClearRenderTargetView of a rectangle of a target no compute clear can write (made without
+// shader write, or of a format shaders cannot write, sRGB among them). One triangle over the scissor
+// rectangle writes the colour: as floats, or as the integers the caller converted them to.
+static const char *CLEAR_RECT_SOURCE =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct ClearRectOut { float4 position [[position]]; };\n"
+    "vertex ClearRectOut clear_rect_v(uint i [[vertex_id]]) {\n"
+    "    ClearRectOut o;\n"
+    "    o.position = float4(float((i << 1) & 2u) * 2.0 - 1.0, float(i & 2u) * 2.0 - 1.0, 0.0, 1.0);\n"
+    "    return o;\n"
+    "}\n"
+    "fragment float4 clear_rect_f(constant float4 &c [[buffer(0)]]) { return c; }\n"
+    "fragment uint4 clear_rect_u(constant uint4 &c [[buffer(0)]]) { return c; }\n"
+    "fragment int4 clear_rect_i(constant int4 &c [[buffer(0)]]) { return c; }\n";
+
+// The pipeline that clears a rectangle of a target of `format` with `samples` samples; nil (said once for
+// each) where Metal makes none. Kept for the run: a title clears rectangles of few kinds of target.
+static id<MTLRenderPipelineState> clear_rect_pipeline(MTLPixelFormat format, NSUInteger samples, u64 type)
+{
+    enum { CAP = 32 };
+    static struct { MTLPixelFormat format; NSUInteger samples; u64 type; __strong id<MTLRenderPipelineState> state; } made[CAP];
+    static int used;
+    static id<MTLLibrary> library;
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    if (type > 2) return nil;
+    id<MTLRenderPipelineState> state = nil;
+    os_unfair_lock_lock(&lock);
+    int i = 0;
+    while (i < used && !(made[i].format == format && made[i].samples == samples && made[i].type == type)) i++;
+    if (i < used) {
+        state = made[i].state;
+    } else if (used < CAP) {
+        NSError *e = nil;
+        if (!library) library = [device newLibraryWithSource:[NSString stringWithUTF8String:CLEAR_RECT_SOURCE] options:nil error:&e];
+        if (library) {
+            static NSString *names[3] = { @"clear_rect_f", @"clear_rect_u", @"clear_rect_i" };
+            MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+            d.vertexFunction = [library newFunctionWithName:@"clear_rect_v"];
+            d.fragmentFunction = [library newFunctionWithName:names[type]];
+            d.colorAttachments[0].pixelFormat = format;
+            d.rasterSampleCount = samples ? samples : 1;
+            state = [device newRenderPipelineStateWithDescriptor:d error:&e];
+        }
+        if (!state)
+            fprintf(stderr, "winmac_metal: no pipeline to clear a rectangle of format %lu, %lu samples, type %llu: %s\n",
+                    (unsigned long)format, (unsigned long)samples, type, e.localizedDescription.UTF8String ?: "?");
+        made[used].format = format; made[used].samples = samples; made[used].type = type; made[used].state = state;
+        used++;
+    }
+    os_unfair_lock_unlock(&lock);
+    return state;
 }
 
 // Compute kernels for GPU-side indirect RECTANGLE_LIST vertex expansion (3 corners -> 6 triangle vertices).
@@ -6529,6 +6700,68 @@ static NTSTATUS submit(void *p)
                            sourceSize:MTLSizeMake(o[6], o[7], o[8]) toTexture:OBJ(o[9]) destinationSlice:o[10]
                      destinationLevel:o[11] destinationOrigin:MTLOriginMake(o[12], o[13], o[14])];
                 break;
+            case K_RESOLVE: {
+                // An empty render pass that loads the multisample texture and resolves it into the single-sample
+                // one, keeping the multisample texels for later passes. Colour formats only (the caller checks).
+                if (len != 7 || !o[0] || !o[3]) { ok = 0; break; }
+                __unsafe_unretained id<MTLTexture> ms = OBJ(o[0]), one = OBJ(o[3]);
+                if (ms.sampleCount < 2 || one.sampleCount != 1 || ms.pixelFormat != one.pixelFormat) { ok = 0; break; }
+                END_COMPUTE END_BLIT END_RENDER
+                MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+                __unsafe_unretained MTLRenderPassColorAttachmentDescriptor *ra = pass.colorAttachments[0];
+                ra.texture = ms;
+                ra.slice = o[1];
+                ra.level = o[2];
+                ra.loadAction = MTLLoadActionLoad;
+                ra.storeAction = MTLStoreActionStoreAndMultisampleResolve;
+                ra.resolveTexture = one;
+                ra.resolveSlice = o[4];
+                ra.resolveLevel = o[5];
+                render = [commands renderCommandEncoderWithDescriptor:pass];
+                ENC_LABEL(render, 'R')
+                if (!render) { ok = 0; break; }
+                RESET_RENDER_CACHE();
+                [render waitForFence:fence beforeStages:ALL_RENDER];
+                END_RENDER
+                break;
+            }
+            case K_CLEAR_RECT: {
+                // A pass on each slice that loads it and draws the colour over the scissor rectangle; the
+                // texels outside the rectangle stay.
+                if (len != 10 || !o[0] || o[4] > 2) { ok = 0; break; }
+                __unsafe_unretained id<MTLTexture> ct = OBJ(o[0]);
+                if (o[2] >= ct.mipmapLevelCount) { ok = 0; break; }
+                u64 cw = MAX(ct.width >> o[2], 1), ch = MAX(ct.height >> o[2], 1);
+                u64 cx = o[5] & 0xffffffff, cy = o[5] >> 32, rw = o[6] & 0xffffffff, rh = o[6] >> 32;
+                if (cx >= cw || cy >= ch || !rw || !rh) break;
+                if (rw > cw - cx) rw = cw - cx;
+                if (rh > ch - cy) rh = ch - cy;
+                id<MTLRenderPipelineState> cp = clear_rect_pipeline(ct.pixelFormat, ct.sampleCount, o[4]);
+                if (!cp) break;
+                uint32_t cv[4] = { (uint32_t)o[7], (uint32_t)(o[7] >> 32), (uint32_t)o[8], (uint32_t)(o[8] >> 32) };
+                END_COMPUTE END_BLIT END_RENDER
+                for (u64 cs = 0; cs < (o[3] ? o[3] : 1); cs++) {
+                    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+                    __unsafe_unretained MTLRenderPassColorAttachmentDescriptor *ra = pass.colorAttachments[0];
+                    ra.texture = ct;
+                    ra.level = o[2];
+                    if (ct.textureType == MTLTextureType3D) ra.depthPlane = o[1] + cs;
+                    else ra.slice = o[1] + cs;
+                    ra.loadAction = MTLLoadActionLoad;
+                    ra.storeAction = MTLStoreActionStore;
+                    render = [commands renderCommandEncoderWithDescriptor:pass];
+                    ENC_LABEL(render, 'R')
+                    if (!render) { ok = 0; break; }
+                    RESET_RENDER_CACHE();
+                    [render waitForFence:fence beforeStages:ALL_RENDER];
+                    [render setRenderPipelineState:cp];
+                    [render setScissorRect:(MTLScissorRect){ cx, cy, rw, rh }];
+                    [render setFragmentBytes:cv length:sizeof(cv) atIndex:0];
+                    [render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                    END_RENDER
+                }
+                break;
+            }
             case K_DOWNLOAD:
                 if (profile_cpu) atomic_fetch_add(&cmd_download, 1);
                 if (len != 14) { ok = 0; break; }

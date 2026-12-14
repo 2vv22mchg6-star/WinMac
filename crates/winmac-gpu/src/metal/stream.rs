@@ -85,6 +85,11 @@ pub(crate) enum Kind {
     /// `WINMAC_DRAIN_BEFORE`: the command buffer is committed here; with 1, the encoding thread
     /// waits until the GPU has run it ([`Stream::drain`]).
     Drain = 42,
+    /// `ResolveSubresource`: a multisample texture's slice into a single-sample texture's
+    /// level and slice ([`Stream::resolve`]).
+    Resolve = 43,
+    /// `ClearRenderTargetView` of a rectangle, drawn ([`Stream::clear_rect`]).
+    ClearRect = 44,
 }
 
 /// The pass of [`Stream::rt_decode`].
@@ -598,6 +603,34 @@ impl Stream {
     /// Commits the command buffer here ([`Kind::Drain`]); `wait`: and waits for the GPU to run it.
     pub(crate) fn drain(&mut self, wait: bool) {
         self.push(Kind::Drain, &[u64::from(wait)]);
+    }
+
+    /// Resolves multisample texture `from` (texture, level, slice) into single-sample `to`
+    /// (texture, level, slice) of the same colour pixel format.
+    pub(crate) fn resolve(&mut self, from: (Handle, u32, u32), to: (Handle, u32, u32)) {
+        let w = |v: u32| u64::from(v);
+        self.push(Kind::Resolve, &[from.0, w(from.2), w(from.1), to.0, w(to.2), w(to.1)]);
+    }
+
+    /// Clears rectangle `rect` (x, y, width, height) of `place` (level, first slice, slices) of render
+    /// target `target` to `values` by drawing them, for a target no compute clear can write. `kind`: 0
+    /// `values` are float bits, 1 unsigned, 2 signed, as the target's format is. Outside a render pass.
+    pub(crate) fn clear_rect(&mut self, target: Handle, place: (u32, u32, u32), kind: u64, rect: [u32; 4], values: [u32; 4]) {
+        let pair = |a: u32, b: u32| u64::from(a) | u64::from(b) << 32;
+        self.push(
+            Kind::ClearRect,
+            &[
+                target,
+                u64::from(place.1),
+                u64::from(place.0),
+                u64::from(place.2),
+                kind,
+                pair(rect[0], rect[1]),
+                pair(rect[2], rect[3]),
+                pair(values[0], values[1]),
+                pair(values[2], values[3]),
+            ],
+        );
     }
 
     /// One stage's root arguments (at buffer 2) and heaps (at 0 and 1).
