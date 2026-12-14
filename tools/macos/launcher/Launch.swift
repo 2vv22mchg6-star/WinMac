@@ -10,6 +10,7 @@ struct Option: Identifiable {
         case "WINMAC_CONSOLE": "Series S (default)"
         case "WINMAC_METAL_ASPECT_16_9": "Fit 16:9 (default)"
         case "WINMAC_UPSCALER_MODE": "Balanced (58%)"
+        case "WINMAC_FIDELITYFX_METALFX": "FSR 4 Lite (default)"
         case "WINMAC_OUTPUT": "Game default"
         case "RAYS": "Automatic"
         case "WINMAC_PREWARM": "Automatic (default)"
@@ -36,9 +37,14 @@ let quick = [
 let renderQuality = Option("UPSCALER_MODE", "Render quality",
     "quality:Quality|" + (59...66).map { "\($0)%" }.joined(separator: "|"),
     "Balanced (58%) is the default. Quality uses the game’s original render size.")
+// The "fsr4-" values are the launcher's own: the game gets the temporal path with WINMAC_FSR4 and WINMAC_FSR4_MODE
+// (tools/macos/fsr4). Unset is FSR 4 Lite. Where the optional FSR 4 bridge is not installed, MetalFX temporal upscales.
+let upscaler = Option("FIDELITYFX_METALFX", "Upscaler",
+    "fsr4-lite-pixfix:FSR 4 Lite + pixel fix|fsr4-full:FSR 4.1.1 full model|fsr4-full-exact:FSR 4.1.1 full, exact math|fsr4-full-lossy:FSR 4.1.1 full, lossy|temporal:MetalFX temporal|spatial:MetalFX spatial|bilinear:Bilinear|0:Game",
+    "FSR 4 needs its optional bridge (sh tools/macos/fsr4/install.sh) and 1920 × 1080 output, and runs without frame generation. Without the bridge, MetalFX temporal upscales. The full models cost more GPU time than Lite.")
 let display = [
     renderQuality,
-    Option("FIDELITYFX_METALFX", "Upscaler", "temporal:MetalFX temporal|spatial:MetalFX spatial|bilinear:Bilinear|0:Game"),
+    upscaler,
     Option("METALFX_FG", "Frame generation", "1:On|0:Off", "Requires macOS 26 and MetalFX temporal."),
     Option("METALFX_FG_CLEAN", "Motion clean-up"),
     Option("METAL_ASPECT_16_9", "Aspect ratio", "0:Stretch to fill", "Fit keeps the picture in proportion with black bars where needed. Stretch fills the window or fullscreen display."),
@@ -107,6 +113,12 @@ struct Settings: Codable {
 
     var hardwareRays: Bool { values["RAYS"] == "1" }
 
+    /// The FSR 4 model asked for (a `WINMAC_FSR4_MODE`), or nil for another upscaler. Unset is FSR 4 Lite.
+    var fsrMode: String? {
+        let choice = values[upscaler.id] ?? "fsr4-lite"
+        return choice.hasPrefix("fsr4-") ? String(choice.dropFirst(5)) : nil
+    }
+
     var lightingHint: String {
         switch values["RAYS"] {
         case "0": "Usually fastest overall. Even fill lighting without ray tracing."
@@ -132,7 +144,7 @@ struct Settings: Codable {
         default: break
         }
         if !ProcessInfo.processInfo.isOperatingSystemAtLeast(.init(majorVersion: 26, minorVersion: 0, patchVersion: 0))
-            || (values["WINMAC_FIDELITYFX_METALFX"] ?? "temporal") != "temporal" {
+            || values[upscaler.id] != "temporal" {
             options.removeAll { $0.id.hasPrefix("WINMAC_METALFX_FG") }
         }
         if values["WINMAC_METALFX_FG"] == "0" { options.removeAll { $0.id == "WINMAC_METALFX_FG_CLEAN" } }
@@ -146,6 +158,15 @@ struct Settings: Codable {
         if !folder.isEmpty { result["WINMAC_GAME_DIR"] = "Z:" + folder.replacingOccurrences(of: "/", with: "\\") }
         if keepLog { result["WINMAC_METAL_HITCH_MS"] = "100" }
         result.merge(extra.filter { $0.key == "WINEMSYNC" || Self.validCustomKey($0.key) }) { _, new in new }
+        // FSR 4 takes MetalFX temporal's place on the same inputs. Frame generation is left to repro-native.sh: off
+        // with the FSR 4 bridge (not tested together), its usual default where that bridge is not installed.
+        if let mode = fsrMode {
+            result[upscaler.id] = "temporal"
+            result["WINMAC_FSR4"] = "412"
+            result["WINMAC_FSR4_MODE"] = mode
+            result.removeValue(forKey: "WINMAC_METALFX_FG")
+            result.removeValue(forKey: "WINMAC_METALFX_FG_CLEAN")
+        }
         result["WINMAC_GPU"] = "metal"
         if hardwareRays {
             result["RAYS_PLUS"] = "1"

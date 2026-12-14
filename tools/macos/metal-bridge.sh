@@ -21,7 +21,18 @@ mkdir -p "$out/x86_64-unix" "$out/x86_64-windows"
 so="$out/x86_64-unix/winmac_metal.so"
 dll="$out/x86_64-windows/winmac_metal.dll"
 
-/usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
+# The optional native FSR 4 adapter (WINMAC_BUILD_FSR4=1, tools/macos/fsr4) targets macOS 26. The standard build
+# does not require that SDK, a model or the C++ runtime.
+set -- -mmacosx-version-min=15.0
+if [ "${WINMAC_BUILD_FSR4:-0}" = 1 ]; then
+    fsr_src="$(cd "$(dirname "$0")" && pwd)/fsr4"
+    fsr_dir="$out/fsr4"
+    mkdir -p "$fsr_dir"
+    sh "$fsr_src/build.sh" "${WINMAC_FSR4_ROOT:-$HOME/Library/Application Support/fsr4-native-macos}" "$fsr_dir/winmac_fsr4.o"
+    set -- -mmacosx-version-min=26.0 -DWINMAC_HAVE_FSR4=1 -I"$fsr_dir" -x none "$fsr_dir/winmac_fsr4.o" -lc++
+fi
+
+/usr/bin/clang -arch x86_64 "$@" -O2 -g -fobjc-arc -fvisibility=hidden \
     -iquote "$(dirname "$0")/../metal/frame-replay" \
     -iquote "$(dirname "$0")/../metal/bridge" \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.so -o "$so" \
@@ -39,6 +50,9 @@ dll="$out/x86_64-windows/winmac_metal.dll"
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
+#ifdef WINMAC_HAVE_FSR4
+#include "winmac_fsr4.h"
+#endif
 #if __has_include(<MetalFX/MTLFXFrameInterpolator.h>)
 #define WINMAC_HAVE_MFX_FG 1
 #else
@@ -78,6 +92,23 @@ static id<MTLSharedEvent> event;
 static id<MTLFence> fence;
 // WINMAC_METALFX_FG: MetalFX frame interpolation is on and this Mac has it.
 static int mfx_fg_enabled;
+#ifdef WINMAC_HAVE_FSR4
+// mac: WINMAC_FSR4=1 or 412 (in a bridge built with WINMAC_BUILD_FSR4=1): FSR 4.1.2 INT8 Lite upscales in MetalFX
+// temporal's place, from the same color, depth, motion and jitter (tools/macos/fsr4/README.md). Runtime opt-in is
+// separate from build support. A frame the adapter refuses goes to MetalFX temporal as before.
+static _Atomic int fsr4_failed;
+static _Atomic u64 fsr4_presents, fsr4_encoded;
+static int fsr4_requested(void)
+{
+    static dispatch_once_t once;
+    static int wanted;
+    dispatch_once(&once, ^{
+        const char *e = getenv("WINMAC_FSR4");
+        wanted = e && (!strcmp(e, "1") || !strcmp(e, "412"));
+    });
+    return wanted;
+}
+#endif
 static id<MTLResidencySet> residency;
 static os_unfair_lock residency_lock = OS_UNFAIR_LOCK_INIT;
 static int residency_dirty;
@@ -2680,6 +2711,11 @@ static NTSTATUS present(void *p)
         }
         id<MTLTexture> plane = pipeline ? present_src : nil;
         id<MTLTexture> scaled = (filter == 2 && plane) ? fx_prepare(plane, target.pixelFormat, viewport.width, viewport.height) : nil;
+#ifdef WINMAC_HAVE_FSR4
+        // Counts presents: an upscale that does not follow the last one by one present starts FSR 4's history again.
+        if (fsr4_requested() && atomic_fetch_add(&fsr4_presents, 1) == 1799 && !atomic_load(&fsr4_encoded))
+            fprintf(stderr, "winmac_metal: FSR 4 requested but no neural frame encoded in 1800 presents; check the temporal input path\n");
+#endif
         if (scaled) {
             id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
             [blit waitForFence:fence];
@@ -6387,7 +6423,12 @@ static NTSTATUS submit(void *p)
                             && ((motion_tex.usage & mfx_temporal.motionTextureUsage) == mfx_temporal.motionTextureUsage)
                             && (!use_reactive || (reactive_tex.usage & req_reactive) == req_reactive);
                         if (!cb_retain) cb_retain = [NSMutableArray new];
-                        id<MTLTexture> out_tex = usage_ok ? ensure_mfx_out(out_w, out_h, mfx_temporal.outputTextureUsage, cb_retain) : nil;
+                        MTLTextureUsage out_usage = mfx_temporal.outputTextureUsage;
+#ifdef WINMAC_HAVE_FSR4
+                        int try_fsr4 = fsr4_requested() && !atomic_load(&fsr4_failed);
+                        if (try_fsr4) out_usage |= MTLTextureUsageShaderWrite;
+#endif
+                        id<MTLTexture> out_tex = usage_ok ? ensure_mfx_out(out_w, out_h, out_usage, cb_retain) : nil;
                         if (out_tex) {
                             id<MTLTexture> exp_r16 = nil;
                             if (!auto_exp) {
@@ -6433,15 +6474,34 @@ static NTSTATUS submit(void *p)
                             // internal resources, ANE handoff, and completion handler are isolated
                             // from the title's unretained multi-pass command buffers.
                             id<MTLCommandBuffer> mfx_cb = [queue commandBuffer];
-                            [mfx_temporal encodeToCommandBuffer:mfx_cb];
+                            int encoded_fsr4 = 0;
+#ifdef WINMAC_HAVE_FSR4
+                            static u64 previous;
+                            static int previous_fsr4;
+                            u64 current = atomic_load(&fsr4_presents);
+                            if (try_fsr4) {
+                                if (!previous_fsr4 || current != previous + 1) winmac_fsr4_invalidate();
+                                encoded_fsr4 = winmac_fsr4_encode(mfx_cb, mfx_temporal, uflags);
+                                if (encoded_fsr4 && atomic_fetch_add(&fsr4_encoded, 1) == 0)
+                                    fprintf(stderr, "winmac_metal: first FSR 4 frame encoded %ux%u -> %ux%u\n", in_w, in_h, out_w, out_h);
+                            }
+                            // Back on MetalFX after FSR 4 frames: its history is from before them.
+                            if (!encoded_fsr4 && previous_fsr4) mfx_temporal.reset = YES;
+                            previous_fsr4 = encoded_fsr4;
+                            previous = current;
+#endif
+                            if (!encoded_fsr4) [mfx_temporal encodeToCommandBuffer:mfx_cb];
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                 atomic_fetch_sub(&cb_inflight, 1);
                                 if (done.status == MTLCommandBufferStatusError) {
+#ifdef WINMAC_HAVE_FSR4
+                                    if (encoded_fsr4) atomic_store(&fsr4_failed, 1);
+#endif
                                     if (error_word) atomic_fetch_add(error_word, 1);
                                     static _Atomic u64 mfx_err_said;
                                     if (atomic_fetch_add(&mfx_err_said, 1) < 8) {
-                                        say_memory("a MetalFX temporal GPU error");
-                                        fprintf(stderr, "winmac_metal: MetalFX temporal command buffer failed: code %ld, %s\n",
+                                        say_memory(encoded_fsr4 ? "an FSR 4 GPU error" : "a MetalFX temporal GPU error");
+                                        fprintf(stderr, "winmac_metal: %s command buffer failed: code %ld, %s\n", encoded_fsr4 ? "FSR 4" : "MetalFX temporal",
                                                 (long)done.error.code, done.error.localizedDescription.UTF8String ?: "?");
                                     }
                                 } else if (gpu_word && done.status == MTLCommandBufferStatusCompleted

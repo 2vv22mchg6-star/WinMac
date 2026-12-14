@@ -7,6 +7,29 @@ set -u
 [ -n "${1:-}" ] || { echo "usage: $0 <the game's executable> [winmac arguments]" >&2; exit 2; }
 exe="$1"; shift
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
+# WINMAC_FSR4=1 (or 412): FSR 4.1.2 INT8 Lite upscales in MetalFX temporal's place (tools/macos/fsr4/README.md). It
+# needs the optional bridge in target/metal-fsr4 and its runtime folder, which sh tools/macos/fsr4/install.sh makes.
+# WINMAC_FSR4_MODE picks the model (lite, lite-pixfix, full, full-exact, full-lossy). An explicit BRIDGE_DIR or
+# WINMAC_METAL_DLL still wins.
+case "${WINMAC_FSR4:-0}" in
+    1|412)
+        if [ -z "${BRIDGE_DIR:-}" ] && [ -z "${WINMAC_METAL_DLL:-}" ]; then
+            fsr_dll="$REPO/target/metal-fsr4/x86_64-windows/winmac_metal.dll"
+            if [ -s "$fsr_dll" ] && { [ "$REPO/tools/macos/metal-bridge.sh" -nt "$fsr_dll" ] ||
+                                      [ "$REPO/tools/macos/fsr4/build.sh" -nt "$fsr_dll" ]; }; then
+                # A bridge older than the program reads the wrong fields (docs/tuning.md, "When something is wrong").
+                echo "repro-native: the FSR 4 bridge is older than its source (sh tools/macos/fsr4/install.sh builds it again); MetalFX temporal upscales" >&2
+            elif [ -s "$REPO/target/metal-fsr4/x86_64-unix/winmac_metal.so" ] && [ -s "$fsr_dll" ]; then
+                BRIDGE_DIR=metal-fsr4
+                # Frame generation is not tested with FSR 4: off unless asked for.
+                export WINMAC_METALFX_FG="${WINMAC_METALFX_FG:-0}"
+            else
+                echo "repro-native: FSR 4 is not installed (sh tools/macos/fsr4/install.sh); MetalFX temporal upscales" >&2
+            fi
+        fi
+        export WINMAC_FSR4_ROOT="${WINMAC_FSR4_ROOT:-$HOME/Library/Application Support/fsr4-native-macos}"
+        ;;
+esac
 BRIDGE_DIR="${BRIDGE_DIR:-metal}"                       # a folder under target/ made by tools/macos/metal-bridge.sh
 d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
 d WINMAC_GPU metal

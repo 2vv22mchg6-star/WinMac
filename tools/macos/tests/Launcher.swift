@@ -142,6 +142,31 @@ struct LauncherTests {
             let explicit = try run(settings.process(root: repo))
             precondition(explicit == override + "\n")
         }
+        // FSR 4 is the launcher's own choice and its default: the game gets the temporal path and the FSR 4 switches.
+        // The launcher's frame generation setting is not passed on: repro-native.sh decides by the bridge it finds,
+        // and this checkout has no FSR 4 bridge, so the play script's own default (on) holds.
+        try """
+        #!/bin/bash
+        printf '%s\\n' "$WINMAC_FIDELITYFX_METALFX" "$WINMAC_FSR4" "$WINMAC_FSR4_MODE" "$WINMAC_METALFX_FG"
+        """.write(to: stub, atomically: false, encoding: .utf8)
+        settings = Settings(exe: exe.path, folder: temp.path)
+        settings.values["WINMAC_METALFX_FG"] = "0"
+        precondition(settings.active.allSatisfy { !$0.id.hasPrefix("WINMAC_METALFX_FG") })
+        let fsrDefault = try run(settings.process(root: repo))
+        precondition(fsrDefault == "temporal\n412\nlite\n1\n")
+        settings.values[upscaler.id] = "fsr4-full-lossy"
+        settings = try JSONDecoder().decode(Settings.self, from: JSONEncoder().encode(settings))
+        precondition(!settings.command.contains("fsr4-"))
+        let fsrLossy = try run(settings.process(root: repo))
+        precondition(fsrLossy == "temporal\n412\nfull-lossy\n1\n")
+        for choice in upscaler.choices.map(\.0) where choice.hasPrefix("fsr4-") {
+            settings.values[upscaler.id] = choice
+            precondition(["lite-pixfix", "full", "full-exact", "full-lossy"].contains(settings.environment["WINMAC_FSR4_MODE"]!))
+        }
+        settings.values[upscaler.id] = "temporal"
+        precondition(settings.environment["WINMAC_FSR4"] == nil)
+        precondition(settings.environment["WINMAC_METALFX_FG"] == "0")
+        precondition(settings.active.contains { $0.id == "WINMAC_METALFX_FG" })
         print("Launcher tests passed with \(hashes.count) hardware replacements")
     }
 }
