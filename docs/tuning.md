@@ -121,6 +121,17 @@ For experiments, `WINMAC_UPSCALER_MODE` also accepts whole percentages from `58%
 
 ### Output size (`WINMAC_OUTPUT`)
 
+For an experimental way to reduce a stall at the first temporal upscale, set
+`WINMAC_METALFX_PREWARM=1120x624,1920x1080` with `WINMAC_FIDELITYFX_METALFX=temporal`
+for Balanced at 1080p. For Quality at 1080p, use `1280x720,1920x1080`.
+Use the input and output sizes from the previous `MetalFX temporal scaler created` line.
+This hint leaves the render size alone. The first present starts background creation for
+the usual fixed-size RGBA16Float, Depth32Float_Stencil8 and RG16Float inputs with no extra flags.
+Only an exact match ready at first use prints `reusing prewarmed MetalFX temporal scaler`.
+Otherwise the bridge creates the scaler on demand. Unset the hint (the default) if the
+extra work during startup slows the menu. Compare the first temporal frame and earlier
+menu frames with `WINMAC_METAL_HITCH_MS=1` on repeated warm-cache starts.
+
 `WINMAC_OUTPUT=<width>x<height>` makes the title's output that size, one of its display modes; on the Series S profile at most 1920x1080 (its back buffers hold no more). At 1280×720 output, Balanced renders at 736×416 on the supported build. It is the way to run `RAYS=compute` faster:
 
 ```bash
