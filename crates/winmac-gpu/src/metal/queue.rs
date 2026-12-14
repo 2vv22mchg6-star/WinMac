@@ -258,7 +258,8 @@ fn note_present_on_submit(frame: u64) {
 /// Enqueues a present onto the async Metal submit worker so `PresentX` never
 /// stalls the title's render thread waiting for command-buffer encoding or
 /// drawable acquisition; runs synchronously only when attaching or refitting
-/// the window layer (`macdrv->on_main_thread`) and caps async presents at 1.
+/// the window layer (`macdrv->on_main_thread`). `WINMAC_METAL_PRESENT_DEPTH`
+/// presents may be in flight at once (1 unless set).
 pub(crate) fn present(
     frame: u64,
     size: Option<(u32, u32)>,
@@ -279,13 +280,33 @@ pub(crate) fn present(
         return;
     }
     {
+        let depth = present_depth();
         let mut pending = PENDING_PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
-        while *pending >= 1 {
+        while *pending >= depth {
             pending = PRESENT_CV.wait(pending).unwrap_or_else(|e| e.into_inner());
         }
         *pending += 1;
     }
     enqueue_submit(SubmitJob::Present { frame, size, texture, overlay });
+}
+
+/// Presents the title may have in flight at once (`WINMAC_METAL_PRESENT_DEPTH`,
+/// 1 unless set, capped at 3). At 1 the render thread waits for the previous
+/// present before it records the next frame, so its encode cannot overlap the
+/// GPU; at 2 the submit worker encodes frame n+1 while the GPU runs frame n.
+fn present_depth() -> u64 {
+    static DEPTH: OnceLock<u64> = OnceLock::new();
+    *DEPTH.get_or_init(|| {
+        let depth = std::env::var("WINMAC_METAL_PRESENT_DEPTH")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(1)
+            .clamp(1, 3);
+        if depth != 1 {
+            tracing::info!(depth, "WINMAC_METAL_PRESENT_DEPTH: presents in flight");
+        }
+        depth
+    })
 }
 
 /// Diagnostic (`WINMAC_METAL_SYNC=1`, off by default): each submission
