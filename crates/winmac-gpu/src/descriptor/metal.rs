@@ -34,6 +34,8 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
 use super::{VIEW_TAG, View, view_at};
+
+mod batches;
 use crate::metal::pages::{self, Ours, Table};
 use crate::metal::{Handle, SamplerArgs};
 use crate::object::This;
