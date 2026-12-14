@@ -134,7 +134,6 @@ static dispatch_queue_t archive_save_queue;
 static u64 archive_generation; // protected by archive_lock
 static _Atomic u64 archive_hits, archive_added, archive_failed, archive_saved;
 static int gpu_family;
-static int fence_depth_copies;
 static id<MTLBuffer> ambient_cells, ambient_points;
 static id<MTLBuffer> ambient_depth;
 static id<MTLComputePipelineState> cached_gather, cached_raise;
@@ -708,9 +707,6 @@ static NTSTATUS init(void *p)
                 if (keep_ms() > 1) { pthread_t th; if (!pthread_create(&th, NULL, keep_worker, NULL)) pthread_detach(th); }
             }
             a->cache[sizeof a->cache - 1] = 0;
-            const char *depth_fence = getenv("WINMAC_METAL_DEPTH_FENCE");
-            fence_depth_copies = depth_fence && !strcmp(depth_fence, "1");
-            if (fence_depth_copies) fprintf(stderr, "winmac_metal: fencing depth copies before subsequent work\n");
             init_cache(a->cache);
         }
         if (!device || !queue || !event || !fence || !residency) {
@@ -5698,8 +5694,9 @@ static NTSTATUS submit(void *p)
         struct rt_write_run rt_run = {0};
         const int rt_overlap = rt_overlap_on();
         int enc_is_decode = 0;
+        MTLCommandBufferDescriptor *cd = nil;
         if (error_encoders()) {
-            MTLCommandBufferDescriptor *cd = [MTLCommandBufferDescriptor new];
+            cd = [MTLCommandBufferDescriptor new];
             cd.retainedReferences = NO;
             cd.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
             commands = [queue commandBufferWithDescriptor:cd];
@@ -5742,7 +5739,6 @@ static NTSTATUS submit(void *p)
         u64 cur_raster[7] = {0}, cur_blend[2] = {0}, cur_sref[2] = {0};
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
         const int profile_cpu = ct_on();
-        int depth_pending = 0;
         int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0;
         int compute_conc = 0, want_conc = 0;
         // Serial compute encoders match D3DMetal (`[commands computeCommandEncoder]`)
@@ -5793,7 +5789,7 @@ static NTSTATUS submit(void *p)
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
 #define RESET_RENDER_CACHE() do { if (reuse_args) { has_info = object_scratch = false; memset(vertex_slots, 0, sizeof vertex_slots); } \
     cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; } while (0)
-#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; depth_pending = 0; rt_run.buffer = 0; enc_is_decode = 0; compute_dirty = 0; compute_conc = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; RESET_COMPUTE_CACHE(); }
+#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; rt_run.buffer = 0; enc_is_decode = 0; compute_dirty = 0; compute_conc = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; }
 #define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
 #define COMPUTE if (compute && compute_conc != want_conc) { END_COMPUTE } \
@@ -5810,7 +5806,7 @@ static NTSTATUS submit(void *p)
                 gt_cur = NULL; \
                 compute = [commands computeCommandEncoderWithDispatchType:(serial_compute == 1 && !want_conc) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
             } \
-            ENC_LABEL(compute, 'C') \
+            ENC_NOTED(compute, 'C') \
             [compute waitForFence:fence]; }
 #define BLIT if (!blit) { END_COMPUTE END_RENDER \
             blit = [commands blitCommandEncoder]; if (profile_cpu) atomic_fetch_add(&enc_blit, 1); \
@@ -5864,16 +5860,19 @@ static NTSTATUS submit(void *p)
             if (residency_dirty) { [residency commit]; if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; } \
             os_unfair_lock_unlock(&residency_lock); \
             id<MTLCommandBuffer> _pre_cb = commands; \
+            /* The completion block captures the old dictionary. Never mutate it after commit. */ \
+            NSDictionary *pre_notes = enc_notes; \
+            if (enc_notes) { enc_notes = [NSMutableDictionary new]; enc_note = nil; } \
             [_pre_cb addCompletedHandler:^(id<MTLCommandBuffer> done) { \
                 atomic_fetch_sub(&cb_inflight, 1); atomic_store(&cb_last_done_ns, now_ns()); \
-                if (done.status == MTLCommandBufferStatusError && error_word) { atomic_fetch_add(error_word, 1); report_error(done, 0, nil); } \
+                if (done.status == MTLCommandBufferStatusError && error_word) { atomic_fetch_add(error_word, 1); report_error(done, 0, pre_notes); } \
                 if (gpu_word && done.status == MTLCommandBufferStatusCompleted \
                     && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) \
                     atomic_fetch_add(gpu_word, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9)); \
             }]; \
             atomic_fetch_add(&cb_inflight, 1); atomic_store(&cb_last_commit_ns, now_ns()); \
             commit_timed(_pre_cb); \
-            commands = [queue commandBufferWithUnretainedReferences]; \
+            commands = cd ? [queue commandBufferWithDescriptor:cd] : [queue commandBufferWithUnretainedReferences]; \
         } while (0)
         // Indirect commands + TLAB arguments: pre-size pooled scratch and TLAB
         // shared buffers in one pass so dispatches/draws use `setBufferOffset:`
@@ -6016,10 +6015,6 @@ static NTSTATUS submit(void *p)
                 && (kind == K_DRAW || kind == K_DRAW_INDEXED || kind == K_DRAW_MESH || kind == K_DRAW_GEOMETRY))
                 gt_cur->calls++;
             if (kind != K_RT_DECODE && kind != K_RT_POSITIONS) rt_run.buffer = 0;
-            // Consecutive depth copies can share an encoder. End that encoder
-            // before unrelated work so its fence covers the copies, including
-            // when the next dispatch reads the twin through a bindless table.
-            if (depth_pending && kind != K_SYNC_DEPTH) { END_COMPUTE }
             switch (kind) {
             case K_INDIRECT: {
                 if (len != 17) { ok = 0; break; }
@@ -6127,7 +6122,11 @@ static NTSTATUS submit(void *p)
                         if (profile_cpu) atomic_fetch_add(&bar_auto, 1);
                         compute_dirty = 0;
                     }
-                    if (cur_cpipe != o[8]) { [compute setComputePipelineState:OBJ(o[8])]; cur_cpipe = o[8]; }
+                    if (cur_cpipe != o[8]) {
+                        if (enc_notes && enc_note.length < 512) [enc_note appendFormat:@" indirect=%#llx@%llu", o[8], at];
+                        [compute setComputePipelineState:OBJ(o[8])];
+                        cur_cpipe = o[8];
+                    }
                     if (o[9] && cur_ch0 != o[9]) { [compute setBuffer:OBJ(o[9]) offset:0 atIndex:0]; cur_ch0 = o[9]; }
                     if (o[10] && cur_ch1 != o[10]) { [compute setBuffer:OBJ(o[10]) offset:0 atIndex:1]; cur_ch1 = o[10]; }
                     bind_compute_args(compute, (const void *)(uintptr_t)o[11], o[12], tlab, tlab_ptr,
@@ -6232,7 +6231,11 @@ static NTSTATUS submit(void *p)
                         gt_cur->pipes = 1; gt_cur->last_pipe = o[0];
                     } else if (gt_cur->last_pipe != o[0]) { gt_cur->pipes++; gt_cur->last_pipe = o[0]; }
                 }
-                if (cur_cpipe != o[0]) { [compute setComputePipelineState:OBJ(o[0])]; cur_cpipe = o[0]; }
+                if (cur_cpipe != o[0]) {
+                    if (enc_notes && enc_note.length < 512) [enc_note appendFormat:@" direct=%#llx@%llu", o[0], at];
+                    [compute setComputePipelineState:OBJ(o[0])];
+                    cur_cpipe = o[0];
+                }
                 if (o[1] && cur_ch0 != o[1]) { [compute setBuffer:OBJ(o[1]) offset:0 atIndex:0]; cur_ch0 = o[1]; }
                 if (o[2] && cur_ch1 != o[2]) { [compute setBuffer:OBJ(o[2]) offset:0 atIndex:1]; cur_ch1 = o[2]; }
                 bind_compute_args(compute, (const void *)(uintptr_t)o[3], o[4], tlab, tlab_ptr,
@@ -7267,7 +7270,7 @@ static NTSTATUS submit(void *p)
                     if (!sp) break;
                     COMPUTE
                     if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
-                    depth_pending = fence_depth_copies;
+                    if (enc_notes && enc_note.length < 512) [enc_note appendFormat:@" depth=%llu@%llu", mode, at];
                     [compute setComputePipelineState:sp];
                     cur_cpipe = 0;
                     [compute setTexture:OBJ(o[1]) atIndex:0];

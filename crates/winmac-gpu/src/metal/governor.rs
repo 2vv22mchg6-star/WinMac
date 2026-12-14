@@ -18,7 +18,8 @@
 //! - the textures no heap slot shows go, the longest unused first, until
 //!   what was let go covers the excess (`super::texture::evict_unused`,
 //!   which otherwise waits for 256 MiB of them or 3 GiB of textures), and
-//!   the pass runs every [`EVICT_EVERY`] frames instead of every 15. Their
+//!   the pass runs every [`EVICT_EVERY`] frames. After an empty scan it waits
+//!   for the regular 15-frame pass unless texture growth requests one. Their
 //!   room in the texture heaps is what the next textures take, so the heaps
 //!   do not grow for them;
 //! - the render targets `WINMAC_METAL_TARGET_EVICT` already lets go are
@@ -150,6 +151,18 @@ static SYSTEM: AtomicU64 = AtomicU64::new(0);
 static USED: AtomicU64 = AtomicU64::new(0);
 /// The bytes of the textures made since the last look ([`growing`]).
 static GROWN: AtomicU64 = AtomicU64::new(0);
+// A residency set excludes some allocations. Never treat the gap as free
+// memory. Instead, avoid extra scans after an empty candidate list.
+static NO_COLD_TEXTURES: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn scanned(empty: bool) {
+    NO_COLD_TEXTURES.store(empty, Relaxed);
+}
+
+fn needs_pass(frame: u64, over: bool, asked: bool, empty: bool) -> bool {
+    frame.is_multiple_of(EVICT_EVERY) && (asked || (over && (!empty || frame.is_multiple_of(15))))
+}
+
 /// A texture made since the last look took the use past the target.
 static ASKED_PASS: AtomicBool = AtomicBool::new(false);
 
@@ -253,7 +266,7 @@ pub(crate) fn look(frame: u64) -> bool {
         *said = Said { at: Some(Instant::now()), pruned: memory.pruned, peak: f.used };
     }
     drop(said);
-    let pass = (over || ASKED_PASS.load(Relaxed)) && frame.is_multiple_of(EVICT_EVERY);
+    let pass = needs_pass(frame, over, ASKED_PASS.load(Relaxed), NO_COLD_TEXTURES.load(Relaxed));
     if pass {
         ASKED_PASS.store(false, Relaxed);
         add(PASSES, 1);
@@ -336,6 +349,16 @@ pub(crate) fn reset_refusal() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_scans_back_off_until_growth_or_regular_sweep() {
+        assert!(needs_pass(5, true, false, false));
+        assert!(!needs_pass(10, true, false, true));
+        assert!(needs_pass(15, true, false, true));
+        assert!(needs_pass(10, true, true, true));
+        assert!(!needs_pass(11, true, true, false));
+        assert!(!needs_pass(15, false, false, false));
+    }
 
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;
