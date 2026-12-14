@@ -123,10 +123,13 @@ struct LauncherTests {
         echo "$WINMAC_UPSCALER_MODE"
         """.write(to: stub, atomically: false, encoding: .utf8)
         settings = Settings(exe: exe.path, folder: temp.path)
-        let launch = settings.process(root: repo)
-        launch.environment?.removeValue(forKey: renderQuality.id)
-        let mode = try run(launch)
-        precondition(mode == "balanced\n")
+        let cases: [(String?, String)] = [(nil, "balanced"), ("", "balanced"), ("quality", "quality"), ("62%", "62%")]
+        for (inherited, expected) in cases {
+            let launch = settings.process(root: repo)
+            launch.environment?[renderQuality.id] = inherited
+            let mode = try run(launch)
+            precondition(mode == expected + "\n")
+        }
         for override in ["quality", "60%"] {
             settings.values[renderQuality.id] = override
             let explicit = try run(settings.process(root: repo))

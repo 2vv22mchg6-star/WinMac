@@ -85,6 +85,7 @@ STUB
 check balanced
 for rays in 0 compute 1 hybrid; do
     check balanced RAYS="$rays"
+    check balanced RAYS="$rays" WINMAC_UPSCALER_MODE=
     check quality RAYS="$rays" WINMAC_UPSCALER_MODE=quality
     check 62% RAYS="$rays" WINMAC_UPSCALER_MODE=62%
 done

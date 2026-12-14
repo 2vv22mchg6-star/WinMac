@@ -16,8 +16,8 @@ d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
 # (wineserver -k) first.
 d WINEMSYNC 1
 # The render scale is independent of lighting and the final output size.
-# Leave explicit quality or percentage overrides intact.
-d WINMAC_UPSCALER_MODE balanced
+# An empty launcher value also means Balanced (58%). Keep explicit overrides.
+export WINMAC_UPSCALER_MODE="${WINMAC_UPSCALER_MODE:-balanced}"
 # Read the native Metal lighting mode before applying the stand-in defaults.
 # RAYS=0 selects the stand-ins even with local tracing shaders installed.
 # RAYS=1 selects the bundled tracing sources in shaders/replace/rt.
