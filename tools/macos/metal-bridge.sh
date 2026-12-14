@@ -2327,19 +2327,42 @@ static void set_picture_viewport(id<MTLRenderCommandEncoder> encoder, MTLViewpor
 }
 
 #include "frame-capture.h"
+#include "compute-capture.h"
+
+static u64 capture_frame_number(const char *name)
+{
+    const char *value = getenv(name);
+    if (!value || !*value || value[strspn(value, "0123456789")]) return 0;
+    u64 parsed = strtoull(value, NULL, 10);
+    return parsed <= UINT32_MAX ? parsed : 0;
+}
 
 static BOOL replay_request(unsigned long long frame)
 {
     static unsigned long long wanted;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        const char *value = getenv("WINMAC_FRAME_AT");
-        if (value && *value && !value[strspn(value, "0123456789")]) {
-            unsigned long long parsed = strtoull(value, NULL, 10);
-            if (parsed <= UINT32_MAX) wanted = parsed;
-        }
+        wanted = capture_frame_number("WINMAC_FRAME_AT");
     });
     return wanted && frame == wanted;
+}
+
+static _Atomic u64 motion_window;
+
+static u64 motion_request(id<MTLTexture> depthTexture, id<MTLTexture> motionTexture)
+{
+    static dispatch_once_t once;
+    static u64 wanted;
+    static BOOL taken;
+    dispatch_once(&once, ^{ wanted = capture_frame_number("WINMAC_COMPUTE_AT"); });
+    if (!wanted || taken || atomic_load(&motion_window) != wanted) return 0;
+    MTLPixelFormat depth = depthTexture.pixelFormat, motion = motionTexture.pixelFormat;
+    if (depth != MTLPixelFormatR32Float && depth != MTLPixelFormatDepth32Float &&
+        depth != MTLPixelFormatDepth32Float_Stencil8) return 0;
+    if (motion != MTLPixelFormatRG16Float && motion != MTLPixelFormatRG32Float &&
+        motion != MTLPixelFormatRGBA16Float) return 0;
+    taken = YES;
+    return wanted;
 }
 
 // `pipes_left` and `pipes_done`: the PE side's pipeline queue, for the counter's pipeline rows.
@@ -2351,6 +2374,7 @@ static NTSTATUS present(void *p)
         if (tl_phead && nowt - tl_pres[(tl_phead - 1) % 32] > 0.045 && nowt - tl_slow_at > 6.0 && nowt - tl_last_dump > 2.0) { tl_slow = 1; tl_slow_at = nowt; }
         tl_pres[tl_phead++ % 32] = nowt; os_unfair_lock_unlock(&tl_lock); }
     struct present_args *a = p;
+    atomic_store(&motion_window, a->frame + 1);
     atomic_store_explicit(&hud_pipes_left, a->pipes_left, memory_order_relaxed);
     atomic_store_explicit(&hud_pipes_done, a->pipes_done, memory_order_relaxed);
     @autoreleasepool {
@@ -6407,6 +6431,17 @@ static NTSTATUS submit(void *p)
                                     (uflags & 0x8ull) != 0 ? 1u : 0u,
                                     fg_clean() ? (env_preserve_motion ? 2u : 1u) : 0u,
                                 };
+                                NSDictionary *motionCapture = nil;
+                                u64 frame = motion_request(depth_tex, motion_tex);
+                                if (frame) {
+                                    const char *folder = getenv("WINMAC_FRAME_DIR");
+                                    NSString *path = folder && *folder ? [NSString stringWithFormat:@"%s/frame-%llu-motion.wmf2", folder, frame] : nil;
+                                    END_COMPUTE END_BLIT END_RENDER
+                                    motionCapture = v2Begin(path, frame, depth_is_r32f ? v2Motion : v2MotionDepth,
+                                        [NSData dataWithBytes:&sa length:sizeof(sa)],
+                                        @{@"depth":depth_tex, @"motion":motion_tex}, commands, fence, NO);
+                                    if (!motionCapture) fprintf(stderr, "V2 motion capture unavailable: check destination and input textures\n");
+                                }
                                 COMPUTE
                                 if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                                 [compute setComputePipelineState:spso];
@@ -6419,6 +6454,13 @@ static NTSTATUS submit(void *p)
                                 [compute dispatchThreadgroups:MTLSizeMake((sw + 15) / 16, (sh + 15) / 16, 1)
                                         threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
                                 compute_dirty = 1;
+                                if (motionCapture) {
+                                    END_COMPUTE
+                                    if (!v2End(motionCapture, @{@"outDepth":snap_d, @"outMotion":snap_m}, commands, fence, NO)) {
+                                        [cb_retain addObject:motionCapture];
+                                        fprintf(stderr, "V2 motion output readback unavailable\n");
+                                    }
+                                }
                                 fg_snap_w = sw;
                                 fg_snap_h = sh;
                                 fg_snap_mv_sx = smv_sx;
