@@ -787,6 +787,18 @@ pub(crate) fn host_shader_with(
     }
     let translate =
         |c: &[u8]| winmac_shader::emit::translate_with(c, options).map_err(|e| e.to_string());
+    // Diagnostic (`WINMAC_HALVES_REPORT=<16-digit hashes>`, comma list, or `all`): these
+    // programs are translated again, past the cache, and the log says how their wave64 halves
+    // were handled.
+    if let Ok(list) = std::env::var("WINMAC_HALVES_REPORT") {
+        let hash = blake3::hash(container).to_hex()[..16].to_owned();
+        if list == "all" || list.split(',').any(|h| h.trim() == hash) {
+            let made = translate(container);
+            let report = winmac_shader::emit::last_halves_report();
+            tracing::info!(hash = %hash, ok = made.is_ok(), report = ?report, "halves report");
+            return (made, false);
+        }
+    }
     let build = translation_build(options);
     // A program `WINMAC_SHADER_REPLACE` names: its translation under a key of its own, with its
     // replacement's bytes in it (`crate::shader_replace::cache_key`); unset, the key is as before.
