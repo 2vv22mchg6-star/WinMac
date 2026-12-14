@@ -150,6 +150,13 @@ struct LauncherTests {
         """.write(to: stub, atomically: false, encoding: .utf8)
         settings = Settings(exe: exe.path, folder: temp.path)
         settings.values["WINMAC_METALFX_FG"] = "0"
+        // Before macOS 26 there is no frame generation: its setting is neither shown nor passed on.
+        Settings.frameGeneration = false
+        precondition(settings.active.allSatisfy { !$0.id.hasPrefix("WINMAC_METALFX_FG") })
+        precondition(settings.environment["WINMAC_METALFX_FG"] == nil)
+        let fsrOlder = try run(settings.process(root: repo))
+        precondition(fsrOlder.hasPrefix("temporal\n412\nlite\n"))
+        Settings.frameGeneration = true
         precondition(settings.active.contains { $0.id == "WINMAC_METALFX_FG" })
         let fsrDefault = try run(settings.process(root: repo))
         precondition(fsrDefault == "temporal\n412\nlite\n0\n")

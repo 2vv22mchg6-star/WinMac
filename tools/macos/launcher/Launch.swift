@@ -153,6 +153,10 @@ struct Settings: Codable {
                         "WINMAC_RAY_SKIP", "WINMAC_AMBIENT", "WINMAC_ALPHA_LIGHT"] : []
     }
 
+    /// MetalFX frame generation needs macOS 26. A variable so that the launcher test covers both cases on any Mac.
+    static var frameGeneration = ProcessInfo.processInfo.isOperatingSystemAtLeast(
+        .init(majorVersion: 26, minorVersion: 0, patchVersion: 0))
+
     var active: [Option] {
         var options = quick + display + world + inputOptions + memoryOptions
         switch values["RAYS"] {
@@ -160,7 +164,7 @@ struct Settings: Codable {
         case "hybrid": options += hybrid
         default: break
         }
-        if !ProcessInfo.processInfo.isOperatingSystemAtLeast(.init(majorVersion: 26, minorVersion: 0, patchVersion: 0))
+        if !Self.frameGeneration
             || (fsrMode == nil && values[upscaler.id] != "temporal") {
             options.removeAll { $0.id.hasPrefix("WINMAC_METALFX_FG") }
         }
