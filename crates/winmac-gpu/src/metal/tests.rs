@@ -1219,6 +1219,27 @@ fn wait_for_word(at: u64, value: u64) {
 }
 
 #[test]
+fn queued_recording_keeps_its_fill_and_copy_until_completion() {
+    let Some(metal) = bridge("queued_recording_keeps_its_fill_and_copy_until_completion") else { return };
+    let memory = Memory::new(1 << 20);
+    let completion = Memory::new(1 << 16);
+    let done = completion.at as u64;
+    let buffer = metal.wrap(memory.at, memory.len).expect("wrap");
+    let mut segment = held_segment(Vec::new(), done, 1);
+    let stream = &mut std::sync::Arc::get_mut(&mut segment).unwrap().stream;
+    for block in 0..16 {
+        stream.fill(buffer.handle, block * 256, 256, 0x5a);
+    }
+    stream.barrier();
+    stream.copy((buffer.handle, 0), (buffer.handle, 65536), 4096);
+    stream.sealed();
+    queue::hold(memory.at as usize, segment);
+    wait_for_word(done, 1);
+    assert!(memory.bytes()[65536..69632].iter().all(|&byte| byte == 0x5a));
+    metal.release(buffer.handle);
+}
+
+#[test]
 fn a_cpu_signal_runs_work_held_behind_its_fence_at_once() {
     use crate::object::{HRESULT, S_OK, This, slot};
     let Some(_m) = bridge("a_cpu_signal_runs_work_held_behind_its_fence_at_once") else { return };
