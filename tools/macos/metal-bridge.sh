@@ -1119,18 +1119,15 @@ static NTSTATUS make_layer(void *p)
 // nearest texel centre for each drawable pixel (composite.rs's rule), plus
 // an optional live FPS HUD pill (disable with WINMAC_METAL_FPS_OVERLAY=0).
 static id<MTLRenderPipelineState> present_pipeline, present_linear_pipeline, overlay_pipeline, fps_hud_pipeline, panel_pipeline;
-// The counter's rows: 0 the frame rate and time,
-// 1 the Mac's CPU and the program's memory, 2 and 3 the pipeline queue while pipelines are being made, with a bar under
-// them. 32 glyphs a row; a glyph's top bit marks it dim (labels, units), the next one marks it on a chip of its own
-// (WinMac's: frame generation making frames).
+// Rows 0-2 show frame timing, CPU and RAM, then Metal memory. Rows 3-4 show pipeline progress.
+// Each row holds 32 glyphs. The top bit dims a glyph and the next marks the frame generation chip.
 struct fps_hud_uniform {
     float rect[4];
     float inv_target[4];
     float color[4];
-    uint32_t count0, fps_chars, count1, count2;
-    uint32_t count3, bar_on;
+    uint32_t count[5], fps_chars;
     float bar_frac, bar_w;
-    uint8_t chars[128];
+    uint8_t chars[160];
 };
 static id<MTLRenderPipelineState> fg_guard_pipeline;
 static NSString *const PRESENT_SOURCE = @
@@ -1177,12 +1174,11 @@ static NSString *const PRESENT_SOURCE = @
     "    float4 rect;\n"
     "    float4 inv_target;\n"
     "    float4 color;\n"
-    "    uint count0, fps_chars, count1, count2;\n"
-    "    uint count3, bar_on;\n"
+    "    uint count[5], fps_chars;\n"
     "    float bar_frac, bar_w;\n"
-    "    uchar chars[128];\n"
+    "    uchar chars[160];\n"
     "};\n"
-    "constant uchar kHudGlyphs[44][7] = {\n"
+    "constant uchar kHudGlyphs[46][7] = {\n"
     "    {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E},\n" // 0
     "    {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E},\n" // 1
     "    {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F},\n" // 2
@@ -1227,6 +1223,8 @@ static NSString *const PRESENT_SOURCE = @
     "    {0x06,0x09,0x08,0x1C,0x08,0x08,0x08},\n" // 41: f
     "    {0x00,0x0C,0x0C,0x00,0x0C,0x0C,0x00},\n" // 42: :
     "    {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F},\n" // 43: E
+    "    {0x10,0x10,0x10,0x10,0x10,0x10,0x1F},\n" // 44: L
+    "    {0x01,0x01,0x02,0x04,0x08,0x10,0x10},\n" // 45: /
     "};\n"
     // The glyph cell at `gp` (glyph pixels from the text's corner): its row (10 glyph pixels apart), its index in the
     // row and its raw code, with `ry` the cell's line (-1 to 8: a chip reaches a pixel above and below the glyph).
@@ -1235,8 +1233,8 @@ static NSString *const PRESENT_SOURCE = @
     "    uint yy = uint(gp.y + 1);\n"
     "    uint row = yy / 10u;\n"
     "    int ry = int(yy % 10u) - 1;\n"
-    "    if (row > 3u) return false;\n"
-    "    uint cnt = row == 0u ? h.count0 : row == 1u ? h.count1 : row == 2u ? h.count2 : h.count3;\n"
+    "    if (row > 4u) return false;\n"
+    "    uint cnt = h.count[row];\n"
     "    uint ci = uint(gp.x) / 6u;\n"
     "    if (ci >= cnt) return false;\n"
     "    row_out = row; ci_out = ci; ry_out = ry;\n"
@@ -1246,7 +1244,7 @@ static NSString *const PRESENT_SOURCE = @
     "static inline bool hud_lit(int2 gp, int ry, uchar raw) {\n"
     "    uint gx = uint(gp.x) % 6u;\n"
     "    uchar g = raw & 0x3Fu;\n"
-    "    if (ry < 0 || ry >= 7 || gx >= 5u || g >= 44u) return false;\n"
+    "    if (ry < 0 || ry >= 7 || gx >= 5u || g >= 46u) return false;\n"
     "    return ((kHudGlyphs[g][ry] >> (4u - gx)) & 1u) != 0u;\n"
     "}\n"
     "vertex V fps_hud_vertex(uint id [[vertex_id]], constant FpsHud &h [[buffer(0)]]) {\n"
@@ -1277,13 +1275,13 @@ static NSString *const PRESENT_SOURCE = @
     "        if (hud_lit(gp, ry, raw)) {\n"
     "            bool dim = (raw & 0x80u) != 0u;\n"
     "            float3 fg = (row == 0u && ci < h.fps_chars) ? h.color.rgb\n"
-    "                      : (row >= 2u) ? float3(1.00, 0.80, 0.30) : float3(0.93, 0.95, 0.98);\n"
-    "            if (dim) fg = (row >= 2u) ? float3(0.72, 0.62, 0.42) : float3(0.52, 0.57, 0.65);\n"
+    "                      : (row >= 3u) ? float3(1.00, 0.80, 0.30) : float3(0.93, 0.95, 0.98);\n"
+    "            if (dim) fg = (row >= 3u) ? float3(0.72, 0.62, 0.42) : float3(0.52, 0.57, 0.65);\n"
     "            return float4(fg, 0.98 * edge_a);\n"
     "        }\n"
     "    }\n"
     // The pipeline queue's progress: a thin bar under the last row.
-    "    if (h.bar_on != 0u && gp.y >= 39 && gp.y < 41 && gp.x >= 0 && float(gp.x) < h.bar_w) {\n"
+    "    if (h.count[3] != 0u && gp.y >= 49 && gp.y < 51 && gp.x >= 0 && float(gp.x) < h.bar_w) {\n"
     "        bool full = float(gp.x) < h.bar_w * h.bar_frac;\n"
     "        return full ? float4(1.00, 0.80, 0.30, 0.95 * edge_a) : float4(1.0, 1.0, 1.0, 0.14 * edge_a);\n"
     "    }\n"
@@ -1352,6 +1350,8 @@ static uint8_t hud_char_code(char ch)
     case 'f': return 41;
     case ':': return 42;
     case 'E': return 43;
+    case 'L': return 44;
+    case '/': return 45;
     default:  return 11;
     }
 }
@@ -1368,6 +1368,17 @@ static void fg_note_shown(void)
 // The pipeline queue as the PE side last told it (each present): pipelines queued and not made yet, and made so far.
 static _Atomic u64 hud_pipes_left, hud_pipes_done;
 
+// WINMAC_METAL_GOVERNOR=1: the target the layer aims to keep the device's allocated size under, in bytes, as the
+// caller last gave it (entry 20); 0: none. Above it empty heaps are given back at once, as above the budget.
+static _Atomic u64 governor_target;
+static double budget_gb(void);
+
+static void hud_gib(char out[16], double gib)
+{
+    double rounded = round(gib * 10.0) / 10.0;
+    snprintf(out, 16, rounded == floor(rounded) ? "%.0fG" : "%.1fG", rounded);
+}
+
 // The counter of a real frame. `fg_armed`: frame generation is on and this Mac has it (whether or not it made frames).
 static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float target_h, int fg_armed)
 {
@@ -1376,6 +1387,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     static double disp_fps = -1.0, disp_ms = -1.0, disp_shown = -1.0;
     static u64 last_update = 0;
     static double disp_cpu = -1.0, disp_ram_gb = -1.0;
+    static char metal[48];
     static u64 last_sys_update = 0;
     static int have_cpu = 0;
     static u64 prev_active = 0, prev_total = 0;
@@ -1408,9 +1420,19 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     }
 
     // The Mac's CPU (all cores, from the host's tick counts) and the program's memory (its physical footprint, the
-    // figure Activity Monitor shows, Metal's buffers and textures in it), twice a second: two kernel calls.
+    // figure Activity Monitor shows, Metal's buffers and textures in it), twice a second.
     if (last_sys_update == 0 || now - last_sys_update >= 500000000ull) {
         last_sys_update = now;
+        // Match over_budget(), falling back to Metal's recommended working set.
+        double limit = budget_gb();
+        double target = atomic_load(&governor_target) / 1073741824.0;
+        if (target > 0 && (limit <= 0 || target < limit)) limit = target;
+        if (limit <= 0) limit = device.recommendedMaxWorkingSetSize / 1073741824.0;
+        char mtl_used[16], mtl_limit[16];
+        hud_gib(mtl_used, device.currentAllocatedSize / 1073741824.0);
+        hud_gib(mtl_limit, limit);
+        snprintf(metal, sizeof(metal), "\x01MTL\x01 %s/%s", mtl_used, mtl_limit);
+
         host_cpu_load_info_data_t cpu;
         mach_msg_type_number_t ccnt = HOST_CPU_LOAD_INFO_COUNT;
         if (host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, (host_info_t)&cpu, &ccnt) == KERN_SUCCESS) {
@@ -1516,27 +1538,22 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     }
 
     memset(hud, 0, sizeof(*hud));
-    const char *rows[4] = { row0, row1, row2, row3 };
-    uint32_t lens[4] = { 0, 0, 0, 0 };
-    for (int r = 0; r < 4; r++) {
+    const char *rows[5] = { row0, row1, metal, row2, row3 };
+    uint32_t max_len = 1;
+    for (int r = 0; r < 5; r++) {
         int dim = 0, chip = 0;
-        for (const char *c = rows[r]; *c && lens[r] < 32; c++) {
+        for (const char *c = rows[r]; *c && hud->count[r] < 32; c++) {
             if (*c == '\x01') { dim = !dim; continue; }
             if (*c == '\x02') { chip = !chip; continue; }
             uint8_t g = hud_char_code(*c);
             if (chip) g |= 0x40;
             else if (dim || *c == '|') g |= 0x80;
-            hud->chars[32u * (uint32_t)r + lens[r]++] = g;
+            hud->chars[32u * (uint32_t)r + hud->count[r]++] = g;
         }
+        if (hud->count[r] > max_len) max_len = hud->count[r];
     }
-    hud->count0 = lens[0];
     hud->fps_chars = (uint32_t)fps_len;
-    hud->count1 = lens[1];
-    hud->count2 = lens[2];
-    hud->count3 = lens[3];
 
-    uint32_t max_len = 1;
-    for (int r = 0; r < 4; r++) if (lens[r] > max_len) max_len = lens[r];
     // Drawable pixels a glyph pixel: 2 (small; 4 suits a Retina window, 3 a 1080p one).
     // WINMAC_METAL_HUD_SCALE=1 to 6 sets it.
     static float sc_env = -1.0f;
@@ -1547,12 +1564,11 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     }
     float sc =sc_env > 0.0f ? sc_env : 2.0f;
     float text_w = (float)(max_len * 6u - 1u);
-    hud->bar_on = lens[2] > 0 ? 1u : 0u;
     hud->bar_frac = bar_frac;
     hud->bar_w = text_w;
-    // Padding 5 x 3 glyph pixels; rows 10 apart; the bar ends at 41.
+    // Padding 5 x 3 glyph pixels; rows 10 apart; the bar ends at 51.
     float box_w = (text_w + 10.0f) * sc;
-    float box_h = ((lens[2] > 0 ? 41.0f : 17.0f) + 6.0f) * sc;
+    float box_h = ((hud->count[3] ? 51.0f : 27.0f) + 6.0f) * sc;
     float margin = 6.0f * sc;
     hud->rect[0] = margin;
     hud->rect[1] = margin;
@@ -7758,9 +7774,6 @@ static double budget_gb(void)
     if (v < 0) { const char *e = getenv("WINMAC_METAL_BUDGET_GB"); v = e ? atof(e) : 0; }
     return v;
 }
-// WINMAC_METAL_GOVERNOR=1: the target the layer aims to keep the device's allocated size under, in bytes, as the
-// caller last gave it (entry 20); 0: none. Above it empty heaps are given back at once, as above the budget.
-static _Atomic u64 governor_target;
 static int over_budget(void)
 {
     double b = budget_gb();
