@@ -18,7 +18,7 @@ struct WinMacApp: App {
 
 enum Page: String, CaseIterable {
     case play = "Play", graphics = "Graphics", controls = "Controls", performance = "Performance"
-    case system = "System", session = "Session", advanced = "Advanced", support = "Support"
+    case system = "System", session = "Session", advanced = "Advanced", support = "Help"
     var icon: String {
         switch self {
         case .play: "play.fill"
@@ -28,7 +28,7 @@ enum Page: String, CaseIterable {
         case .system: "macwindow"
         case .session: "text.alignleft"
         case .advanced: "slider.horizontal.3"
-        case .support: "heart"
+        case .support: "questionmark.circle"
         }
     }
 }
@@ -64,6 +64,32 @@ struct Launcher: View {
                             .background(item == page ? mint.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 10))
                     }.buttonStyle(.plain).foregroundStyle(item == page ? mint : .white.opacity(0.78))
                 }
+                // Links, not pages: the website, then Support with its two ways to give attached under it.
+                Link(destination: URL(string: "https://sahib.win")!) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "globe").frame(width: 22)
+                        Text("Website")
+                        Spacer()
+                        Image(systemName: "arrow.up.right").font(.caption)
+                    }.padding(12).contentShape(Rectangle())
+                }.buttonStyle(.plain).foregroundStyle(.white.opacity(0.78))
+                Divider().padding(.vertical, 8)
+                HStack(spacing: 10) {
+                    Image(systemName: "heart.fill").foregroundStyle(.red).frame(width: 22)
+                    Text("Support").bold()
+                }.padding(.horizontal, 12).padding(.bottom, 4)
+                VStack(spacing: 6) {
+                    Link(destination: URL(string: "https://ko-fi.com/sahib453")!) {
+                        Label("Ko-fi", systemImage: "cup.and.saucer.fill").font(.headline).foregroundStyle(.white)
+                            .frame(maxWidth: .infinity).frame(height: 44)
+                            .background(.red, in: RoundedRectangle(cornerRadius: 10))
+                    }.buttonStyle(.plain).help("Support WinMac on Ko-fi")
+                    Link(destination: URL(string: "https://github.com/sponsors/sahib453")!) {
+                        Label("GitHub Sponsors", systemImage: "heart").font(.callout)
+                            .frame(maxWidth: .infinity).frame(height: 32)
+                            .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                    }.buttonStyle(.plain).foregroundStyle(.white.opacity(0.85)).help("Sponsor the project on GitHub")
+                }.padding(.leading, 12)
                 Divider().padding(.vertical, 12)
                 HStack {
                     Label(s.status, systemImage: "circle.fill").foregroundStyle(s.running ? mint : .secondary)
@@ -304,17 +330,6 @@ struct Launcher: View {
 
     var support: some View {
         Group {
-            Panel {
-                Label("Support WinMac", systemImage: "heart.fill").font(.title2.bold()).foregroundStyle(mint)
-                Text("If WinMac helps you play on your Mac, you can support Sahib’s work on the launcher and compatibility layer.")
-                Link(destination: URL(string: "https://ko-fi.com/sahib453")!) {
-                    Label("Support on Ko-fi", systemImage: "cup.and.saucer.fill")
-                }.buttonStyle(Primary())
-                Divider()
-                Link(destination: URL(string: "https://github.com/sahib453/WinMac")!) {
-                    Label("WinMac on GitHub · Sponsor the project ↗", systemImage: "chevron.left.forwardslash.chevron.right")
-                }
-            }
             heading("First start")
             Panel { Text(shaderAdvice).lineSpacing(3).fixedSize(horizontal: false, vertical: true) }
             heading("Troubleshooting")
