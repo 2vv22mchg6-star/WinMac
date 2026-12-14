@@ -15,6 +15,8 @@
 //! shortcut: textures are kept for the run; a change the sampled checksum
 //! misses (untracked memory) is not uploaded.
 
+mod assist;
+
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -1441,7 +1443,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
             })
             .collect();
         order.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-        let mut buckets: Vec<Vec<&DirtyWork>> = (0..workers).map(|_| Vec::new()).collect();
+        let mut buckets: Vec<Vec<usize>> = (0..workers).map(|_| Vec::new()).collect();
         let mut loads = vec![0u64; workers];
         for (idx, weight) in order {
             let best = loads
@@ -1449,20 +1451,26 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
                 .enumerate()
                 .min_by_key(|&(_, &l)| l)
                 .map_or(0, |(b, _)| b);
-            buckets[best].push(&work[idx]);
+            buckets[best].push(idx);
             loads[best] = loads[best].saturating_add(weight);
         }
-        let results: Vec<(Vec<UploadCmd>, Option<Staging>)> = buckets
-            .into_par_iter()
-            .map(|slice| {
-                let mut cmds = Vec::new();
-                let mut batch = StagingBatch::default();
-                for dw in slice {
-                    dw.tex.detile_dirty(dw, &mut cmds, &mut batch);
-                }
-                (cmds, batch.finish())
-            })
-            .collect();
+        let encode = |jobs: &[DirtyWork], bucket: &[usize]| {
+            let mut cmds = Vec::new();
+            let mut batch = StagingBatch::default();
+            for &position in bucket {
+                let job = &jobs[position];
+                job.tex.detile_dirty(job, &mut cmds, &mut batch);
+            }
+            (cmds, batch.finish())
+        };
+        let retained;
+        let results = if let Some(pool) = assist::pool() {
+            retained = Arc::new(work);
+            let jobs = retained.clone();
+            pool.run(workers, move |index| encode(&jobs, &buckets[index]))
+        } else {
+            buckets.into_par_iter().map(|bucket| encode(&work, &bucket)).collect()
+        };
         let mut stagings = Vec::new();
         for (cmds, staging) in results {
             for c in cmds {
