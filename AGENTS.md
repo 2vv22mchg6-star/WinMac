@@ -108,6 +108,13 @@ To quit: the game's own menu, or close the window. If it hangs:
   You can also edit that file before a start; `docs/tuning.md` lists every key.
 - Any `WINMAC_*` variable put in front of a launcher wins over the launcher's default and over `settings.ini`.
 - Crashes are noted in `.../winmac/data/<title id>/crashes.log`; a `play-logged.sh` log has the rest.
+- Sound that stutters or crackles: run with `WINMAC_AUDIO_DIAG=1` and a kept log, then read it with the table in
+  `docs/macos.md` ("Reading a stuttering run"). `mixer_hz` under 187 is the mixer held back; `ran dry` lines that keep
+  coming are the output buffer, for which `WINMAC_AUDIO_CUSHION_MS=20` is the switch to try (it adds 20 ms of latency).
+- Frame generation that is on and shows no doubled rate: the log has one line starting
+  `winmac_metal: frame generation makes no frame:` with the cause.
+- After an update that adds or changes a Wine patch (`tools/macos/patches`), run `./setup.sh` again: it rebuilds only
+  the changed parts of Wine (a few minutes).
 
 ## If you change the code
 

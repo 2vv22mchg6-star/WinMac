@@ -158,6 +158,27 @@ CrossOver's `winecoreaudio.drv` opens each playback stream on the output device 
 
 The title's sound reaches macOS's screen recorder (`screencapture -v -A` and ScreenCaptureKit, in a whole-display capture and in a capture of the title's app alone) when **Include System Audio** is ticked in the Options menu of Cmd+Shift+5. ScreenCaptureKit lists the title as an app named `wine` with no bundle identifier, so a recorder that offers apps to pick by bundle identifier (OBS's per-application audio, for one) may not offer it: record the whole display's audio there instead.
 
+### `coreaudio-underrun-cushion.patch`: the output stream says when it ran dry
+
+The title plays through one of Wine's spatial audio streams, which writes one 10 ms period at each of the driver's timer events into a 30 ms buffer. When CoreAudio asks for more than the buffer holds, `winecoreaudio.drv` fills the rest with silence and records nothing, so a log could not tell a gap made here from a mixer that fell behind. With the patch the driver counts those callbacks, and with `WINMAC_AUDIO_DIAG=1` a stream that ran dry writes a line every 5 s of audio:
+
+```
+winmac_coreaudio: stream 0x... ran dry 4 times in the last 5 s (4 in all, 128 frames of silence), held 992, callback 512, period 480, cushion 0, waits 0, event-driven 1
+```
+
+`held` is what the buffer had after the last write, `callback` what CoreAudio takes at a time, both in frames. A few such lines in the seconds after a stream opens are usual (0.7 ms of silence each on a 24 GB M5 Pro); lines that keep coming while playing are heard as crackle.
+
+`WINMAC_AUDIO_CUSHION_MS=<1 to 100>` is off unless set. With it an event-driven shared playback stream waits at its start, and again after it ran dry, until that many milliseconds are held beyond one callback (or that long has passed), and its buffer is that much longer than the size the client is told, so a full period still fits on top. It adds that much latency. With 20, two runs on a 24 GB M5 Pro had no `ran dry` line where runs without it had 2 to 10; whether it helps a Mac whose sound crackles has not been measured. Unset or 0, playback is exactly Wine's.
+
+**Reading a stuttering run.** Start with `WINMAC_AUDIO_DIAG=1` and keep the log (`tools/macos/play-logged.sh`, or "keep log" in the app):
+
+| In the log | What it means | What to try |
+|---|---|---|
+| `audio diag` lines with `mixer_hz` under 187 | The title's mixer made fewer than its 187.5 blocks a second: other work held it back | `WINMAC_AUDIO_PRIORITY` and `WINMAC_PROCESS_PRIORITY` are on by default on native Metal; check for the `audio thread priority elevated` line, quit other programs, and try `WINMAC_DSTORAGE_WORKERS=4` |
+| `winmac_coreaudio: ... ran dry` lines that keep coming | The output buffer had too little for CoreAudio | `WINMAC_AUDIO_CUSHION_MS=20` |
+| `spatial audio diag` with `returned_full` above 0 | A full buffer was not free again within 40 ms | Report it with the log |
+| None of these | The gaps are in what the title mixed (decoding), not in its timing | Report it with the log |
+
 ### Rebuilding after a patch changes
 
 `./setup.sh` compares a stamp of the patches with `target/wine-cx/.winmac-patches`. A Wine built before a patch was added or changed, or before SDL2 support, gets only its server, `ntdll.so` (ntdll's Unix library), `winebus.so` (the HID bus) and `winecoreaudio.so` (the CoreAudio driver) rebuilt and installed, which takes a few minutes, because `make install` would put Wine's own DLLs back over D3DMetal's, and D3DMetal replaces none of those four. A patch that changes anything outside `server/`, `dlls/ntdll/unix/` and `dlls/winecoreaudio.drv/coreaudio.c` needs a new Wine: remove `target/wine-cx` and run `./setup.sh` again.
@@ -482,6 +503,11 @@ All of these are off by default and only log; they change nothing else.
 | `WINMAC_WINDOW_SECONDARY=1` | Opens the title's window on the only non-primary display. |
 | `WINMAC_WINDOW_SECONDARY=x,y` | Opens the title's window on the display that holds the desktop point `x,y`, for layouts with more than one extra display (a Sidecar iPad beside two monitors, say). |
 | `WINMAC_AUDIO_FOLLOW_DEFAULT=0` | Pins each playback stream to the output device that was the default when it started, as CrossOver's Wine does, instead of following the Mac's default output when it changes (EarPods, AirPods, speakers). See "`coreaudio-follow-default-output.patch`". |
+| `WINMAC_AUDIO_PRIORITY=0` | Leaves the title's mixer and the audio decoder threads at the priority they start with. By default on native Metal (`tools/macos/play-main-mac.sh` sets `1`) the mixer goes on macOS's real-time policy and the decoders to high priority; `WINMAC_AUDIO_RT=0` keeps the mixer off the real-time policy. With other programs busy on every core of a 15-core M5 Pro the mixer made 90 to 150 of its 187.5 blocks a second without it, and 186 to 188 with it and `WINMAC_PROCESS_PRIORITY` together (either alone: 95 to 165). |
+| `WINMAC_PROCESS_PRIORITY=0` | Leaves the process at normal priority. By default on native Metal it runs above normal and out of the efficiency mode. No frame rate or GPU time difference was measured without other load. |
+| `WINMAC_AUDIO_CUSHION_MS=<ms>` | A reserve of 1 to 100 ms in front of CoreAudio for the title's output stream, off unless set (`coreaudio-underrun-cushion.patch` above). Needs the Wine built by `./setup.sh` with that patch. |
+| `WINMAC_AUDIO_DIAG=1` | Diagnostics for sound: `audio diag` (mixer rate and gaps, decode time), `spatial audio diag` (full buffers) and, with the patched Wine, `winmac_coreaudio: ... ran dry` lines. The table under `coreaudio-underrun-cushion.patch` says how to read them. |
+| `WINMAC_METALFX_PREWARM=0` | Makes no MetalFX temporal scaler in the background at the first present. By default the one the last start used is made then (its key is kept as `temporal-scaler.key` beside the Metal shader cache), so the first upscale in the world does not wait for it; `<render size>,<output size>` names one instead (`docs/tuning.md`). |
 | `WINMAC_SILENT_AUDIO=1` | Routes title playback to WinMac's silent spatial-audio endpoint even when the host has an active output device, keeping the title's playback clock running during muted or automated runs. Hosts without an active render device use the silent endpoint automatically. |
 
 ## Checks against your own copy of the Microsoft GDK
