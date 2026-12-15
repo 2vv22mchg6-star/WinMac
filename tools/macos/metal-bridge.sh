@@ -1822,6 +1822,18 @@ static int fg_clean(void)
     if (fg_clean_on < 0) fg_clean_on = fg_clean_env();
     return fg_clean_on;
 }
+// WINMAC_METALFX_FG_HITCH_SKIP (default off; "1" enables): bail out of
+// `afterMinimumDuration:` hold on moderate frame hitches (>1.35x EMA and >50 ms)
+// and skip encoding an interpolated frame on severe hitches (>2.0x EMA and >80 ms).
+static int fg_hitch_skip_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("WINMAC_METALFX_FG_HITCH_SKIP");
+        v = (e && strcmp(e, "1") == 0) ? 1 : 0;
+    }
+    return v;
+}
 
 // Gated by `clean`, the switch above. There is no explicit interpolate command; only the interpolation at the
 // present.
@@ -2520,6 +2532,29 @@ static NTSTATUS present(void *p)
                             }
                             drawable_interp = nil;
                         } else {
+                            u64 now_fg = now_ns();
+                            double elapsed_s = (fg_prev_time_ns > 0 && now_fg > fg_prev_time_ns)
+                                ? (double)(now_fg - fg_prev_time_ns) * 1e-9 : (1.0 / 30.0);
+                            double prev_ema = fg_ema_dt > 0.0 ? fg_ema_dt : (1.0 / 30.0);
+                            fg_prev_time_ns = now_fg;
+                            if (elapsed_s > 0.25) {
+                                fg_need_reset = 1;
+                                fg_ema_dt = 1.0 / 30.0;
+                            } else {
+                                double clamped_e = elapsed_s < 0.008 ? 0.008 : (elapsed_s > 0.125 ? 0.125 : elapsed_s);
+                                fg_ema_dt = 0.85 * fg_ema_dt + 0.15 * clamped_e;
+                            }
+                            int hitch_skip = fg_hitch_skip_on();
+                            int skip_interp = hitch_skip && elapsed_s > prev_ema * 2.0 && elapsed_s > 0.080;
+                            int bail_hold = hitch_skip && elapsed_s > prev_ema * 1.35 && elapsed_s > 0.050;
+                            if (skip_interp) {
+                                // Severe frame hitch: skip interpolation across a discontinuous
+                                // gap, re-seed history from this frame, and present immediately.
+                                fg_seed_dst = fg_prev_color;
+                                fg_seeded_this_frame = 1;
+                                fg_need_reset = 1;
+                                drawable_interp = nil;
+                            } else {
                             NSMutableArray *fg_retain = [NSMutableArray new];
                             id<MTLTexture> cur_c = mfx_ensure_private_tex(
                                 &fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage,
@@ -2533,17 +2568,6 @@ static NTSTATUS present(void *p)
                                 if (residency_dirty) { [residency commit]; if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; }
                                 os_unfair_lock_unlock(&residency_lock);
 
-                                u64 now_fg = now_ns();
-                                double elapsed_s = (fg_prev_time_ns > 0 && now_fg > fg_prev_time_ns)
-                                    ? (double)(now_fg - fg_prev_time_ns) * 1e-9 : (1.0 / 30.0);
-                                fg_prev_time_ns = now_fg;
-                                if (elapsed_s > 0.25) {
-                                    fg_need_reset = 1;
-                                    fg_ema_dt = 1.0 / 30.0;
-                                } else {
-                                    double clamped_e = elapsed_s < 0.008 ? 0.008 : (elapsed_s > 0.125 ? 0.125 : elapsed_s);
-                                    fg_ema_dt = 0.85 * fg_ema_dt + 0.15 * clamped_e;
-                                }
                                 int clean = fg_clean();
                                 float dt = (clean && fg_snap_dt > 0.0f && isfinite(fg_snap_dt)) ? fg_snap_dt : (float)elapsed_s;
                                 if (dt < 0.004f) dt = 0.004f;
@@ -2693,12 +2717,18 @@ static NTSTATUS present(void *p)
                                 tmp_u = fg_prev_fmt; fg_prev_fmt = fg_curr_fmt; fg_curr_fmt = tmp_u;
                                 tmp_u = fg_prev_usage; fg_prev_usage = fg_curr_usage; fg_curr_usage = tmp_u;
 
-                                fg_paced_real = 1;
-                                fg_pace_dt = half_dt;
+                                if (bail_hold) {
+                                    fg_paced_real = 0;
+                                    fg_pace_dt = 0.0;
+                                } else {
+                                    fg_paced_real = 1;
+                                    fg_pace_dt = half_dt;
+                                }
                                 drawable_interp = nil;
                             } else {
                                 fg_idle(6, "no texture for the frames it works on");
                                 drawable_interp = nil;
+                            }
                             }
                         }
                     } else {
