@@ -75,11 +75,11 @@ struct Launcher: View {
                             .background(item == page ? mint.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 10))
                     }.buttonStyle(.plain).foregroundStyle(item == page ? mint : .white.opacity(0.78))
                 }
-                // Links, not pages: the website, then Support with its two ways to give attached under it.
-                Link(destination: URL(string: "https://sahib.win")!) {
+                // Links, not pages: the community server, then Support with its two ways to give attached under it.
+                Link(destination: URL(string: "https://fluxer.gg/z1ZmC3sG")!) {
                     HStack(spacing: 10) {
-                        Image(systemName: "globe").frame(width: 22)
-                        Text("Website")
+                        Image(systemName: "person.2").frame(width: 22)
+                        Text("Community")
                         Spacer()
                         Image(systemName: "arrow.up.right").font(.caption)
                     }.padding(12).contentShape(Rectangle())
@@ -375,6 +375,12 @@ struct Launcher: View {
                     Button("Tuning guide") { openFile("docs/tuning.md") }
                     Button("View session") { page = .session }
                 }
+            }
+            heading("Community")
+            Panel {
+                Text("Ask questions, share results and follow development with other players on the WinMac community server on Fluxer.")
+                    .fixedSize(horizontal: false, vertical: true)
+                Link("Join the community on Fluxer ↗", destination: URL(string: "https://fluxer.gg/z1ZmC3sG")!)
             }
         }
     }
