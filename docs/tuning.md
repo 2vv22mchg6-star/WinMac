@@ -129,7 +129,7 @@ At 1920×1080 output this asks the game for 1120×624 internal rendering instead
 
 This startup option uses the FidelityFX render-size function on the supported executable. It checks the executable hash and function entry before installing the hook. Other builds keep their own dimensions. The balanced size is 58% per side rounded to 16 pixels, capped at the game's own size. Check `MetalFX upscaling first dispatch` in the log to verify input and output dimensions.
 
-For experiments, `WINMAC_UPSCALER_MODE` also accepts whole percentages from `58%` through `66%`. For a little more detail, `RAYS=1 WINMAC_UPSCALER_MODE=60%` requests 1152×656 at 1080p output. Include the percent sign. `balanced` is equivalent to `58%`. `quality` keeps the original size, which is slightly higher than `66%`.
+For experiments, `WINMAC_UPSCALER_MODE` also accepts whole percentages from `50%` through `66%`. Below Balanced the game runs faster where the GPU is the limit and looks softer: `52%` requests 992×560 and `50%` 960×544 at 1080p output (FSR 4 Lite's GPU check passes at 960×544). For a little more detail, `RAYS=1 WINMAC_UPSCALER_MODE=60%` requests 1152×656 at 1080p output. Include the percent sign. `balanced` is equivalent to `58%`. `quality` keeps the original size, which is slightly higher than `66%`.
 
 ### Experimental M1 and M2 profile
 
