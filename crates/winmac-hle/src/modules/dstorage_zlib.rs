@@ -1,5 +1,5 @@
-//! DirectStorage RFC 1950 zlib inflation via `zlib-rs` with SIMD Adler-32
-//! verification and `WINMAC_DSTORAGE_ZLIB=miniz` fallback.
+//! DirectStorage RFC 1950 zlib inflation with opt-in `zlib-rs` + SIMD
+//! Adler-32 (`WINMAC_DSTORAGE_ZLIB=1` or `zlib-rs`, default `miniz_oxide`).
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::cell::RefCell;
@@ -8,19 +8,18 @@ use std::sync::OnceLock;
 /// `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`: a bad compressed stream.
 const INVALID_DATA: i32 = 0x8007_000D_u32 as i32;
 
-/// Whether DirectStorage zlib inflation falls back to `miniz_oxide`
-/// (`WINMAC_DSTORAGE_ZLIB=miniz` or `miniz_oxide`). Off by default:
-/// `zlib-rs` is used instead.
-pub(crate) fn use_miniz_inflate() -> bool {
-    static MINIZ: OnceLock<bool> = OnceLock::new();
-    *MINIZ.get_or_init(|| {
+/// Whether DirectStorage zlib inflation uses `zlib-rs` with SIMD Adler-32
+/// (`WINMAC_DSTORAGE_ZLIB=1` or `zlib-rs`). Off by default (`miniz_oxide`).
+pub(crate) fn use_zlib_rs_inflate() -> bool {
+    static ZLIB_RS: OnceLock<bool> = OnceLock::new();
+    *ZLIB_RS.get_or_init(|| {
         let on = std::env::var("WINMAC_DSTORAGE_ZLIB").is_ok_and(|v| {
             let v = v.trim();
-            v.eq_ignore_ascii_case("miniz") || v.eq_ignore_ascii_case("miniz_oxide")
+            v == "1" || v.eq_ignore_ascii_case("zlib-rs") || v.eq_ignore_ascii_case("zlib_rs")
         });
         if on {
             tracing::info!(
-                "WINMAC_DSTORAGE_ZLIB=miniz: DirectStorage zlib inflation uses miniz_oxide"
+                "WINMAC_DSTORAGE_ZLIB=zlib-rs: DirectStorage zlib inflation uses zlib-rs with SIMD Adler-32"
             );
         }
         on
@@ -29,10 +28,10 @@ pub(crate) fn use_miniz_inflate() -> bool {
 
 /// Inflates an RFC 1950 zlib stream into `out`, returning the bytes written.
 pub(crate) fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, i32> {
-    if use_miniz_inflate() {
-        inflate_miniz(source, out)
-    } else {
+    if use_zlib_rs_inflate() {
         inflate_zlib_rs(source, out)
+    } else {
+        inflate_miniz(source, out)
     }
 }
 
