@@ -935,7 +935,7 @@ dependencies = [
 
 [[package]]
 name = "winmac"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "blake3",
@@ -954,7 +954,7 @@ dependencies = [
 
 [[package]]
 name = "winmac-core"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "serde",
@@ -966,11 +966,11 @@ dependencies = [
 
 [[package]]
 name = "winmac-formats"
-version = "0.1.7"
+version = "0.1.8"
 
 [[package]]
 name = "winmac-game"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "memchr",
  "miniz_oxide",
@@ -985,7 +985,7 @@ dependencies = [
 
 [[package]]
 name = "winmac-gpu"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1006,7 +1006,7 @@ dependencies = [
 
 [[package]]
 name = "winmac-hle"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "miniz_oxide",
  "opus-pure",
@@ -1026,7 +1026,7 @@ dependencies = [
 
 [[package]]
 name = "winmac-loader"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1041,7 +1041,7 @@ dependencies = [
 
 [[package]]
 name = "winmac-metal-host"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "blake3",
  "block2",
@@ -1054,7 +1054,7 @@ dependencies = [
 
 [[package]]
 name = "winmac-metal-proto"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "windows",
  "windows-sys",
@@ -1062,7 +1062,7 @@ dependencies = [
 
 [[package]]
 name = "winmac-pe"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "object",
  "thiserror",
@@ -1070,7 +1070,7 @@ dependencies = [
 
 [[package]]
 name = "winmac-pipeline"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1081,7 +1081,7 @@ dependencies = [
 
 [[package]]
 name = "winmac-shader"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "miniz_oxide",
  "thiserror",
@@ -1099,7 +1099,7 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "xtask"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "anyhow",
  "clap",
