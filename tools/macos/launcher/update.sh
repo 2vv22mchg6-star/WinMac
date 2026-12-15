@@ -68,8 +68,9 @@ fi
 # The optional FSR 4 bridge, where it is installed: built again from the new sources against the same runtime
 # folder. If it cannot be built the update goes on, and the launcher offers to install FSR 4 again.
 fsr="$HOME/Library/Application Support/fsr4-native-macos"
-if [[ -s target/metal-fsr4/x86_64-windows/winmac_metal.dll && -d $fsr/src && ! -L target/metal-fsr4 &&
-      ! -L target/metal-fsr4/x86_64-unix && ! -L target/metal-fsr4/x86_64-windows ]]; then
+if [[ ! -L target && ! -L target/metal-fsr4 &&
+      ! -L target/metal-fsr4/x86_64-unix && ! -L target/metal-fsr4/x86_64-windows &&
+      -s target/metal-fsr4/x86_64-windows/winmac_metal.dll && -d $fsr/src ]]; then
     mkdir -p "$stage/target"
     if (cd "$stage" && WINMAC_FSR4_ROOT="$fsr" WINMAC_BUILD_FSR4=1 sh tools/macos/metal-bridge.sh target/metal-fsr4 \
             "$(command -v x86_64-w64-mingw32-gcc)") >/dev/null 2>&1; then
