@@ -369,4 +369,123 @@ mod tests {
         let mut short = vec![0u8; plain.len() - 1];
         assert_eq!(inflate_zlib_rs(&packed, &mut short), Err(INVALID_DATA));
     }
+
+    #[test]
+    #[ignore = "benchmarks miniz_oxide vs zlib-rs inflate throughput"]
+    fn benchmark_zlib_inflate_ab() {
+        let bcpack_tables: &[u8] = include_bytes!("../../../winmac-formats/src/bcpack-tables.bin");
+        let dstorage_src: &[u8] = include_bytes!("dstorage.rs");
+
+        // 256 KiB realistic mixed-entropy binary: short variable-length motifs,
+        // structured records, and random bytes (~1.7x-2.1x at level 6).
+        let mut mixed = Vec::with_capacity(256 * 1024);
+        let mut rng = 0x1234_5678u32;
+        let mut next_u32 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            rng
+        };
+        let motifs: [[u8; 12]; 8] = std::array::from_fn(|m| {
+            std::array::from_fn(|i| ((m * 31 + i * 17) ^ 0x5a) as u8)
+        });
+        while mixed.len() < 256 * 1024 {
+            let r = next_u32();
+            match r & 3 {
+                0 => {
+                    let m = &motifs[(r >> 2) as usize & 7];
+                    let len = 4 + ((r >> 5) as usize % 9);
+                    mixed.extend_from_slice(&m[..len]);
+                }
+                1 => {
+                    let base = ((r >> 4) & 0xff) as u8;
+                    for k in 0..8u8 {
+                        mixed.push(base.wrapping_add(k));
+                    }
+                }
+                _ => {
+                    mixed.extend_from_slice(&r.to_le_bytes());
+                }
+            }
+        }
+        mixed.truncate(256 * 1024);
+
+        // 256 KiB incompressible PRNG payload compressed at level 1 (Huffman literals).
+        let mut state = 0x88_2231u32;
+        let literals: Vec<u8> = (0..256 * 1024)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+
+        let mut stock_inflater = zlib_rs::Inflate::new(true, 15);
+        let mut run = |name: &str, plain: &[u8], level: u8, iters: usize| {
+            let packed = miniz_oxide::deflate::compress_to_vec_zlib(plain, level);
+            let mut out_miniz = vec![0u8; plain.len()];
+            let mut out_rs = vec![0u8; plain.len()];
+            let mut out_stock = vec![0u8; plain.len()];
+            for _ in 0..4 {
+                assert_eq!(inflate_miniz(&packed, &mut out_miniz), Ok(plain.len()));
+                assert_eq!(inflate_zlib_rs(&packed, &mut out_rs), Ok(plain.len()));
+                stock_inflater.reset(true);
+                assert_eq!(
+                    stock_inflater.decompress(&packed, &mut out_stock, zlib_rs::InflateFlush::Finish),
+                    Ok(zlib_rs::Status::StreamEnd)
+                );
+                assert_eq!(stock_inflater.total_out() as usize, plain.len());
+            }
+            assert_eq!(out_miniz, plain);
+            assert_eq!(out_rs, plain);
+            assert_eq!(out_stock, plain);
+
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                assert_eq!(inflate_miniz(&packed, &mut out_miniz), Ok(plain.len()));
+            }
+            let miniz_dt = t0.elapsed();
+
+            let t1 = std::time::Instant::now();
+            for _ in 0..iters {
+                assert_eq!(inflate_zlib_rs(&packed, &mut out_rs), Ok(plain.len()));
+            }
+            let rs_dt = t1.elapsed();
+
+            let t2 = std::time::Instant::now();
+            for _ in 0..iters {
+                stock_inflater.reset(true);
+                assert_eq!(
+                    stock_inflater.decompress(&packed, &mut out_stock, zlib_rs::InflateFlush::Finish),
+                    Ok(zlib_rs::Status::StreamEnd)
+                );
+            }
+            let stock_dt = t2.elapsed();
+
+            let total_mib = (plain.len() as f64 * iters as f64) / (1024.0 * 1024.0);
+            let miniz_ms = miniz_dt.as_secs_f64() * 1e3;
+            let rs_ms = rs_dt.as_secs_f64() * 1e3;
+            let stock_ms = stock_dt.as_secs_f64() * 1e3;
+            let miniz_mibs = total_mib / miniz_dt.as_secs_f64();
+            let rs_mibs = total_mib / rs_dt.as_secs_f64();
+            let stock_mibs = total_mib / stock_dt.as_secs_f64();
+            let ratio = plain.len() as f64 / packed.len() as f64;
+            eprintln!(
+                "zlib-ab {name:16}: raw={:3}KiB z={:3}KiB ({ratio:.2}x) n={iters} | \
+                 miniz={miniz_ms:6.2}ms ({miniz_mibs:6.1} MiB/s) | \
+                 zlib-rs={rs_ms:6.2}ms ({rs_mibs:6.1} MiB/s, {:.2}x) | \
+                 stock={stock_ms:6.2}ms ({stock_mibs:6.1} MiB/s, {:.2}x)",
+                plain.len() / 1024,
+                packed.len() / 1024,
+                miniz_ms / rs_ms,
+                miniz_ms / stock_ms,
+            );
+        };
+
+        run("bcpack-tables", bcpack_tables, 6, 512);
+        run("dstorage-rs", dstorage_src, 6, 384);
+        run("mixed-256KiB", &mixed, 6, 192);
+        run("literals-256KiB", &literals, 1, 128);
+    }
 }
