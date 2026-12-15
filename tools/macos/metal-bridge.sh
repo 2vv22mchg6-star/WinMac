@@ -5715,8 +5715,9 @@ static NTSTATUS submit(void *p)
         struct rt_write_run rt_run = {0};
         const int rt_overlap = rt_overlap_on();
         int enc_is_decode = 0;
+        MTLCommandBufferDescriptor *cd = nil;
         if (error_encoders()) {
-            MTLCommandBufferDescriptor *cd = [MTLCommandBufferDescriptor new];
+            cd = [MTLCommandBufferDescriptor new];
             cd.retainedReferences = NO;
             cd.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
             commands = [queue commandBufferWithDescriptor:cd];
@@ -5826,7 +5827,7 @@ static NTSTATUS submit(void *p)
                 gt_cur = NULL; \
                 compute = [commands computeCommandEncoderWithDispatchType:(serial_compute == 1 && !want_conc) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
             } \
-            ENC_LABEL(compute, 'C') \
+            ENC_NOTED(compute, 'C') \
             [compute waitForFence:fence]; }
 #define BLIT if (!blit) { END_COMPUTE END_RENDER \
             blit = [commands blitCommandEncoder]; if (profile_cpu) atomic_fetch_add(&enc_blit, 1); \
@@ -5880,16 +5881,19 @@ static NTSTATUS submit(void *p)
             if (residency_dirty) { [residency commit]; if (keep_ms() || detach_on()) keep_resident(); residency_dirty = 0; } \
             os_unfair_lock_unlock(&residency_lock); \
             id<MTLCommandBuffer> _pre_cb = commands; \
+            /* The completion block captures the old dictionary. Never mutate it after commit. */ \
+            NSDictionary *pre_notes = enc_notes; \
+            if (enc_notes) { enc_notes = [NSMutableDictionary new]; enc_note = nil; } \
             [_pre_cb addCompletedHandler:^(id<MTLCommandBuffer> done) { \
                 atomic_fetch_sub(&cb_inflight, 1); atomic_store(&cb_last_done_ns, now_ns()); \
-                if (done.status == MTLCommandBufferStatusError && error_word) { atomic_fetch_add(error_word, 1); report_error(done, 0, nil); } \
+                if (done.status == MTLCommandBufferStatusError && error_word) { atomic_fetch_add(error_word, 1); report_error(done, 0, pre_notes); } \
                 if (gpu_word && done.status == MTLCommandBufferStatusCompleted \
                     && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) \
                     atomic_fetch_add(gpu_word, (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9)); \
             }]; \
             atomic_fetch_add(&cb_inflight, 1); atomic_store(&cb_last_commit_ns, now_ns()); \
             commit_timed(_pre_cb); \
-            commands = [queue commandBufferWithUnretainedReferences]; \
+            commands = cd ? [queue commandBufferWithDescriptor:cd] : [queue commandBufferWithUnretainedReferences]; \
         } while (0)
         // Indirect commands + TLAB arguments: pre-size pooled scratch and TLAB
         // shared buffers in one pass so dispatches/draws use `setBufferOffset:`
@@ -6139,7 +6143,11 @@ static NTSTATUS submit(void *p)
                         if (profile_cpu) atomic_fetch_add(&bar_auto, 1);
                         compute_dirty = 0;
                     }
-                    if (cur_cpipe != o[8]) { [compute setComputePipelineState:OBJ(o[8])]; cur_cpipe = o[8]; }
+                    if (cur_cpipe != o[8]) {
+                        if (enc_notes && enc_note.length < 512) [enc_note appendFormat:@" indirect=%#llx@%llu", o[8], at];
+                        [compute setComputePipelineState:OBJ(o[8])];
+                        cur_cpipe = o[8];
+                    }
                     if (o[9] && cur_ch0 != o[9]) { [compute setBuffer:OBJ(o[9]) offset:0 atIndex:0]; cur_ch0 = o[9]; }
                     if (o[10] && cur_ch1 != o[10]) { [compute setBuffer:OBJ(o[10]) offset:0 atIndex:1]; cur_ch1 = o[10]; }
                     bind_compute_args(compute, (const void *)(uintptr_t)o[11], o[12], tlab, tlab_ptr,
@@ -6244,7 +6252,11 @@ static NTSTATUS submit(void *p)
                         gt_cur->pipes = 1; gt_cur->last_pipe = o[0];
                     } else if (gt_cur->last_pipe != o[0]) { gt_cur->pipes++; gt_cur->last_pipe = o[0]; }
                 }
-                if (cur_cpipe != o[0]) { [compute setComputePipelineState:OBJ(o[0])]; cur_cpipe = o[0]; }
+                if (cur_cpipe != o[0]) {
+                    if (enc_notes && enc_note.length < 512) [enc_note appendFormat:@" direct=%#llx@%llu", o[0], at];
+                    [compute setComputePipelineState:OBJ(o[0])];
+                    cur_cpipe = o[0];
+                }
                 if (o[1] && cur_ch0 != o[1]) { [compute setBuffer:OBJ(o[1]) offset:0 atIndex:0]; cur_ch0 = o[1]; }
                 if (o[2] && cur_ch1 != o[2]) { [compute setBuffer:OBJ(o[2]) offset:0 atIndex:1]; cur_ch1 = o[2]; }
                 bind_compute_args(compute, (const void *)(uintptr_t)o[3], o[4], tlab, tlab_ptr,
@@ -7279,6 +7291,7 @@ static NTSTATUS submit(void *p)
                     if (!sp) break;
                     COMPUTE
                     if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+                    if (enc_notes && enc_note.length < 512) [enc_note appendFormat:@" depth=%llu@%llu", mode, at];
                     [compute setComputePipelineState:sp];
                     cur_cpipe = 0;
                     [compute setTexture:OBJ(o[1]) atIndex:0];

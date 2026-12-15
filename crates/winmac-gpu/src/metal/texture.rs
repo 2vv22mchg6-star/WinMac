@@ -605,6 +605,9 @@ pub(crate) fn evict_unused(frame: u64) {
     }
     // What the governor asks to be let go: the bytes past its target (0: at or under it, or off).
     let over = super::governor::over();
+    if over > 0 {
+        super::governor::scanned(cands.is_empty());
+    }
     let fixed = unused_b > UNUSED_HIGH || live_b + unused_b > TOTAL_HIGH;
     if (fixed || over > 0) && !cands.is_empty() {
         cands.sort_unstable_by_key(|&(lu, _, _, _)| lu);
