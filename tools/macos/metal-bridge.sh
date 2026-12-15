@@ -1899,7 +1899,14 @@ static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
         @"    snapshot(src_d, src_m, dst_d, dst_m, a, gid);\n"
         @"}\n";
     NSError *err = nil;
-    id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&err];
+    // The snapshot shader relies on isfinite() for both depth and motion.
+    MTLCompileOptions *options = nil;
+    const char *safe = getenv("WINMAC_METALFX_FG_SAFE_MATH");
+    if (safe && !strcmp(safe, "1")) {
+        options = [MTLCompileOptions new];
+        options.mathMode = MTLMathModeSafe;
+    }
+    id<MTLLibrary> lib = [device newLibraryWithSource:src options:options error:&err];
     NSString *names[2] = { @"fg_snap_depth_mv", @"fg_snap_r32f_mv" };
     for (int i = 0; i < 2; i++) {
         id<MTLFunction> fn = lib ? [lib newFunctionWithName:names[i]] : nil;
