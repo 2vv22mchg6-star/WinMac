@@ -7813,15 +7813,16 @@ static void prune_empty_tex_heaps(void)
     os_unfair_lock_unlock(&buf_heap_lock);
 }
 
-// WINMAC_METAL_TEX_HEAP_CACHE (default 1; "0" disables): 512-slot 2-way cache
+// WINMAC_METAL_TEX_HEAP_CACHE (default off; "1" enables): 512-slot 2-way cache
 // of per-heap `maxAvailableSizeWithAlignment:` upper bounds, invalidated by
-// `tex_heap_free_gen` when any heap-backed texture is released or pruned.
+// `tex_heap_free_gen` when any heap-backed texture is released or pruned, plus
+// unlocked new-heap creation.
 static int tex_heap_cache_on(void)
 {
     static int v = -1;
     if (v < 0) {
         const char *e = getenv("WINMAC_METAL_TEX_HEAP_CACHE");
-        v = (!e || strcmp(e, "0") != 0) ? 1 : 0;
+        v = (e && strcmp(e, "1") == 0) ? 1 : 0;
     }
     return v;
 }
@@ -7926,6 +7927,22 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
     }
     { NSUInteger kp[3]; keep_heaps(kp); prune_heap_pool_locked(pool, is_rt ? kp[1] : kp[0]); }
     NSUInteger new_size = sa.size > heap_bytes ? sa.size : heap_bytes;
+    if (!use_cache) {
+        MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+        hd.type = MTLHeapTypeAutomatic;
+        hd.storageMode = MTLStorageModePrivate;
+        hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
+        hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+        hd.size = new_size;
+        id<MTLHeap> h = [device newHeapWithDescriptor:hd];
+        if (h) {
+            make_resident(h);
+            [pool addObject:h];
+            t = [h newTextureWithDescriptor:d];
+        }
+        os_unfair_lock_unlock(&tex_heap_lock);
+        return t;
+    }
     os_unfair_lock_unlock(&tex_heap_lock);
 
     // Allocate the new Metal heap and make it resident outside `tex_heap_lock`
