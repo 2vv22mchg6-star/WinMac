@@ -37,6 +37,8 @@ mod playstation;
 pub enum Style {
     /// Key caps of the keys the keyboard's stand-in gamepad binds.
     KeyCaps,
+    /// Keyboard labels for the front end, pause menu and map.
+    MenuKeys,
     /// A PlayStation pad's symbols, in the title's own button frames.
     PlayStation,
     /// Nintendo labels in the title's button frames.
@@ -56,6 +58,7 @@ impl Style {
     ) -> Result<Vec<u8>, Refusal> {
         match self {
             Self::KeyCaps => key_caps(movie, glyph),
+            Self::MenuKeys => key_caps_with_bound(movie, BOUND_KEYS.get().map(|(_, menu)| menu.as_slice()), glyph),
             Self::PlayStation => playstation::playstation(movie, glyph),
             Self::Nintendo => nintendo::nintendo(movie, glyph),
         }
@@ -251,7 +254,8 @@ pub fn use_printed_letters(printed: [u8; 26]) -> bool {
 
 /// The keys F1's MOUSE AND KEYBOARD binds to each control (`bindings.ini`),
 /// when it is on: the prompts show those in place of the stand-in pad's.
-static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
+type PromptKeys = Vec<(PadControl, Vec<u8>)>;
+static BOUND_KEYS: OnceLock<(PromptKeys, PromptKeys)> = OnceLock::new();
 
 /// The key that pushes both sticks for the hotwire (`spin`, V), when bound.
 static SPIN_KEY: OnceLock<u8> = OnceLock::new();
@@ -275,13 +279,13 @@ fn spin_label(number: u32) -> Option<&'static str> {
 /// when keys were given already. Right Stick directions explicitly left empty
 /// render as directional mouse-movement vector icons; any other control that
 /// none of its keys can name keeps its gamepad picture.
-pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
-    BOUND_KEYS.set(keys).is_ok()
+pub fn use_bound_keys(keys: PromptKeys, menu: PromptKeys) -> bool {
+    BOUND_KEYS.set((keys, menu)).is_ok()
 }
 
 #[cfg(test)]
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
+    labels_for(BOUND_KEYS.get().map(|(play, _)| play.as_slice()), controls)
 }
 
 /// The first virtual key bound to `control` that has a label; without custom
@@ -985,7 +989,7 @@ pub(crate) fn key_caps(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
-    key_caps_with_bound(movie, BOUND_KEYS.get().map(Vec::as_slice), glyph)
+    key_caps_with_bound(movie, BOUND_KEYS.get().map(|(play, _)| play.as_slice()), glyph)
 }
 
 fn key_caps_with_bound(
@@ -1102,17 +1106,19 @@ pub(crate) fn alternate_platform(style: Option<Style>) -> &'static [u8] {
     match style {
         None => b"platform_xbox",
         Some(Style::KeyCaps) => b"platform_keys",
+        Some(Style::MenuKeys) => b"platform_menu",
         Some(Style::PlayStation) => b"platform_ps5x",
         Some(Style::Nintendo) => b"platform_nswx",
     }
 }
 
 /// The looks in the order of [`LOOK_MARKERS`].
-pub(crate) const LOOKS: [Option<Style>; 4] = [
+pub(crate) const LOOKS: [Option<Style>; 5] = [
     None,
     Some(Style::KeyCaps),
     Some(Style::PlayStation),
     Some(Style::Nintendo),
+    Some(Style::MenuKeys),
 ];
 
 /// The package prefix of the live icon classes, which show every look and
@@ -1129,6 +1135,7 @@ pub(crate) const LOOK_MARKERS: [&[u8]; LOOKS.len()] = [
     b"larp_look.L1",
     b"larp_look.L2",
     b"larp_look.L3",
+    b"larp_look.L4",
 ];
 
 /// The base of the live icon classes.
@@ -1190,7 +1197,7 @@ fn live_classes(
     let probe = abc.string(LOOK_PROBE);
     let visible = abc.qname(b"", b"visible");
 
-    // constructor(xbox, keys, playstation, nintendo): one instance each, added as
+    // constructor(xbox, keys, playstation, nintendo, menu): one instance each, added as
     // children; the frame handler run now and on every frame (a weak
     // listener, so the icon is not kept alive by it).
     let mut code = Code::new()
@@ -2068,7 +2075,7 @@ mod tests {
         );
 
         // The replacement definitions include both dynamic-lookup and
-        // original-linkage classes, sharing the same four-style base.
+        // original-linkage classes, sharing the same live base.
         let classes = super::LOOKS.map(|style| icon_class(super::alternate_platform(style), 30));
         let mut abc = Abc::new();
         live_classes(
@@ -2084,7 +2091,7 @@ mod tests {
             b"removeChildren",
             b"enterFrame",
             b"larp_look.Current",
-            b"larpLook3",
+            b"larpLook4",
         ] {
             assert!(
                 body.windows(word.len()).any(|s| s == word),

@@ -137,8 +137,8 @@ pub fn run(
         "xbox" => None,
         "ps5" | "ps4" | "playstation" => Some(Style::PlayStation),
         "nintendo" | "switch" => Some(Style::Nintendo),
-        _ => winmac_hle::modules::gameinput::bound_keys().map(|keys| {
-            prompts::use_bound_keys(keys);
+        _ => winmac_hle::modules::gameinput::bound_keys().map(|(keys, menu)| {
+            prompts::use_bound_keys(keys, menu);
             if let Some(spin) = winmac_hle::modules::gameinput::spin_key() {
                 prompts::use_spin_key(spin);
             }
@@ -153,8 +153,19 @@ pub fn run(
             // push rsi; push rdi; push rbx; sub rsp, 0x60
             class_lookup_entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x60],
         };
+        let mut styles = vec![style];
+        if style == Style::KeyCaps {
+            styles.push(Style::MenuKeys);
+        }
+        let pick = move || {
+            Some(if style == Style::KeyCaps && winmac_hle::modules::gameinput::menu_prompts() {
+                Style::MenuKeys
+            } else {
+                style
+            })
+        };
         // SAFETY: the mapped, bound title image of that build; no title thread runs yet.
-        match unsafe { hook::install(&image, offsets, vec![style], Box::new(move || Some(style))) } {
+        match unsafe { hook::install(&image, offsets, styles, Box::new(pick)) } {
             Ok(()) => println!("prompts        {style:?}: hook placed"),
             Err(refused) => println!("prompts        {style:?}: {refused}"),
         }
