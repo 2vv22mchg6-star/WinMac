@@ -144,10 +144,17 @@ defaults. A new output size may need several starts to warm the shader cache.
 The profile is off by default. Other families and unavailable probes leave
 the launcher defaults unchanged. Omit `WINMAC_APPLE78` to turn it off.
 
-On M2 the profile also sets `WINMAC_METAL_DIRECT_INDIRECT_COMPUTE=2`.
-This puts a fence before an indirect dispatch when earlier GPU work may
-have written its arguments. It can increase frame time. Set the variable
-to `1` to compare the usual scheduling on the same scene.
+On M2 the profile sets `WINMAC_METAL_DIRECT_INDIRECT_COMPUTE=4`.
+It keeps the mode 2 fence after a barrier. On a pipeline change it skips
+the fence only when consecutive single-record indirect dispatches read
+the same argument buffer. This assumes the title marks any intervening
+write to that buffer with a barrier. Return to `2` if objects disappear,
+lighting flickers or the GPU reports an error.
+
+With `WINMAC_METAL_CPU_TIMES=1`, the five-second indirect dispatch report
+includes the number of encoder splits caused solely by a pipeline switch.
+A split after an explicit barrier counts toward the total only, even if
+the pipeline also changed.
 
 ### Output size (`WINMAC_OUTPUT`)
 
