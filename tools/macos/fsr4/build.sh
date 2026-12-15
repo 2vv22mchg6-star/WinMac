@@ -26,6 +26,7 @@ if v5:
     manifest = """3b5973b4ebf442d5273a77b5e7473bb71093e3cd6f5e2c4f0a5e76862b045bda  src/fsr41x/fsr411_runtime.h
 99c7001a829f382be42b68ccdba2a895888615d5689677061c6c1945407148e5  src/fsr41x/fsr412_session.inc
 1ff6877a2a82cae4d00970f3675359bf2ec5d7d5ee26c4bce19aa003bca60fcc  src/fsr41x/shaders/fsr411_mpp.metal
+fc5cfe7ead42348be7ad9950c6c3b3f43799667b650d0d7dd201358a1ec73286  src/fsr41x/shaders/fsr411_simd.metal
 afda6b32cd4f3f02ce7d84084e31a46b7a121c4d8191c1c979e1bc08beb3b436  src/fsr41x/shaders/fsr411_helpers.metal
 9238fa68bf13cc08034f25cca166aa388e6fe7085f6b298c25092093b2417b4d  src/fsr41x/fsr411_mpp_policy.h
 b9babc06275a638736485acb43f8f799de08b993be6efa502338c321c4cb0cf6  src/fsr41x/fsr411_model.h
@@ -64,6 +65,7 @@ e7ba769a932ca41ea2f1d883a74a21a88ab83473d33c74affd7f9db77e80f1e1  src/fsr412_mpp
 afda6b32cd4f3f02ce7d84084e31a46b7a121c4d8191c1c979e1bc08beb3b436  src/fsr411_helpers.metal
 44f32758642473dd4e805f5d5ed63096b019de42545a95b47696320f04fd9bcc  src/fsr412_mpp.metal
 71d11f0b8cd73b417500b40368a0e127cf50121be7a9045e4a945070c93c51c1  src/fsr411_mpp.metal
+8b61da9f478d53cd65b6c236007c91167d11fcdacb9b887e31d0e37ca2a3ac18  src/fsr411_simd.metal
 """
 for line in manifest.splitlines():
     sha, name = line.split()
@@ -176,6 +178,10 @@ struct State {
     fsr411::Runtime runtime;
     fsr411::View view;
     fsr411::Options options;
+    // Simdgroup kernels that cannot be set up on this GPU would be compiled again for every frame: until a first
+    // frame is encoded, three failures in a row leave one try in 300 frames.
+    unsigned failures = 0, waited = 0;
+    bool encoded = false;
 
     State(id<MTLCommandQueue> q, const std::string &root, const std::string &mode)
         : queue(q), runtime(q.device, root, root + "/build") {
@@ -189,7 +195,10 @@ struct State {
         options.profile = mode == "full" ? fsr411::Profile::ExactFast
             : mode == "full-exact" ? fsr411::Profile::Exact
             : mode == "full-lossy" ? fsr411::Profile::Lossy : fsr411::Profile::Int8Lite;
-        options.backend = fsr411::Backend::Native;
+        // Apple GPU family 10 (M5) has INT8 tensor instructions. M1 to M4 run the same model through the port's
+        // simdgroup kernels. Never Auto: it can fall through to the scalar kernels, far too slow for play.
+        options.backend = [q.device supportsFamily:static_cast<MTLGPUFamily>(1010)]
+            ? fsr411::Backend::Native : fsr411::Backend::Simd;
     }
 };
 
@@ -282,6 +291,8 @@ int encode(id<MTLCommandBuffer> cb, const WinMacFSR4Frame &f) {
         s.view.invalidate();
         s.owner = f.owner;
     }
+    if (s.options.backend == fsr411::Backend::Simd && !s.encoded && s.failures >= 3 && ++s.waited % 300)
+        return skip("setup failed, trying again now and then");
     fsr411::Frame frame;
     frame.color = f.color;
     frame.depth = f.depth;
@@ -314,7 +325,11 @@ int encode(id<MTLCommandBuffer> cb, const WinMacFSR4Frame &f) {
     i.inputContentProperties = i.rw != f.color.width || i.rh != f.color.height;
 
     std::string error;
-    if (!s.runtime.encode(cb, s.view, frame, s.options, error)) return skip(error.c_str());
+    if (!s.runtime.encode(cb, s.view, frame, s.options, error)) {
+        ++s.failures;
+        return skip(error.c_str());
+    }
+    s.encoded = true;
     static std::string last;
     if (last != s.view.variantKey) {
         last = s.view.variantKey;
