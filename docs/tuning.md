@@ -129,6 +129,26 @@ This startup option uses the FidelityFX render-size function on the supported ex
 
 For experiments, `WINMAC_UPSCALER_MODE` also accepts whole percentages from `58%` through `66%`. For a little more detail, `RAYS=1 WINMAC_UPSCALER_MODE=60%` requests 1152×656 at 1080p output. Include the percent sign. `balanced` is equivalent to `58%`. `quality` keeps the original size, which is slightly higher than `66%`.
 
+### Experimental M1 and M2 profile
+
+Rebuild the Metal bridge, then start with
+
+```sh
+WINMAC_APPLE78=1 tools/macos/repro-native.sh "/path/to/<title executable>.exe"
+```
+
+On Apple GPU families 7 and 8 this sets 1280×720 output and disables Retina
+drawing. Explicit `WINMAC_OUTPUT` and `WINMAC_METAL_RETINA` values win.
+Render quality, frame generation and memory settings keep their usual
+defaults. A new output size may need several starts to warm the shader cache.
+The profile is off by default. Other families and unavailable probes leave
+the launcher defaults unchanged. Omit `WINMAC_APPLE78` to turn it off.
+
+On M2 the profile also sets `WINMAC_METAL_DIRECT_INDIRECT_COMPUTE=2`.
+This puts a fence before an indirect dispatch when earlier GPU work may
+have written its arguments. It can increase frame time. Set the variable
+to `1` to compare the usual scheduling on the same scene.
+
 ### Output size (`WINMAC_OUTPUT`)
 
 The bridge keeps the temporal scaler the upscale last had made (sizes, formats and flags) beside

@@ -41,6 +41,18 @@ d WINMAC_METAL_MEMLOG 1
 # memory). No mip level is left out (see play-main-mac.sh). The step limit is empty (the title's own
 # 1/15 s limit applies).
 d WINMAC_TIME_STEP_MAX ""
+if [ "${WINMAC_APPLE78:-0}" = 1 ] && [ "$WINMAC_GPU" = metal ]; then
+    family=$("$REPO/target/$BRIDGE_DIR/gpu-family") || family=0
+    case "$family" in
+        1007|1008)
+            d WINMAC_OUTPUT 1280x720
+            d WINMAC_METAL_RETINA 0
+            # On M2, fence indirect arguments after a possible GPU write.
+            if [ "$family" = 1008 ]; then d WINMAC_METAL_DIRECT_INDIRECT_COMPUTE 2; fi
+            echo "WinMac: Apple GPU family $family, M1/M2 profile enabled" >&2 ;;
+        0|'') echo "WinMac: GPU family unavailable, skipping M1/M2 profile. Rebuild the Metal bridge." >&2 ;;
+    esac
+fi
 d WINMAC_METAL_TEX_MIP_DROP 0
 cd "$REPO" || exit 1
 # WINMAC_CONSOLE=series-x plays the Series X profile (more memory and GPU load; not measured on 24 GB).
