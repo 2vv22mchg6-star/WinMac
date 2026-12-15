@@ -5768,6 +5768,7 @@ static NTSTATUS submit(void *p)
         // dispatch of one record and no count buffer runs from the title's own arguments, with no clamp dispatch
         // ahead of it and no encoder ended for one. `1`: always. `2`: the encoder is ended first (a fence) where
         // work of this encoder may have written the arguments: after a barrier, or where the pipeline changes.
+        // 3 keeps the fence after a barrier but lets a pipeline switch alone stay in the encoder.
         // The clamp it leaves out caps a record's groups; a title's record of garbage is the GPU's to run.
         static int direct_ind_c = -1;
         if (direct_ind_c < 0) {
@@ -6022,7 +6023,9 @@ static NTSTATUS submit(void *p)
                     COMPUTE
                     int direct = direct_dispatch(o, direct_ind_c);
                     if (direct) {
-                        if (direct_ind_c == 2 && compute_wrote_since_enc && (ind_c_saw_barrier || (cur_cpipe && cur_cpipe != o[8]))) {
+                        int fence_barrier = (direct_ind_c == 2 || direct_ind_c == 3) && ind_c_saw_barrier;
+                        int fence_switch = direct_ind_c == 2 && cur_cpipe && cur_cpipe != o[8];
+                        if (compute_wrote_since_enc && (fence_barrier || fence_switch)) {
                             END_COMPUTE
                             COMPUTE
                             if (profile_cpu) atomic_fetch_add(&ind_direct_splits, 1);
