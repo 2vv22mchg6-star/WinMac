@@ -15,6 +15,7 @@ winmac-loader.workspace = true
 winmac-pe.workspace = true
 winmac-formats.workspace = true
 miniz_oxide.workspace = true
+zlib-rs.workspace = true
 tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]

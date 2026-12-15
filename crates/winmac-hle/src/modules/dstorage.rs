@@ -1226,10 +1226,7 @@ fn execute(request: &Request, input: &mut Vec<u8>) -> Result<(), HRESULT> {
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     let started = std::time::Instant::now();
-    let result = miniz_oxide::inflate::decompress_slice_iter_to_slice(out, std::iter::once(source), true, false).map_err(|status| {
-        tracing::debug!(?status, "dstorage: zlib stream");
-        INVALID_DATA
-    });
+    let result = super::dstorage_zlib::inflate(source, out);
     INFLATING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     result
 }
