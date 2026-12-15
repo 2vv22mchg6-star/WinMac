@@ -2131,9 +2131,9 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
                 if stood {
                     MIP_STOOD_IN.fetch_add(1, Ordering::Relaxed);
                 }
-                let made = shown.and_then(|t| {
-                    let held = t.drop;
-                    let mut e = texture_entry_of(t, std::ptr::null(), words, *unordered, meta)?;
+                let made = shown.and_then(|(t, first)| {
+                    let held = t.drop.max(first);
+                    let mut e = texture_entry_of(t, std::ptr::null(), words, *unordered, meta, first)?;
                     // Diagnostics (`WINMAC_MIPS_VIEW_FLOOR=<n>`, unset: 0): the view shows no level
                     // finer than `n`, by its LOD clamp, to tell what a finer level adds to the picture
                     // from a fault (the levels are on the card all the same).
@@ -2575,7 +2575,7 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
         _ => crate::metal::texture::texture_viewed(resource, first)?,
     };
     meta.revisit = crate::metal::texture::take_deferred();
-    texture_entry_of(t, resource, desc, unordered, meta)
+    texture_entry_of(t, resource, desc, unordered, meta, 0)
 }
 
 /// [`texture_entry`] of the texture `t` found for `resource` (null: a mip
@@ -2586,6 +2586,7 @@ fn texture_entry_of(
     desc: Option<&[u32; 10]>,
     unordered: bool,
     meta: &mut SlotMeta,
+    first: u32,
 ) -> Option<Entry> {
     use crate::metal::format;
     meta.cache_owner = Some(t.clone());
@@ -2713,6 +2714,7 @@ fn texture_entry_of(
     // console/D3D12 descriptors frequently pass 15 / 4095 for "all remaining".
     let level = level.min(t.mips.saturating_sub(1));
     let levels = levels.min(t.mips.saturating_sub(level)).max(1);
+    let (level, levels) = crate::metal::mipcard::visible_levels(level, levels, first);
     crate::metal::texture::note_viewed_mip(&t, level);
     crate::metal::texture::note_view_made(&t, Some(level));
     meta.level = level.min(3) as u8;

@@ -212,13 +212,25 @@ impl Drop for Hosted {
     }
 }
 
+/// Hide finer levels retained by a shrink, preserving the requested end.
+pub(crate) fn visible_levels(level: u32, levels: u32, first: u32) -> (u32, u32) {
+    (level.max(first), levels.saturating_sub(first.saturating_sub(level)).max(1))
+}
+
+#[test]
+fn a_reused_chain_hides_dropped_levels() {
+    assert_eq!(visible_levels(0, 6, 2), (2, 4));
+    assert_eq!(visible_levels(0, 1, 2), (2, 1));
+    assert_eq!(visible_levels(3, 2, 2), (3, 2));
+}
+
 /// A heap slot made at a handle: the record key it was made from and its
 /// view (resource description, view description with the handle).
 type Slot = (u64, [u32; 14], [u32; 16]);
 
 #[derive(Default)]
 struct Entry {
-    shown: Option<Arc<Hosted>>,
+    shown: Option<(Arc<Hosted>, u32)>,
     /// mac: the frame (plus one) a slot was first made null at this handle while it showed nothing; 0: none.
     first_null: u64,
     /// mac: which texture of the title's the handle's levels are (its mip file's path hash and texinfo index), 0
@@ -313,18 +325,22 @@ pub(crate) fn take_null_waits() -> [u64; 5] {
 /// a handle that shows none yet gets the texture another handle of the same texture of the title's shows (another
 /// level set of it), and says so (the third value).
 #[cfg(windows)]
-pub(crate) fn shown_and_ident(handle: u64, stand_in: bool) -> (Option<Arc<MetalTexture>>, u64, bool) {
+pub(crate) fn shown_and_ident(handle: u64, stand_in: bool) -> (Option<(Arc<MetalTexture>, u32)>, u64, bool) {
+    let visible = |e: &Entry| {
+        let (h, first) = e.shown.as_ref()?;
+        Some((h.texture()?.clone(), if *first > h.first { *first } else { 0 }))
+    };
     with_registry(|r| {
         let Some(e) = r.get(&handle) else { return (None, 0, false) };
         let ident = e.ident;
-        if let Some(t) = e.shown.as_ref().and_then(|h| h.texture().cloned()) {
+        if let Some(t) = visible(e) {
             return (Some(t), ident, false);
         }
         if !stand_in || ident == 0 {
             return (None, ident, false);
         }
         let other = with_by_ident(|b| b.get(&ident).copied());
-        let t = other.filter(|&o| o != handle).and_then(|o| r.get(&o)?.shown.as_ref()?.texture().cloned());
+        let t = other.filter(|&o| o != handle).and_then(|o| visible(r.get(&o)?));
         let stood = t.is_some();
         (t, ident, stood)
     })
@@ -379,7 +395,7 @@ pub(crate) fn drain(stream: &mut Stream) -> Vec<Staging> {
                     }
                 }
             }
-            Op::Shows { handle, hosted } => {
+            Op::Shows { handle, first, hosted } => {
                 // Made here if no read needed it (a change of kept levels
                 // alone), so that the slots find it.
                 let _ = hosted.texture();
@@ -393,7 +409,7 @@ pub(crate) fn drain(stream: &mut Stream) -> Vec<Staging> {
                         if e.ident != 0 {
                             with_by_ident(|b| b.insert(e.ident, handle));
                         }
-                        e.shown = Some(hosted);
+                        e.shown = Some((hosted, first));
                         e.slots.iter().map(|(&at, &slot)| (at, slot)).collect()
                     }
                 });
