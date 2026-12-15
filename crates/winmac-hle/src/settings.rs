@@ -20,9 +20,32 @@ pub use menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, U
 /// environment variable says).
 type Pick = Option<usize>;
 
+fn launch_pick(target: Target, saved: Pick, explicit: impl Fn(&str) -> bool) -> Pick {
+    match target {
+        Target::FrameGeneration if explicit("WINMAC_METALFX_FG_EXPLICIT") => None,
+        Target::FrameGenerationClean if explicit("WINMAC_METALFX_FG_CLEAN_EXPLICIT") => None,
+        _ => saved,
+    }
+}
+
+#[test]
+fn explicit_frame_options_override_only_their_own_saved_choice() {
+    use Target::{FrameCounter, FrameGeneration, FrameGenerationClean};
+    let fg = |key: &str| key == "WINMAC_METALFX_FG_EXPLICIT";
+    let clean = |key: &str| key == "WINMAC_METALFX_FG_CLEAN_EXPLICIT";
+    for saved in [None, Some(0), Some(1)] {
+        assert_eq!(launch_pick(FrameGeneration, saved, fg), None);
+        assert_eq!(launch_pick(FrameGeneration, saved, clean), saved);
+        assert_eq!(launch_pick(FrameGenerationClean, saved, clean), None);
+        assert_eq!(launch_pick(FrameGenerationClean, saved, fg), saved);
+        assert_eq!(launch_pick(FrameCounter, saved, |_| true), saved);
+        assert_eq!(launch_pick(FrameGeneration, saved, |_| false), saved);
+    }
+}
+
 struct Opt {
     def: &'static Setting,
-    /// The file's value, which is also this run's.
+    /// The choice for this run. None uses the launcher's value.
     wanted: Pick,
 }
 
@@ -244,7 +267,10 @@ pub fn load(path: PathBuf, drawn: bool) {
             ),
         }
     }
-    for o in &opts {
+    // The launcher also supplies defaults. Only explicit switches override
+    // the saved choice for this launch. Keep the file and live menu editable.
+    for o in &mut opts {
+        o.wanted = launch_pick(o.def.target, o.wanted, |key| std::env::var(key).as_deref() == Ok("1"));
         ours(o.def.target, o.written());
     }
     let set: Vec<String> = opts

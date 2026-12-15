@@ -208,6 +208,8 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # MetalFX frame interpolation: a frame made between every two the title presents, from the temporal upscale's depth and
   # motion vectors (macOS 26 or later; needs WINMAC_FIDELITYFX_METALFX=temporal). A fast pan shows streaks at the edge of
   # made frames, and the real frame is shown half a frame later. 0 turns it off.
+  # Only a caller-supplied switch takes precedence over settings.ini.
+  export WINMAC_METALFX_FG_EXPLICIT="${WINMAC_METALFX_FG:+1}"
   d WINMAC_METALFX_FG 1
   # A wrap that overlaps no other is added without the lock that every heap slot built on a recording thread reads
   # (recording threads stood 7 ms of a 49 ms frame on it; 2 to 4 ms shorter frames at like load). 0 turns it off.
@@ -222,6 +224,8 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_METAL_TARGET_EVICT 1
   # Repair invalid motion with the title's camera, keeping valid vectors at depth edges.
   # The guard corrects outliers in generated frames when both rendered frames agree.
+  # Only a caller-supplied switch takes precedence over settings.ini.
+  export WINMAC_METALFX_FG_CLEAN_EXPLICIT="${WINMAC_METALFX_FG_CLEAN:+1}"
   d WINMAC_METALFX_FG_CLEAN 1
   d WINMAC_METALFX_FG_PRESERVE 1
   d WINMAC_METALFX_FG_GUARD 1

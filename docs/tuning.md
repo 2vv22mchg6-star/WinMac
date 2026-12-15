@@ -294,6 +294,12 @@ frame_counter = on
 mouse_speed = 1x
 ```
 
+With the native Metal launcher, an explicit `WINMAC_METALFX_FG=0` or
+`WINMAC_METALFX_FG=1` overrides `frame_generation` for that launch.
+`WINMAC_METALFX_FG_CLEAN` works the same way for `frame_generation_cleanup`.
+Omit either switch to use its saved setting. Launching leaves the file
+unchanged. You can still change and save either option in F10.
+
 A value the option does not take is reported in the log and ignored. Keys from older versions are left in the file and not used.
 
 ---
