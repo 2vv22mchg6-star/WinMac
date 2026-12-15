@@ -1567,6 +1567,54 @@ impl Recording {
         Some(p)
     }
 
+    /// ActivateRays normally initializes this buffer before EvaluateRayRequests
+    /// adds validity flags to its packed directions. When activation is skipped,
+    /// the memory can still contain three-word hits from RaytraceVBuffer.
+    /// Start with the same zeroed storage as an unaliased allocation. Setting
+    /// bit 31 here would reject every ray before evaluation.
+    fn initialize_probe_rays(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
+        let Some((shader, _)) = p.stages.first() else { return };
+        // CS_ScreenProbes_EvaluateRayRequests, with and without ray binning.
+        if !matches!(shader.hash.as_str(), "cb6adcc6da2613ff" | "aff1236477734c5c") {
+            return;
+        }
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var("WINMAC_METAL_INIT_PROBE_RAYS").as_deref() == Ok("1"))
+            || crate::ray_skip::parts_at(false) & crate::ray_skip::ACTIVATE == 0
+            || crate::pipeline::builder_runs()
+        {
+            return;
+        }
+
+        // Both programs read and write a uint per ray at table 1, byte 416.
+        let Some(&Root::Table(table)) = self.roots[1].get(1) else { return };
+        let Some(view) = crate::descriptor::view(table + 416) else { return };
+        if !matches!(&*view, crate::descriptor::View::Unordered(..) | crate::descriptor::View::Placed(true, ..)) {
+            return;
+        }
+        let Some((va, size)) = crate::descriptor::host::buffer_range(&view) else { return };
+        self.clear_probe_directions(va, size);
+    }
+
+    fn clear_probe_directions(&mut self, va: u64, size: u64) {
+        // One 32-bit direction per lane, 128 lanes per probe.
+        if size == 0 || !size.is_multiple_of(128 * 4) || size > 16 * 1024 * 1024 {
+            return;
+        }
+        let Some(place) = self.translate_cached(va, size) else { return };
+        if (place.left as u64) < size {
+            return;
+        }
+        let stream = &mut self.current.stream;
+        stream.barrier();
+        stream.fill(place.handle, place.offset, size, 0);
+        stream.fix_place(0, 1, va, size);
+        stream.barrier();
+        self.current.gpu_writes.push((va as usize, size as usize));
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| tracing::info!(size, "Metal initialized probe ray directions before evaluation"));
+    }
+
     /// Runs `WINMAC_AMBIENT=estimate` passes on Metal right after matching
     /// compute dispatches (matching `draw::State::ambient`).
     fn ambient(&mut self, p: &crate::pipeline::metal::MetalPipeline) {
@@ -2374,6 +2422,7 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             }
         }
         r.apply_pending_twin_uses();
+        r.initialize_probe_rays(p);
         r.current.stream.dispatch(p.handle, p.threads, heaps, &args, groups);
         r.current.stream.fix_bytes(&arg_fixes);
         r.arg_buf = args;
@@ -2976,6 +3025,7 @@ impl Recording {
             if let Some(wait) = drain_before(self.pipeline as This) {
                 self.current.stream.drain(wait);
             }
+            self.initialize_probe_rays(p);
             let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
             self.current.stream.indirect(what, at, stride, max, counted, widest);
             fix_indirect(&mut self.current.stream);
@@ -4186,6 +4236,33 @@ mod tests {
             crate::metal::memory::unwrap(at(b).0 as usize, 0);
         }
         m.release(pipeline.handle);
+    }
+
+    #[test]
+    fn skipped_probe_activation_clears_only_the_direction_range() {
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED skipped_probe_activation_clears_only_the_direction_range: no Metal bridge");
+            return;
+        };
+        let buffer = test_buffer(1 << 16);
+        let (at, len) = buffer_bytes(buffer).expect("buffer memory");
+        crate::metal::memory::wrap(at as usize, len as usize);
+        // SAFETY: the entire test buffer is idle until submission.
+        unsafe { std::ptr::write_bytes(at.cast::<u8>(), 0x5a, len as usize) };
+        let mut r = Recording::default();
+        let start = at as u64 + 512;
+        r.clear_probe_directions(start, 508);
+        assert!(r.current.gpu_writes.is_empty());
+        r.clear_probe_directions(start, 1024);
+        assert_eq!(r.current.gpu_writes, [(start as usize, 1024)]);
+        let serial = m.submit(&mut r.current.stream).expect("submit");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        // SAFETY: the GPU is done and the wrap is still live.
+        let bytes = unsafe { std::slice::from_raw_parts(at.cast::<u8>(), len as usize) };
+        assert!(bytes[..512].iter().all(|&v| v == 0x5a));
+        assert!(bytes[512..1536].iter().all(|&v| v == 0));
+        assert!(bytes[1536..].iter().all(|&v| v == 0x5a));
+        crate::metal::memory::unwrap(at as usize, 0);
     }
 
     /// Verifies blit-based depth-twin sync (twin -> depth/stencil -> twin) for
