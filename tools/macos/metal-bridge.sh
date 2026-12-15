@@ -5455,29 +5455,107 @@ static const char *AMBIENT_SOURCE =
     "    float has = luma(c.xyz);\n"
     "    if (has > cap) scattered.write(float4(c.xyz * (cap / has), c.w), at);\n"
     "}\n"
-    "kernel void ambient_hold(device const float4 *cells [[buffer(0)]], device const float4 *points [[buffer(1)]],\n"
-    "                         constant AmbientSet &s [[buffer(2)]], texture2d<uint, access::read_write> light [[texture(0)]],\n"
-    "                         uint2 at [[thread_position_in_grid]]) {\n"
-    "    if (at.x >= s.width || at.y >= s.height) return;\n"
-    "    uint2 q = min(uint2((float2(at) + 0.5f) / float2(s.width, s.height) * float2(PX, PY)), uint2(PX - 1u, PY - 1u));\n"
-    "    uint at0 = (q.y * PX + q.x) * 3u;\n"
-    "    float3 seen_there = float3(points[at0].w, points[at0 + 1u].w, points[at0 + 2u].w);\n"
-    "    float cap = max(luma(mix(seen_there, cells[CELLS].xyz, s.mean_part)) * s.level, luma(cells[FLOOR_AT].xyz)) * s.held;\n"
-    "    float3 there = unpack9995(light.read(at).x);\n"
-    "    float has = luma(there);\n"
-    "    if (has > cap) {\n"
-    "        light.write(uint4(pack9995(there * (cap / has)), 0u, 0u, 0u), at);\n"
-    "    } else if (s.reflect_least > 0.0f) {\n"
-    "        float3 around = mix(seen_there, cells[CELLS].xyz, s.mean_part) * s.level;\n"
-    "        if (luma(around) < luma(cells[FLOOR_AT].xyz)) around = cells[FLOOR_AT].xyz;\n"
-    "        float3 least = around * s.reflect_least;\n"
-    "        if (has < luma(least)) light.write(uint4(pack9995(least), 0u, 0u, 0u), at);\n"
+    "static inline float3 sample_points_bilinear(device const float4 *points, float2 uv) {\n"
+    "    float2 g = uv * float2(PX, PY) - 0.5f;\n"
+    "    int2 g0 = int2(floor(g)); float2 f = g - float2(g0);\n"
+    "    float3 acc = float3(0.0f);\n"
+    "    for (int k = 0; k < 4; k++) {\n"
+    "        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX - 1, PY - 1));\n"
+    "        float bx = (k & 1) != 0 ? f.x : 1.0f - f.x; float by = (k >> 1) != 0 ? f.y : 1.0f - f.y;\n"
+    "        uint at0 = uint(q.y * int(PX) + q.x) * 3u;\n"
+    "        acc += (bx * by) * float3(points[at0].w, points[at0 + 1u].w, points[at0 + 2u].w);\n"
     "    }\n"
+    "    return acc;\n"
+    "}\n"
+    "static inline float3 sample_points_depth(device const float4 *cells, device const float4 *points,\n"
+    "    texture2d<float, access::read> depth, float2 uv, float2 dsize, float near_z, float tan_y) {\n"
+    "    float3 c = seen(depth, int2(uv * dsize), dsize, near_z, tan_y);\n"
+    "    float2 g = uv * float2(PX, PY) - 0.5f;\n"
+    "    int2 g0 = int2(floor(g)); float2 f = g - float2(g0);\n"
+    "    float3 acc = float3(0.0f); float sum = 0.0f, best_err = 1e9f;\n"
+    "    for (int k = 0; k < 4; k++) {\n"
+    "        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX - 1, PY - 1));\n"
+    "        float z = seen(depth, int2((float2(q) + 0.5f) * dsize / float2(PX, PY)), dsize, near_z, tan_y).z;\n"
+    "        float bx = (k & 1) != 0 ? f.x : 1.0f - f.x; float by = (k >> 1) != 0 ? f.y : 1.0f - f.y;\n"
+    "        float err = abs(z - c.z) / max(c.z, 1e-4f);\n"
+    "        best_err = min(best_err, abs(z - c.z) / max(min(z, c.z), 1e-4f));\n"
+    "        float w = (bx * by + 1e-3f) / (0.02f + err);\n"
+    "        uint at0 = uint(q.y * int(PX) + q.x) * 3u;\n"
+    "        acc += w * float3(points[at0].w, points[at0 + 1u].w, points[at0 + 2u].w); sum += w;\n"
+    "    }\n"
+    "    float3 seen_there = acc / sum;\n"
+    "    if (best_err > 0.15f) {\n"
+    "        float r2 = 0.25f + 0.0025f * c.z * c.z, whole = 0.0f; float3 ls = float3(0.0f);\n"
+    "        for (uint ci = 0u; ci < CCELLS; ci++) {\n"
+    "            float4 cp = cells[COARSE_P + ci];\n"
+    "            float3 dv = cp.xyz - c; float cw = cp.w / (dot(dv, dv) + r2);\n"
+    "            whole += cw; ls += cw * cells[COARSE_L + ci].xyz;\n"
+    "        }\n"
+    "        float blend = saturate((best_err - 0.15f) / 0.15f);\n"
+    "        seen_there = mix(seen_there, ls / max(whole, 1e-6f), blend * blend * (3.0f - 2.0f * blend));\n"
+    "    }\n"
+    "    return seen_there;\n"
+    "}\n"
+    "kernel void ambient_hold(device const float4 *cells [[buffer(0)]], device const float4 *points [[buffer(1)]],\n"
+    "    constant AmbientSet &s [[buffer(2)]], texture2d<uint, access::read_write> light [[texture(0)]],\n"
+    "    texture2d<float, access::read> depth [[texture(1)]], uint2 at [[thread_position_in_grid]]) {\n"
+    "    if (at.x >= s.width || at.y >= s.height) return;\n"
+    "    uint raw = light.read(at).x;\n"
+    "    if (s.reflect_least < 0.0f && raw == 0u) return;\n"
+    "    float2 size = float2(s.width, s.height);\n"
+    "    float2 uv = (float2(at) + 0.5f) / size;\n"
+    "    float3 seen_there = (s.flat != 0u)\n"
+    "        ? sample_points_bilinear(points, uv)\n"
+    "        : sample_points_depth(cells, points, depth, uv, size, s.near_z, s.tan_y);\n"
+    "    float3 around = mix(seen_there, cells[CELLS].xyz, s.mean_part) * s.level;\n"
+    "    if (luma(around) < luma(cells[FLOOR_AT].xyz)) around = cells[FLOOR_AT].xyz;\n"
+    "    float around_luma = max(luma(around), 1e-6f);\n"
+    "    float cap = around_luma * s.held;\n"
+    "    float3 there = unpack9995(raw);\n"
+    "    float has = luma(there);\n"
+    "    float max_c = max(there.x, max(there.y, there.z));\n"
+    "    float min_c = min(there.x, min(there.y, there.z));\n"
+    "    if (s.reflect_least < 0.0f) {\n"
+    "        if (has > cap) {\n"
+    "            light.write(uint4(pack9995(around * s.held), 0u, 0u, 0u), at);\n"
+    "        } else if (has > 1e-4f && (max_c > has * 2.2f || min_c < 0.05f * max_c)) {\n"
+    "            light.write(uint4(pack9995(around * (has / around_luma)), 0u, 0u, 0u), at);\n"
+    "        }\n"
+    "        return;\n"
+    "    }\n"
+    "    if (has > cap) {\n"
+    "        float3 scaled = there * (cap / has);\n"
+    "        float over = saturate((has / max(cap, 1e-6f) - 32.0f) / 64.0f);\n"
+    "        float neon = saturate((max_c / max(has, 1e-6f) - 2.4f) / 0.8f);\n"
+    "        float pure_cg = (min_c < 0.02f * max_c && has > cap * 4.0f) ? 1.0f : 0.0f;\n"
+    "        float desat = max(over, max(neon, pure_cg));\n"
+    "        light.write(uint4(pack9995(mix(scaled, around * s.held, desat)), 0u, 0u, 0u), at);\n"
+    "    } else if (s.reflect_least > 0.0f && has < around_luma * s.reflect_least) {\n"
+    "        light.write(uint4(pack9995(around * s.reflect_least), 0u, 0u, 0u), at);\n"
+    "    } else if (has > 1e-4f && (max_c > has * 2.4f || (min_c < 0.02f * max_c && has > cap * 0.4f))) {\n"
+    "        float neon = saturate((max_c / max(has, 1e-6f) - 2.4f) / 0.8f);\n"
+    "        float desat = (min_c < 0.02f * max_c && has > cap * 0.4f) ? max(neon, 0.85f) : neon;\n"
+    "        light.write(uint4(pack9995(mix(there, around * (has / around_luma), desat)), 0u, 0u, 0u), at);\n"
+    "    }\n"
+    "}\n"
+    "kernel void ambient_hold_f(device const float4 *cells [[buffer(0)]], device const float4 *points [[buffer(1)]],\n"
+    "    constant AmbientSet &s [[buffer(2)]], texture2d<float, access::read_write> light [[texture(0)]],\n"
+    "    texture2d<float, access::read> depth [[texture(1)]], uint2 at [[thread_position_in_grid]]) {\n"
+    "    if (at.x >= s.width || at.y >= s.height) return;\n"
+    "    float2 uv = (float2(at) + 0.5f) / float2(s.width, s.height);\n"
+    "    float3 seen_there = (s.flat != 0u || s.sky_width == 0u || s.sky_height == 0u)\n"
+    "        ? sample_points_bilinear(points, uv)\n"
+    "        : sample_points_depth(cells, points, depth, uv, float2(s.sky_width, s.sky_height), s.near_z, s.tan_y);\n"
+    "    float cap = max(luma(mix(seen_there, cells[CELLS].xyz, s.mean_part)) * s.level, luma(cells[FLOOR_AT].xyz)) * s.held;\n"
+    "    float4 there = light.read(at);\n"
+    "    float has = luma(there.xyz);\n"
+    "    if (!(has >= 0.0f && has < 65100.0f)) light.write(float4(0.0f, 0.0f, 0.0f, there.w), at);\n"
+    "    else if (has > cap) light.write(float4(there.xyz * (cap / has), there.w), at);\n"
     "}\n";
 
 static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
 {
-    static id<MTLComputePipelineState> made[7];
+    static id<MTLComputePipelineState> made[8];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         ambient_cells = [device newBufferWithLength:(2 * 2304 + 2 + 2 * 144) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
@@ -5506,8 +5584,8 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
         }
         id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:AMBIENT_SOURCE] options:co error:&e];
         if (!l) fprintf(stderr, "winmac_metal: ambient library failed: %s\n", e.localizedDescription.UTF8String ?: "?");
-        static NSString *names[7] = {@"ambient_keep", @"ambient_mean", @"ambient_place", @"ambient_gather", @"ambient_raise", @"ambient_air", @"ambient_hold"};
-        for (int i = 0; i < 7; i++) {
+        static NSString *names[8] = {@"ambient_keep", @"ambient_mean", @"ambient_place", @"ambient_gather", @"ambient_raise", @"ambient_air", @"ambient_hold", @"ambient_hold_f"};
+        for (int i = 0; i < 8; i++) {
             id<MTLFunction> f = [l newFunctionWithName:names[i]];
             made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
             if (!made[i]) fprintf(stderr, "winmac_metal: ambient[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
@@ -5543,7 +5621,7 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
                 fprintf(stderr, "winmac_metal: ambient depth cache unavailable, using original pipelines\n");
         }
     });
-    return pass < 7 ? made[pass] : nil;
+    return pass < 8 ? made[pass] : nil;
 }
 
 static id<MTLComputePipelineState> clamp_batch_pipeline(void)
@@ -7929,8 +8007,8 @@ static NTSTATUS submit(void *p)
                 depth_gather = store_depth ? o : NULL;
                 if (store_depth) ap = cached_gather;
                 if (use_depth) ap = cached_raise;
-                static const MTLSize tgs[7] = {
-                    {8, 4, 1}, {1, 1, 1}, {8, 4, 1}, {8, 2, 1}, {8, 8, 1}, {8, 8, 2}, {8, 8, 1}
+                static const MTLSize tgs[8] = {
+                    {8, 4, 1}, {1, 1, 1}, {8, 4, 1}, {8, 2, 1}, {8, 8, 1}, {8, 8, 2}, {8, 8, 1}, {8, 8, 1}
                 };
                 // The stream counts 8x8 shading tiles. Combine 4x4 of them;
                 // ambient_raise bounds-checks the last partial row and column.
