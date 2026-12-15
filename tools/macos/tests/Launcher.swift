@@ -3,6 +3,25 @@ import Foundation
 
 @main
 struct LauncherTests {
+    // Build just the DOS, COFF and fixed optional headers for the launcher preflight.
+    static func peHeader(machine: UInt16 = 0x8664, magic: UInt16 = 0x020b,
+                         offset: UInt32 = 0x80, optionalSize: UInt16 = 112) -> Data {
+        let pe = 0x80
+        var bytes = Data(repeating: 0, count: pe + 24 + 112)
+        func put<T: FixedWidthInteger>(_ value: T, at start: Int) {
+            withUnsafeBytes(of: value.littleEndian) {
+                bytes.replaceSubrange(start..<(start + $0.count), with: $0)
+            }
+        }
+        bytes.replaceSubrange(0..<2, with: [0x4d, 0x5a])
+        put(offset, at: 0x3c)
+        bytes.replaceSubrange(pe..<(pe + 4), with: [0x50, 0x45, 0, 0])
+        put(machine, at: pe + 4)
+        put(optionalSize, at: pe + 20)
+        put(magic, at: pe + 24)
+        return bytes
+    }
+
     static func main() throws {
         precondition(Settings.validCustomKey("WINMAC_OVERRIDE_2"))
         precondition(!Settings.validCustomKey("WINMAC_BAD; echo"))
@@ -23,7 +42,7 @@ struct LauncherTests {
         """.write(to: stub, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stub.path)
         let exe = temp.appendingPathComponent("Player's Game.exe")
-        try Data().write(to: exe)
+        try peHeader().write(to: exe)
         var settings = Settings(exe: exe.path, folder: temp.path)
         precondition(settings.environment["WINMAC_PREWARM"] == nil)
         settings.values["WINMAC_PREWARM"] = "only"
@@ -44,6 +63,54 @@ struct LauncherTests {
         settings.migrateAspectRatio()
         precondition(settings.extra[aspect] == nil && settings.environment[aspect] == nil)
         precondition(settings.problem(root: repo) == nil)
+        var candidate = settings
+        let link = temp.appendingPathComponent("Player's Game Link.EXE")
+        try fm.createSymbolicLink(at: link, withDestinationURL: exe)
+        candidate.exe = link.path
+        precondition(candidate.problem(root: repo) == nil)
+
+        var invalidSignature = peHeader()
+        invalidSignature[0x82] = 1
+        let malformed = "The selected .exe has a missing or damaged PE header."
+        let invalidCases: [(String, Data, String)] = [
+            ("PE32", peHeader(machine: 0x014c, magic: 0x010b, optionalSize: 96),
+             "This game .exe is 32-bit (PE32)."),
+            ("ARM64", peHeader(machine: 0xaa64), "This game .exe uses ARM64."),
+            ("unknown machine", peHeader(machine: 0x1234), "This game .exe uses an unsupported CPU architecture"),
+            ("empty", Data(), malformed),
+            ("non-PE", Data((0..<160).map { UInt8(truncatingIfNeeded: $0 * 73 + 11) }), malformed),
+            ("truncated DOS header", Data(peHeader().prefix(63)), malformed),
+            ("truncated COFF header", Data(peHeader().prefix(0x80 + 23)), malformed),
+            ("truncated optional header", Data(peHeader().dropLast()), malformed),
+            ("oversized optional header", peHeader(optionalSize: .max), malformed),
+            ("undersized optional header", peHeader(optionalSize: 2), malformed),
+            ("unknown optional magic", peHeader(magic: 0), malformed),
+            ("overlapping PE offset", peHeader(offset: 63), malformed),
+            ("offset past EOF", peHeader(offset: 4096), malformed),
+            ("extreme PE offset", peHeader(offset: .max), malformed),
+            ("invalid PE signature", invalidSignature, malformed)
+        ]
+        let invalid = temp.appendingPathComponent("Invalid.exe")
+        candidate.exe = invalid.path
+        var failures: [String] = []
+        for (label, bytes, expected) in invalidCases {
+            try bytes.write(to: invalid)
+            let problem = candidate.problem(root: repo)
+            if problem?.hasPrefix(expected) != true {
+                failures.append("\(label) reported \(problem ?? "no error")")
+            }
+        }
+        let fifo = temp.appendingPathComponent("Pipe.exe")
+        precondition(mkfifo(fifo.path, 0o600) == 0)
+        candidate.exe = fifo.path
+        if candidate.problem(root: repo)?.contains("regular file") != true {
+            failures.append("named pipe did not report a regular-file error")
+        }
+        if !failures.isEmpty {
+            throw NSError(domain: "Launcher executable preflight", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: failures.joined(separator: "; ")])
+        }
+        print("Launcher executable preflight passed (2 valid and \(invalidCases.count + 1) rejected)")
         settings.folder = repo.path
         precondition(settings.problem(root: repo) != nil)
         settings.folder = temp.path

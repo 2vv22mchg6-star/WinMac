@@ -233,7 +233,62 @@ struct Settings: Codable {
         }
         if exe.isEmpty || !exe.lowercased().hasSuffix(".exe") { return "Choose your game’s .exe file." }
         if folder.isEmpty { return "Choose your game folder." }
-        return nil
+        return executableProblem()
+    }
+
+    /// Quick header check before launch. The loader still validates the PE image.
+    private func executableProblem() -> String? {
+        let choose = "Choose the 64-bit x86 (AMD64 PE32+) .exe from your game dump."
+        let malformed = "The selected .exe has a missing or damaged PE header. " + choose
+        let unreadable = "Could not read the selected .exe. Check its permissions or choose another file."
+
+        // Nonblocking open avoids waiting on a FIFO. Inspect the opened file so symlinks still work.
+        let fd = open(exe, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return unreadable }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { return unreadable }
+        guard (info.st_mode & S_IFMT) == S_IFREG else {
+            return "Choose a regular file for the game .exe."
+        }
+
+        let dosSize = 64
+        let coffEnd = 24  // PE signature (4 bytes) and COFF header (20 bytes).
+        let prefixSize = coffEnd + 2  // Include the optional header magic.
+        func word(_ bytes: Data, at offset: Int) -> UInt16 {
+            UInt16(bytes[offset]) | (UInt16(bytes[offset + 1]) << 8)
+        }
+
+        do {
+            guard let dos = try file.read(upToCount: dosSize), dos.count == dosSize,
+                  word(dos, at: 0) == 0x5a4d else { return malformed }
+            // e_lfanew is a signed 32-bit offset. Widen before doing any offset arithmetic.
+            let peOffset = Int64(word(dos, at: 0x3c)) | (Int64(word(dos, at: 0x3e)) << 16)
+            guard peOffset >= Int64(dosSize), peOffset <= Int64(Int32.max),
+                  peOffset + Int64(prefixSize) <= info.st_size else { return malformed }
+            try file.seek(toOffset: UInt64(peOffset))
+            guard let pe = try file.read(upToCount: prefixSize), pe.count == prefixSize,
+                  pe.prefix(4).elementsEqual([0x50, 0x45, 0, 0]) else { return malformed }
+
+            let optionalSize = Int64(word(pe, at: 20))
+            guard optionalSize >= 2, peOffset + Int64(coffEnd) + optionalSize <= info.st_size else {
+                return malformed
+            }
+            let magic = word(pe, at: coffEnd)
+            if magic == 0x010b { return "This game .exe is 32-bit (PE32). " + choose }
+            // The fixed PE32+ optional header is 112 bytes, before any data-directory entries.
+            guard magic == 0x020b, optionalSize >= 112 else { return malformed }
+
+            let machine = word(pe, at: 4)
+            if machine == 0xaa64 { return "This game .exe uses ARM64. " + choose }
+            guard machine == 0x8664 else {
+                return String(format: "This game .exe uses an unsupported CPU architecture (0x%04X). ", machine) + choose
+            }
+            return nil
+        } catch {
+            return unreadable
+        }
     }
 
     func process(root: URL, prepareRecent: Bool = false) -> Process {
