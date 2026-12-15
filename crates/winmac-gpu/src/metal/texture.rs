@@ -2870,12 +2870,28 @@ pub(crate) fn take_verify_hits() -> (u64, u64) {
     (ZERO_PAGE_HITS.swap(0, Ordering::Relaxed), CLEAN_PLAN_SKIPS.swap(0, Ordering::Relaxed))
 }
 
+/// Scan 64 bytes at a time without reading a second, zero-filled page.
+/// Adapted from fds-flash 9c6b31e (metal/texture.rs, is_all_zero).
+#[inline]
+fn is_all_zero(bytes: &[u8]) -> bool {
+    let (blocks, rest) = bytes.as_chunks::<64>();
+    for block in blocks {
+        let mut bits = 0u64;
+        for &word in block.as_chunks::<8>().0 {
+            bits |= u64::from_ne_bytes(word);
+        }
+        if bits != 0 {
+            return false;
+        }
+    }
+    rest.iter().all(|&b| b == 0)
+}
+
 /// [`hash_bytes`] of a page whose last hash was `previous`: with `fast`, a
 /// page last all zero that still is gives `1` without hashing.
 #[inline]
 fn verify_page_hash(bytes: &[u8], previous: u64, fast: bool, hits: &mut u64) -> u64 {
-    static ZERO: [u8; crate::watch::PAGE] = [0; crate::watch::PAGE];
-    if fast && previous == 1 && ZERO.get(..bytes.len()) == Some(bytes) {
+    if fast && previous == 1 && bytes.len() <= crate::watch::PAGE && is_all_zero(bytes) {
         *hits += 1;
         return 1;
     }
@@ -3891,6 +3907,51 @@ impl MetalTexture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_scan_checks_each_byte_of_unaligned_blocks_and_tails() {
+        let mut data = [0xff; 192];
+        for n in 0..=190 {
+            let bytes = &mut data[1..1 + n];
+            bytes.fill(0);
+            assert!(is_all_zero(bytes));
+            for i in 0..n {
+                bytes[i] = 1 << (i % 8);
+                assert!(!is_all_zero(bytes), "missed byte {i} of {n}");
+                bytes[i] = 0;
+            }
+        }
+    }
+
+    /// Compare the old static-page check and the scan over the same 64 MiB.
+    #[test]
+    #[ignore = "a timing"]
+    fn zero_scan_throughput() {
+        use std::hint::black_box;
+        static ZERO: [u8; crate::watch::PAGE] = [0; crate::watch::PAGE];
+        let data = vec![0u8; 64 << 20];
+        for size in [4096, crate::watch::PAGE] {
+            let mut times = [Vec::new(), Vec::new()];
+            for round in 0..11 {
+                for method in [round % 2, 1 - round % 2] {
+                    let start = std::time::Instant::now();
+                    for page in data.chunks(size) {
+                        let page = black_box(page);
+                        black_box(if method == 0 {
+                            ZERO.get(..page.len()) == Some(page)
+                        } else {
+                            is_all_zero(page)
+                        });
+                    }
+                    times[method].push(start.elapsed());
+                }
+            }
+            for samples in &mut times {
+                samples.sort();
+            }
+            eprintln!("{size} bytes: static {:?}, scan {:?} (median of 11)", times[0][5], times[1][5]);
+        }
+    }
 
     /// The zero-page comparison gives what the full
     /// hash gives, for zero and changed pages of every length up to a page.
