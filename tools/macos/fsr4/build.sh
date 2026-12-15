@@ -130,6 +130,7 @@ cat > "$tmp/winmac_fsr4.h" <<'HEADER'
 #pragma once
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
+#import <objc/message.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -387,7 +388,14 @@ int winmac_fsr4_encode(id<MTLCommandBuffer> cb, id<MTLFXTemporalScaler> scaler, 
     f.mvScaleY = scaler.motionVectorScaleY;
     f.preExposure = scaler.preExposure;
     f.reset = scaler.reset;
-    f.depthReversed = scaler.depthReversed;
+    // macOS 27.2 names the private scaler's getter depthReversed while the header still says
+    // isDepthReversed: ask before reading, and fall back to the bridge's own flag bit (8).
+    if ([scaler respondsToSelector:@selector(isDepthReversed)])
+        f.depthReversed = scaler.depthReversed;
+    else if ([scaler respondsToSelector:@selector(depthReversed)])
+        f.depthReversed = ((BOOL (*)(id, SEL))objc_msgSend)(scaler, @selector(depthReversed));
+    else
+        f.depthReversed = !!(flags & 8);
     f.outputResMV = !!(flags & 2);
     f.jitteredMV = !!(flags & 4);
     f.autoExposure = f.exposure == nil;
