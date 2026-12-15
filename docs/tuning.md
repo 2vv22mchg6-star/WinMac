@@ -146,6 +146,8 @@ defaults. A new output size may need several starts to warm the shader cache.
 The profile is off by default. Other families and unavailable probes leave
 the launcher defaults unchanged. Omit `WINMAC_APPLE78` to turn it off.
 
+For single uncounted dispatches, `WINMAC_METAL_DIRECT_INDIRECT_COMPUTE=3` fences after explicit barriers only. Use mode 2 if the producer can write arguments without a barrier.
+
 On M2 the profile sets `WINMAC_METAL_DIRECT_INDIRECT_COMPUTE=4`.
 It keeps the mode 2 fence after a barrier. On a pipeline change it skips
 the fence only when consecutive single-record indirect dispatches read

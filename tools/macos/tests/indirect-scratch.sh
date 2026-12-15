@@ -26,8 +26,8 @@ int main(void)
         assert(clamp_bytes(command, mode) == (direct ? 0 : 48 + 16 * ((payload + 15) / 16)));
     }
     for (int mode = 0; mode <= 4; mode++) {
-        assert(indirect_fence_for(mode, 1, 1, 7, 7) == (mode == 2 || mode == 4 ? IND_BARRIER : IND_NONE));
-        assert(indirect_fence_for(mode, 1, 0, 7, 7) == (mode == 2 || mode == 4 ? IND_BARRIER : IND_NONE));
+        assert(indirect_fence_for(mode, 1, 1, 7, 7) == (mode >= 2 ? IND_BARRIER : IND_NONE));
+        assert(indirect_fence_for(mode, 1, 0, 7, 7) == (mode >= 2 ? IND_BARRIER : IND_NONE));
         assert(indirect_fence_for(mode, 0, 0, 7, 8) == IND_NONE);
         assert(indirect_fence_for(mode, 0, 1, 7, 7) == (mode == 2 ? IND_SWITCH : IND_NONE));
         enum indirect_fence expected = mode == 2 || mode == 4 ? IND_SWITCH : IND_NONE;

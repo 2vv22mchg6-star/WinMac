@@ -5126,7 +5126,7 @@ static inline int direct_dispatch(const u64 *o, int mode)
 enum indirect_fence { IND_NONE, IND_BARRIER, IND_SWITCH };
 static inline enum indirect_fence indirect_fence_for(int mode, int barrier, int changed, u64 previous, u64 buffer)
 {
-    if (mode != 2 && mode != 4) return IND_NONE;
+    if (mode != 2 && mode != 3 && mode != 4) return IND_NONE;
     if (barrier) return IND_BARRIER;
     if (changed && (mode == 2 || (mode == 4 && previous != buffer))) return IND_SWITCH;
     return IND_NONE;
@@ -5847,6 +5847,7 @@ static NTSTATUS submit(void *p)
         // dispatch of one record and no count buffer runs from the title's own arguments, with no clamp dispatch
         // ahead of it and no encoder ended for one. `1`: always. `2`: the encoder is ended first (a fence) where
         // work of this encoder may have written the arguments: after a barrier, or where the pipeline changes.
+        // 3 fences after explicit barriers only.
         // 4 relaxes mode 2 only between consecutive indirect consumers of the same argument buffer.
         // This assumes the title marks writes between those consumers with a barrier.
         // The clamp it leaves out caps a record's groups; a title's record of garbage is the GPU's to run.
