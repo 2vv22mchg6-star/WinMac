@@ -109,6 +109,9 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # rate and GPU time were the same with and without them (27.9 fps, 35.1 ms). 0 turns each off.
   d WINMAC_AUDIO_PRIORITY 1
   d WINMAC_PROCESS_PRIORITY 1
+  # The title's Sleep without Wine's yield: with every core busy the yield held the mixer's pacing thread back for
+  # 10 ms at a time and the sound stuttered (docs/tuning.md). 0 gives Wine's own Sleep back.
+  d WINMAC_SLEEP_DIRECT 1
   # Merge larger batches under backlog and reuse unchanged encoder bindings.
   d WINMAC_PACKET_WINDOW 1
   d WINMAC_BIND_REUSE 1

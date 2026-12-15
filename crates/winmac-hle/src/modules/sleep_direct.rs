@@ -1,4 +1,4 @@
-//! macOS port (`WINMAC_SLEEP_DIRECT`; off unless set): the title's `Sleep`
+//! macOS port (`WINMAC_SLEEP_DIRECT`; off in the code, the Mac launcher sets `1`): the title's `Sleep`
 //! without Wine's yield.
 //!
 //! Wine's `NtDelayExecution` calls `sched_yield` before every sleep, and for
