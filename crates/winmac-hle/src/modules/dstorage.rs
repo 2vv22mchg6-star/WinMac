@@ -142,7 +142,19 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, path: name });
+    let cache_id = if super::dscache::any_on() {
+        super::dscache::FileId::from_file(&name, &file)
+    } else {
+        None
+    };
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File {
+            file,
+            path: name,
+            cache_id,
+        },
+    );
     put(out, file)
 }
 
@@ -274,6 +286,8 @@ struct File {
     file: std::fs::File,
     /// As the title named it (diagnostics).
     path: String,
+    /// Normalized file identity for `dscache` when enabled.
+    cache_id: Option<super::dscache::FileId>,
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -1191,6 +1205,54 @@ fn execute(request: &Request, input: &mut Vec<u8>) -> Result<(), HRESULT> {
         return into_destination(request, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
+    let cache_target = if options & MEMORY_SOURCE == 0 {
+        let pool_info = if bc != 0 && super::dscache::bcpack_on() {
+            Some((super::dscache::bcpack_pool(), "bcpack"))
+        } else if bc == 0 && options & ZLIB != 0 && super::dscache::zlib_on() {
+            Some((super::dscache::zlib_pool(), "zlib"))
+        } else {
+            None
+        };
+        pool_info.and_then(|(pool, label)| {
+            // SAFETY: file-backed request source is an `Instance<File>` we created.
+            let id = unsafe { &*request.source.cast::<Instance<File>>() }
+                .state
+                .cache_id
+                .as_ref()?;
+            let key = super::dscache::Key::new(
+                id,
+                request.offset,
+                [
+                    request.source_size,
+                    request.intermediate_size,
+                    request.destination_size,
+                ],
+                options & (ZLIB | BCPACK),
+            );
+            Some((pool, label, key))
+        })
+    } else {
+        None
+    };
+    let cached_hit = if let Some((pool, label, ref key)) = cache_target {
+        pool.maybe_log(label);
+        let hit = pool.get(key);
+        if let Some(ref bytes) = hit
+            && !super::dscache::check_on()
+        {
+            if bytes.len() <= size {
+                into_destination(request, bytes.len(), |out| {
+                    out[..bytes.len()].copy_from_slice(bytes);
+                    Ok(bytes.len())
+                })?;
+                return Ok(());
+            }
+        }
+        hit
+    } else {
+        None
+    };
+
     let tables = if bc != 0 {
         Some(bcpack_tables()?)
     } else {
@@ -1206,11 +1268,31 @@ fn execute(request: &Request, input: &mut Vec<u8>) -> Result<(), HRESULT> {
     } else {
         source
     };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+    into_destination(request, size, |out| {
+        let written = match tables {
+            Some(tables) => bcpack::decode(bc, &source, out, tables)
+                .map(|()| out.len())
+                .map_err(|e| fail(INVALID_DATA, &e.to_string()))?,
+            None => inflate(&source, out).map_err(|hr| fail(hr, "zlib"))?,
+        };
+        if let Some((pool, label, key)) = cache_target {
+            if let Some(hit) = cached_hit {
+                if hit.as_ref() != &out[..written] {
+                    pool.note_mismatch();
+                    tracing::warn!(
+                        pool = label,
+                        offset = request.offset,
+                        cached = hit.len(),
+                        decoded = written,
+                        "dstorage memcache: decoded bytes differed from cached entry; dropping"
+                    );
+                    pool.remove(&key);
+                }
+            } else {
+                pool.insert(key, &out[..written]);
+            }
+        }
+        Ok(written)
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
