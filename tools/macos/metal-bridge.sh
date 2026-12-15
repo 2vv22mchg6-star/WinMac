@@ -2995,6 +2995,10 @@ static void prune_empty_tex_heaps(void);
 static void keep_heaps(NSUInteger out[3]);
 struct release_args { u64 handle; };
 #include "shadow-blur.h"
+// Bumped whenever a heap-backed texture is released or a texture heap is
+// pruned, invalidating cached "heap too full" hints in `alloc_private_texture`.
+static _Atomic u64 tex_heap_free_gen = 1;
+
 static void conc_drop(u64 handle);
 static NTSTATUS release_handle(void *p)
 {
@@ -3006,6 +3010,7 @@ static NTSTATUS release_handle(void *p)
         // Heap-backed resources stay resident via their owning MTLHeap and are
         // never added to or removed from the residency set individually.
         int from_heap = [object conformsToProtocol:@protocol(MTLResource)] && [(id<MTLResource>)object heap] != nil;
+        int is_tex = [object conformsToProtocol:@protocol(MTLTexture)];
         if (!from_heap && [object conformsToProtocol:@protocol(MTLAllocation)]) {
             unresident(object);
         }
@@ -3017,11 +3022,14 @@ static NTSTATUS release_handle(void *p)
             if ([object conformsToProtocol:@protocol(MTLBuffer)]) {
                 u64 n = ((id<MTLBuffer>)object).length;
                 atomic_fetch_sub([((id<MTLBuffer>)object).label isEqualToString:@"w"] ? &mem_wrap : &mem_buf, (long long)n);
-            } else if ([object conformsToProtocol:@protocol(MTLTexture)] && ((id<MTLTexture>)object).parentTexture == nil && ((id<MTLTexture>)object).buffer == nil) {
+            } else if (is_tex && ((id<MTLTexture>)object).parentTexture == nil && ((id<MTLTexture>)object).buffer == nil) {
                 atomic_fetch_sub(&mem_tex, (long long)((id<MTLTexture>)object).allocatedSize);
             }
         }
         object = nil;
+        if (from_heap && is_tex) {
+            atomic_fetch_add_explicit(&tex_heap_free_gen, 1, memory_order_release);
+        }
         if (from_heap) {
             static _Atomic u64 heap_releases = 0;
             static _Atomic u64 last_prune_ns = 0;
@@ -7812,13 +7820,18 @@ static _Atomic u64 pruned_bytes;
 static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger keep)
 {
     if (!pool || pool.count <= keep) return;
+    int removed = 0;
     for (NSInteger k = (NSInteger)pool.count - 1; k >= 0 && pool.count > keep; k--) {
         id<MTLHeap> eh = pool[(NSUInteger)k];
         if (eh.usedSize == 0) {
             atomic_fetch_add(&pruned_bytes, (u64)eh.size);
             unresident(eh);
             [pool removeObjectAtIndex:(NSUInteger)k];
+            removed = 1;
         }
+    }
+    if (removed && (pool == tex_heaps || pool == rt_heaps)) {
+        atomic_fetch_add_explicit(&tex_heap_free_gen, 1, memory_order_release);
     }
 }
 
@@ -7874,11 +7887,86 @@ static void prune_empty_tex_heaps(void)
     os_unfair_lock_unlock(&buf_heap_lock);
 }
 
+// WINMAC_METAL_TEX_HEAP_CACHE (default off; "1" enables): 512-slot 2-way cache
+// of per-heap `maxAvailableSizeWithAlignment:` upper bounds, invalidated by
+// `tex_heap_free_gen` when any heap-backed texture is released or pruned, plus
+// unlocked new-heap creation.
+static int tex_heap_cache_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("WINMAC_METAL_TEX_HEAP_CACHE");
+        v = (e && strcmp(e, "1") == 0) ? 1 : 0;
+    }
+    return v;
+}
+
+#define TEX_HINT_SLOTS 512u
+struct tex_heap_hint {
+    uintptr_t heap_ptr;
+    NSUInteger align;
+    u64 free_gen;
+    NSUInteger max_avail;
+};
+static struct tex_heap_hint tex_hints[TEX_HINT_SLOTS];
+
+static inline NSUInteger tex_hint_idx(uintptr_t heap_ptr, NSUInteger align)
+{
+    return ((NSUInteger)(heap_ptr >> 6) ^ (NSUInteger)(heap_ptr >> 15) ^ (align * 2654435761u)) & (TEX_HINT_SLOTS - 1u);
+}
+
+static inline int tex_hint_skip_locked(uintptr_t heap_ptr, NSUInteger align, u64 cur_gen, NSUInteger need_size)
+{
+    NSUInteger idx = tex_hint_idx(heap_ptr, align);
+    for (NSUInteger w = 0; w < 2; w++) {
+        struct tex_heap_hint *e = &tex_hints[idx ^ w];
+        if (e->heap_ptr == heap_ptr && e->align == align && e->free_gen == cur_gen) {
+            return e->max_avail < need_size;
+        }
+    }
+    return 0;
+}
+
+static inline void tex_hint_record_locked(uintptr_t heap_ptr, NSUInteger align, u64 cur_gen, NSUInteger avail)
+{
+    NSUInteger idx = tex_hint_idx(heap_ptr, align);
+    struct tex_heap_hint *a = &tex_hints[idx];
+    struct tex_heap_hint *b = &tex_hints[idx ^ 1u];
+    struct tex_heap_hint *dst;
+    if (a->heap_ptr == heap_ptr && a->align == align) {
+        dst = a;
+    } else if (b->heap_ptr == heap_ptr && b->align == align) {
+        dst = b;
+    } else if (a->free_gen != cur_gen) {
+        dst = a;
+    } else if (b->free_gen != cur_gen) {
+        dst = b;
+    } else {
+        dst = a;
+    }
+    dst->heap_ptr = heap_ptr;
+    dst->align = align;
+    dst->free_gen = cur_gen;
+    dst->max_avail = avail;
+}
+
+static inline void tex_hint_invalidate_locked(uintptr_t heap_ptr, NSUInteger align)
+{
+    NSUInteger idx = tex_hint_idx(heap_ptr, align);
+    for (NSUInteger w = 0; w < 2; w++) {
+        struct tex_heap_hint *e = &tex_hints[idx ^ w];
+        if (e->heap_ptr == heap_ptr && e->align == align) {
+            e->free_gen = 0;
+        }
+    }
+}
+
 static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
 {
     MTLSizeAndAlign sa = [device heapTextureSizeAndAlignWithDescriptor:d];
     if (sa.size == 0 || sa.size > TEX_HEAP_MAX_ALLOC) return nil;
     int is_rt = (d.usage & MTLTextureUsageRenderTarget) != 0;
+    int use_cache = tex_heap_cache_on();
     os_unfair_lock_lock(&tex_heap_lock);
     if (!tex_heaps) tex_heaps = [NSMutableArray new];
     if (!rt_heaps) rt_heaps = [NSMutableArray new];
@@ -7886,31 +7974,67 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
     NSUInteger heap_bytes = is_rt ? RT_HEAP_BYTES : tex_heap_bytes();
     id<MTLTexture> t = nil;
     NSUInteger count = pool.count;
+    u64 cur_gen = use_cache ? atomic_load_explicit(&tex_heap_free_gen, memory_order_acquire) : 0;
     // First-fit from oldest heap so long-lived textures pack into early heaps
     // and newer heaps empty out cleanly after loading bursts.
     for (NSUInteger k = 0; k < count; k++) {
         id<MTLHeap> h = pool[k];
-        if ([h maxAvailableSizeWithAlignment:sa.align] >= sa.size) {
+        uintptr_t hp = (uintptr_t)(__bridge void *)h;
+        if (use_cache && tex_hint_skip_locked(hp, sa.align, cur_gen, sa.size)) {
+            continue;
+        }
+        NSUInteger avail = [h maxAvailableSizeWithAlignment:sa.align];
+        if (avail >= sa.size) {
             t = [h newTextureWithDescriptor:d];
-            if (t) break;
+            if (t) {
+                if (use_cache) tex_hint_invalidate_locked(hp, sa.align);
+                break;
+            }
+            if (use_cache) tex_hint_record_locked(hp, sa.align, cur_gen, sa.size - 1);
+        } else if (use_cache) {
+            tex_hint_record_locked(hp, sa.align, cur_gen, avail);
         }
     }
-    if (!t) {
-        { NSUInteger kp[3]; keep_heaps(kp); prune_heap_pool_locked(pool, is_rt ? kp[1] : kp[0]); }
+    if (t) {
+        os_unfair_lock_unlock(&tex_heap_lock);
+        return t;
+    }
+    { NSUInteger kp[3]; keep_heaps(kp); prune_heap_pool_locked(pool, is_rt ? kp[1] : kp[0]); }
+    NSUInteger new_size = sa.size > heap_bytes ? sa.size : heap_bytes;
+    if (!use_cache) {
         MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
         hd.type = MTLHeapTypeAutomatic;
         hd.storageMode = MTLStorageModePrivate;
         hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
         hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
-        hd.size = sa.size > heap_bytes ? sa.size : heap_bytes;
+        hd.size = new_size;
         id<MTLHeap> h = [device newHeapWithDescriptor:hd];
         if (h) {
             make_resident(h);
             [pool addObject:h];
             t = [h newTextureWithDescriptor:d];
         }
+        os_unfair_lock_unlock(&tex_heap_lock);
+        return t;
     }
     os_unfair_lock_unlock(&tex_heap_lock);
+
+    // Allocate the new Metal heap and make it resident outside `tex_heap_lock`
+    // so concurrent texture allocations on other threads do not stall.
+    MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+    hd.type = MTLHeapTypeAutomatic;
+    hd.storageMode = MTLStorageModePrivate;
+    hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
+    hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+    hd.size = new_size;
+    id<MTLHeap> h = [device newHeapWithDescriptor:hd];
+    if (h) {
+        make_resident(h);
+        t = [h newTextureWithDescriptor:d];
+        os_unfair_lock_lock(&tex_heap_lock);
+        [pool addObject:h];
+        os_unfair_lock_unlock(&tex_heap_lock);
+    }
     return t;
 }
 
@@ -8318,7 +8442,7 @@ static NTSTATUS set_thread_qos(void *p)
         tc.constraint = (uint32_t)((double)a->rt_constraint_ns * ns_to_abs);
         tc.preemptible = 1;
         kern_return_t kr = thread_policy_set(
-            mach_thread_self(),
+            pthread_mach_thread_np(pthread_self()),
             THREAD_TIME_CONSTRAINT_POLICY,
             (thread_policy_t)&tc,
             THREAD_TIME_CONSTRAINT_POLICY_COUNT
@@ -8329,7 +8453,7 @@ static NTSTATUS set_thread_qos(void *p)
         thread_precedence_policy_data_t prec;
         prec.importance = 31;
         kern_return_t kr = thread_policy_set(
-            mach_thread_self(),
+            pthread_mach_thread_np(pthread_self()),
             THREAD_PRECEDENCE_POLICY,
             (thread_policy_t)&prec,
             THREAD_PRECEDENCE_POLICY_COUNT
