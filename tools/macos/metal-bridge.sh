@@ -1832,6 +1832,32 @@ static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
         @"}\n"
         @"static inline float read_depth(depth2d<float, access::read> d, uint2 p) { return d.read(p); }\n"
         @"static inline float read_depth(texture2d<float, access::read> d, uint2 p) { return d.read(p).r; }\n"
+        @"#if FG_TILED\n"
+        @"// One 16x16 dispatch group plus a three-pixel halo. Repeated edge\n"
+        @"// candidates cannot change the first winner of a strict depth test.\n"
+        @"constant uint tileCount = 22 * 22;\n"
+        @"static inline uint2 tile_pixel(uint2 origin, int i, constant FgSnapArgs &a) {\n"
+        @"    int2 p = int2(origin) + int2(i % 22, i / 22) - 3;\n"
+        @"    return uint2(clamp(p, int2(0), int2(a.w, a.h) - 1));\n"
+        @"}\n"
+        @"template<int radius>\n"
+        @"static inline int nearest(threadgroup const float *tile, int center, float best, uint rev) {\n"
+        @"    int winner = -1;\n"
+        @"    #pragma unroll\n"
+        @"    for (int y = -radius; y <= radius; y++) {\n"
+        @"        #pragma unroll\n"
+        @"        for (int x = -radius; x <= radius; x++) {\n"
+        @"            int i = center + y * 22 + x;\n"
+        @"            float z = tile[i];\n"
+        @"            bool closer = depth_is_closer(z, best, rev);\n"
+        @"            best = select(best, z, closer);\n"
+        @"            winner = select(winner, i, closer);\n"
+        @"        }\n"
+        @"    }\n"
+        @"    return winner;\n"
+        @"}\n"
+        @"#else\n"
+        @"constant uint tileCount = 1;\n"
         @"template<bool motion_first, typename Depth>\n"
         @"static inline float4 repair(Depth src_d, texture2d<float, access::read> src_m,\n"
         @"                           constant FgSnapArgs &a, uint2 gid, bool bad, float best_d, float4 best_m) {\n"
@@ -1860,10 +1886,24 @@ static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
         @"    }\n"
         @"    return best_m;\n"
         @"}\n"
+        @"#endif\n"
         @"template<typename Depth>\n"
         @"static inline void snapshot(Depth src_d, texture2d<float, access::read> src_m,\n"
         @"                            texture2d<float, access::write> dst_d, texture2d<float, access::write> dst_m,\n"
-        @"                            constant FgSnapArgs &a, uint2 gid) {\n"
+        @"                            constant FgSnapArgs &a, uint2 gid, threadgroup float *tile) {\n"
+        @"#if FG_TILED\n"
+        @"    uint2 local = gid % 16u, origin = gid - local;\n"
+        @"    if (a.clean != 0u) {\n"
+        @"        // All lanes, including padding on the last group, must reach the barrier.\n"
+        @"        for (uint i = local.y * 16 + local.x; i < tileCount; i += 256) {\n"
+        @"            uint2 p = tile_pixel(origin, i, a);\n"
+        @"            float z = read_depth(src_d, p);\n"
+        @"            bool skip = !isfinite(z) || mv_is_bad(src_m.read(p), a);\n"
+        @"            tile[i] = skip ? (a.depth_rev != 0u ? -FLT_MAX : FLT_MAX) : z;\n"
+        @"        }\n"
+        @"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+        @"    }\n"
+        @"#endif\n"
         @"    if (gid.x >= a.w || gid.y >= a.h) return;\n"
         @"    float d0 = read_depth(src_d, gid);\n"
         @"    float d_clean = isfinite(d0) ? d0 : (a.depth_rev != 0u ? 0.0f : 1.0f);\n"
@@ -1874,12 +1914,21 @@ static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
         // Vote before valid lanes return. In a solid patch of invalid motion,
         // reject sentinels before fetching depth. Else skip motion reads for
         // neighbors that cannot win. Both paths keep the same tie order.
+        @"#if !FG_TILED\n"
         @"    bool motion_first = simd_all(bad);\n"
+        @"#endif\n"
         @"    if (a.clean == 2u && !bad) { dst_m.write(m0, gid); return; }\n"
         @"    float4 best_m = bad ? float4(0.0f) : m0;\n"
         @"    float best_d = bad ? (a.depth_rev != 0u ? -1.0f : 2.0f) : d_clean;\n"
+        @"#if FG_TILED\n"
+        @"    int center = (local.y + 3) * 22 + local.x + 3;\n"
+        @"    int winner = bad ? nearest<3>(tile, center, best_d, a.depth_rev)\n"
+        @"                     : nearest<1>(tile, center, best_d, a.depth_rev);\n"
+        @"    if (winner >= 0) best_m = src_m.read(tile_pixel(origin, winner, a));\n"
+        @"#else\n"
         @"    if (motion_first) best_m = repair<true>(src_d, src_m, a, gid, bad, best_d, best_m);\n"
         @"    else best_m = repair<false>(src_d, src_m, a, gid, bad, best_d, best_m);\n"
+        @"#endif\n"
         @"    dst_m.write(best_m, gid);\n"
         @"}\n"
         @"kernel void fg_snap_depth_mv(\n"
@@ -1890,7 +1939,8 @@ static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
         @"    constant FgSnapArgs &a [[buffer(0)]],\n"
         @"    uint2 gid [[thread_position_in_grid]])\n"
         @"{\n"
-        @"    snapshot(src_d, src_m, dst_d, dst_m, a, gid);\n"
+        @"    threadgroup float tile[tileCount];\n"
+        @"    snapshot(src_d, src_m, dst_d, dst_m, a, gid, tile);\n"
         @"}\n"
         @"kernel void fg_snap_r32f_mv(\n"
         @"    texture2d<float, access::read> src_d [[texture(0)]],\n"
@@ -1900,7 +1950,8 @@ static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
         @"    constant FgSnapArgs &a [[buffer(0)]],\n"
         @"    uint2 gid [[thread_position_in_grid]])\n"
         @"{\n"
-        @"    snapshot(src_d, src_m, dst_d, dst_m, a, gid);\n"
+        @"    threadgroup float tile[tileCount];\n"
+        @"    snapshot(src_d, src_m, dst_d, dst_m, a, gid, tile);\n"
         @"}\n";
     NSError *err = nil;
     // The snapshot shader relies on isfinite() for both depth and motion.
@@ -1909,6 +1960,11 @@ static id<MTLComputePipelineState> mfx_fg_snap_pipeline(int depth_is_r32f)
     if (safe && !strcmp(safe, "1")) {
         options = [MTLCompileOptions new];
         options.mathMode = MTLMathModeSafe;
+    }
+    const char *tiled = getenv("WINMAC_METALFX_FG_TILED");
+    if (tiled && !strcmp(tiled, "1")) {
+        if (!options) options = [MTLCompileOptions new];
+        options.preprocessorMacros = @{@"FG_TILED": @1};
     }
     id<MTLLibrary> lib = [device newLibraryWithSource:src options:options error:&err];
     NSString *names[2] = { @"fg_snap_depth_mv", @"fg_snap_r32f_mv" };

@@ -126,3 +126,90 @@ for var linear: UInt32 in [0, 1] {
   precondition([out[0], out[4], out[8], out[12]] == [92, 130, 250, 42])
 }
 print("Generated frame guard passed")
+
+// Compare both output planes bit for bit, including partial groups and ties.
+// Pass --benchmark for alternating GPU timings on a balanced render size.
+func compareTiles(width w: Int, height h: Int, safe: Bool, benchmark: Bool) throws {
+  let states = try [0, 1].map { tiled in
+    let options = MTLCompileOptions()
+    options.preprocessorMacros = ["FG_TILED": NSNumber(value: tiled)]
+    if safe { options.mathMode = .safe }
+    let lib = try d.makeLibrary(source: source, options: options)
+    _ = try d.makeComputePipelineState(function: lib.makeFunction(name: "fg_snap_depth_mv")!)
+    return try d.makeComputePipelineState(function: lib.makeFunction(name: "fg_snap_r32f_mv")!)
+  }
+  let planes = [MTLPixelFormat.r32Float, .rg16Float, .r32Float, .rg16Float].map { format in
+    let td = MTLTextureDescriptor.texture2DDescriptor(
+      pixelFormat: format, width: w, height: h, mipmapped: false)
+    td.storageMode = .shared
+    td.usage = [.shaderRead, .shaderWrite]
+    return d.makeTexture(descriptor: td)!
+  }
+  let area = MTLRegionMake2D(0, 0, w, h)
+  var depth = (0..<w*h).map { Float(($0 * 17 / 7) % 101) / 100 }
+  if safe { depth[w + 2] = .nan }
+  planes[0].replace(region: area, mipmapLevel: 0, withBytes: depth, bytesPerRow: w*4)
+  let patterns: [(String, (Int) -> Bool)] = [
+    ("valid", { _ in false }), ("stripes", { $0 % 53 == 0 }),
+    ("half", { $0 % w < w/2 }), ("scattered", { $0 % 3 == 0 }), ("invalid", { _ in true })
+  ]
+  for (name, invalid) in patterns {
+    var motion = (0..<w*h).map { invalid($0) ? UInt32(0x7000) : UInt32(0x4000 + $0 % 512) }
+    if safe { motion[w - 1] = 0x7e00 }
+    planes[1].replace(region: area, mipmapLevel: 0, withBytes: motion, bytesPerRow: w*4)
+    for rev: UInt32 in (benchmark ? [1] : [0, 1]) {
+      for mode: UInt32 in (benchmark ? [2, 1] : [0, 1, 2]) {
+        let args = [UInt32(w), UInt32(h), Float(1).bitPattern, Float(1).bitPattern, rev, mode]
+        var reference = [[UInt32]]()
+        var times = [[Double](), [Double]()]
+        for sample in 0..<(benchmark ? 34 : 1) {
+          for k in 0...1 {
+            let m = (sample + k) % 2
+            if sample == 0 {
+              let fill = [UInt32](repeating: m == 0 ? 0 : .max, count: w*h)
+              for t in planes.suffix(2) {
+                t.replace(region: area, mipmapLevel: 0, withBytes: fill, bytesPerRow: w*4)
+              }
+            }
+            let cb = q.makeCommandBuffer()!
+            let enc = cb.makeComputeCommandEncoder()!
+            enc.setComputePipelineState(states[m])
+            for (i, t) in planes.enumerated() { enc.setTexture(t, index: i) }
+            enc.setBytes(args, length: 24, index: 0)
+            let copies = benchmark ? 8 : 1
+            for _ in 0..<copies {
+              enc.dispatchThreadgroups(MTLSizeMake((w+15)/16, (h+15)/16, 1),
+                threadsPerThreadgroup: MTLSizeMake(16, 16, 1))
+            }
+            enc.endEncoding()
+            cb.commit()
+            cb.waitUntilCompleted()
+            precondition(cb.status == .completed)
+            if sample >= 3 { times[m].append((cb.gpuEndTime - cb.gpuStartTime) * 1e6 / Double(copies)) }
+            if sample == 0 {
+              let output = planes.suffix(2).map { t in
+                var data = [UInt32](repeating: 0, count: w*h)
+                t.getBytes(&data, bytesPerRow: w*4, from: area, mipmapLevel: 0)
+                return data
+              }
+              if m == 0 { reference = output }
+              precondition(reference == output, "Mismatch \(name) rev=\(rev) mode=\(mode)")
+            }
+          }
+        }
+        if benchmark {
+          let us = times.map { String(format: "%.1f", $0.sorted()[15]) }
+          print("\(name) cleanup=\(mode) GPU median \(us[0]) -> \(us[1]) us")
+        }
+      }
+    }
+  }
+}
+for safe in [false, true] {
+  try compareTiles(width: 37, height: 19, safe: safe, benchmark: false)
+}
+print("Tiled motion comparisons passed")
+if CommandLine.arguments.contains("--benchmark") {
+  print(d.name, "1120x624, 31 samples of 8 dispatches after 3 warmups")
+  try compareTiles(width: 1120, height: 624, safe: false, benchmark: true)
+}
