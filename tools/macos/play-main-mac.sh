@@ -160,12 +160,16 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # Entries of buffer views (constant, table and placed) are kept by record on each recording thread while no wrap
   # moves, in place of being made again for every use. 0 turns it off.
   d WINMAC_METAL_BUFFER_CACHE 1
-  # Distant trees and buildings no longer pop in and out: the meshlet cull 4fb41636's indirect dispatch read a stale group
-  # count when the passes that fill it were in the same command buffer, so the command buffer is committed in front of it
-  # (WINMAC_DRAIN_BEFORE=<hash prefixes>[:cut], empty turns it off). ":cut" commits without waiting for the GPU (waiting
-  # cost three quarters of the frame rate). And the depth pyramid build 2dc60219 reads its 3x3 taps as minimum gathers
-  # of 2x2 texels, so an occluder no longer hides objects behind thin gaps (WINMAC_CONSERVATIVE_HIZ, 0 turns it off).
-  d WINMAC_DRAIN_BEFORE 4fb41636:cut
+  # Commit before meshlet culling reads the indirect group count. Waiting as well can
+  # stop distant scenery blinking on M3 Max, but costs frame time on M5 Pro.
+  # An explicit WINMAC_DRAIN_BEFORE (including empty) takes precedence.
+  if [ "${WINMAC_WAIT_FOR_CULL:-0}" = 1 ]; then
+    d WINMAC_DRAIN_BEFORE 4fb41636
+  else
+    d WINMAC_DRAIN_BEFORE 4fb41636:cut
+  fi
+  # The depth pyramid build 2dc60219 reads its 3x3 taps as minimum gathers of
+  # 2x2 texels, so an occluder no longer hides objects behind thin gaps.
   d WINMAC_CONSERVATIVE_HIZ 1
   # New allocations go on a pending list instead of waiting on the residency lock a commit holds, and commits run on a
   # background thread (city: 13.7 / 12.1 -> 15.0 fps mean, lock waits from ~500 ms in 5 s to 0). 0 turns them off.

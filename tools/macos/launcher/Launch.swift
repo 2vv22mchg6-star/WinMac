@@ -63,6 +63,8 @@ func percentages(_ low: Int) -> String {
     stride(from: low, through: 150, by: 10).map { "\(Double($0)/100):\($0)%" }.joined(separator: "|")
 }
 let world = [
+    Option("WAIT_FOR_CULL", "Scenery flicker fix", "1:On|0:Off",
+           "Wait for the GPU before culling distant scenery. Can stop trees and buildings blinking, but may lower frame rate."),
     Option("CROWD_DENSITY", "Crowds", percentages(0)),
     Option("TRAFFIC_DENSITY", "Traffic", percentages(0)),
     Option("DRAW_SCALE", "Draw distance", percentages(20))

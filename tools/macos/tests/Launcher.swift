@@ -202,11 +202,26 @@ struct LauncherTests {
         settings.values["RAYS"] = "compute"
         let compute = try run(settings.process(root: repo))
         precondition(compute.hasPrefix("compute\n\n\n0\n") && compute.split(separator: ",").count == 8)
+        settings = Settings(exe: exe.path, folder: temp.path)
+        try """
+        #!/bin/bash
+        echo "$WINMAC_DRAIN_BEFORE"
+        """.write(to: stub, atomically: false, encoding: .utf8)
+        for (setting, expected) in [(nil, "4fb41636:cut"), ("1", "4fb41636"), ("0", "4fb41636:cut")] {
+            settings.values["WINMAC_WAIT_FOR_CULL"] = setting
+            let drain = try run(settings.process(root: repo))
+            precondition(drain == expected + "\n")
+        }
+        settings.values["WINMAC_WAIT_FOR_CULL"] = "1"
+        let custom = settings.process(root: repo)
+        custom.environment?["WINMAC_DRAIN_BEFORE"] = ""
+        let disabled = try run(custom)
+        precondition(disabled == "\n")
+        settings.values["WINMAC_WAIT_FOR_CULL"] = nil
         try """
         #!/bin/bash
         echo "$WINMAC_UPSCALER_MODE"
         """.write(to: stub, atomically: false, encoding: .utf8)
-        settings = Settings(exe: exe.path, folder: temp.path)
         let cases: [(String?, String)] = [(nil, "balanced"), ("", "balanced"), ("quality", "quality"), ("62%", "62%")]
         for (inherited, expected) in cases {
             let launch = settings.process(root: repo)
