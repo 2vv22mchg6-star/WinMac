@@ -1801,7 +1801,7 @@ static int fg_clean(void)
     if (fg_clean_on < 0) fg_clean_on = fg_clean_env();
     return fg_clean_on;
 }
-// WINMAC_METALFX_FG_HITCH_SKIP (default 1; "0" disables): bail out of
+// WINMAC_METALFX_FG_HITCH_SKIP (default off; "1" enables): bail out of
 // `afterMinimumDuration:` hold on moderate frame hitches (>1.35x EMA and >50 ms)
 // and skip encoding an interpolated frame on severe hitches (>2.0x EMA and >80 ms).
 static int fg_hitch_skip_on(void)
@@ -1809,7 +1809,7 @@ static int fg_hitch_skip_on(void)
     static int v = -1;
     if (v < 0) {
         const char *e = getenv("WINMAC_METALFX_FG_HITCH_SKIP");
-        v = (!e || strcmp(e, "0") != 0) ? 1 : 0;
+        v = (e && strcmp(e, "1") == 0) ? 1 : 0;
     }
     return v;
 }
