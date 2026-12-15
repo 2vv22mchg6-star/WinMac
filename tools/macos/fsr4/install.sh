@@ -121,4 +121,4 @@ case " $modes " in *" lite-rg "*) ;; *) echo "fsr4: this is the port's v3.2 rele
 # A copy from before stays where it is: the other folder may be the port's own app's.
 old="$HOME/Library/Application Support/WinMac/fsr4-native-macos-v3.2"
 if [ "$root" != "$old" ] && [ -d "$old" ]; then echo "fsr4: the v3.2 copy in $old is not used any more and can be deleted (about 120 MB)"; fi
-echo "fsr4: ready. WinMac.app uses it by default on M5; on M1 to M4 it is experimental: choose it on Graphics, Upscaler. On the command line put WINMAC_FSR4=1 in front of a launcher."
+echo "fsr4: ready. WinMac.app uses it by default (on M1 to M4 it costs more GPU time than on M5; Graphics, Upscaler has MetalFX temporal). On the command line put WINMAC_FSR4=1 in front of a launcher."

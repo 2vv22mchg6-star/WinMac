@@ -40,8 +40,8 @@ let renderQuality = Option("UPSCALER_MODE", "Render quality",
     "quality:Quality|" + (59...66).map { "\($0)%" }.joined(separator: "|"),
     "Balanced (58%) is the default. Quality uses the game’s original render size.")
 // The "fsr4-" values are the launcher's own: the game gets the temporal path with WINMAC_FSR4 and WINMAC_FSR4_MODE
-// (tools/macos/fsr4). Unset is FSR 4 Lite on M5 and MetalFX temporal on M1 to M4, where FSR 4 is experimental and
-// "fsr4-lite" asks for it. Where the optional FSR 4 bridge is not installed, MetalFX temporal upscales.
+// (tools/macos/fsr4). Unset is FSR 4 Lite on every Apple Silicon Mac (M1 to M4 run it on the port's slower kernels).
+// Where the optional FSR 4 bridge is not installed, or FSR 4 cannot start, MetalFX temporal upscales.
 let upscaler = Option("FIDELITYFX_METALFX", "Upscaler",
     "fsr4-lite:FSR 4 Lite|fsr4-lite-pixfix:FSR 4 Lite + pixel fix|fsr4-full:FSR 4.1.1 full model|fsr4-full-exact:FSR 4.1.1 full, exact math|fsr4-full-lossy:FSR 4.1.1 full, lossy|fsr4-lite-rg:FSR 4 Lite, reduced grid|fsr4-full-rg:FSR 4.1.1 full, reduced grid|temporal:MetalFX temporal|spatial:MetalFX spatial|bilinear:Bilinear|0:Game",
     "FSR 4 needs its optional component (System → FSR 4 upscaler → Install) and 1920 × 1080 output. Without the bridge, MetalFX temporal upscales. The full models cost more GPU time than Lite. The reduced-grid choices cost less and are lossy.")
@@ -124,13 +124,13 @@ struct Settings: Codable {
     /// The Upscaler menu says what will run: without the optional FSR 4 component, MetalFX temporal upscales
     /// whatever FSR 4 choice is saved, so the default is named for it and the FSR 4 choices cannot be picked.
     func upscalerDefault(fsrInstalled: Bool) -> String {
-        fsrInstalled && Self.fsrNative ? upscaler.defaultLabel : "MetalFX temporal (default)"
+        fsrInstalled ? upscaler.defaultLabel : "MetalFX temporal (default)"
     }
 
     func upscalerLabel(_ value: String, _ label: String, fsrInstalled: Bool, reducedGrid: Bool = true) -> String {
         guard value.hasPrefix("fsr4-") else { return label }
         if fsrInstalled && !reducedGrid && Self.needsReducedGrid(value) { return label + " (reinstall FSR 4)" }
-        return !fsrInstalled ? label + " (not installed)" : Self.fsrNative ? label : label + " (experimental)"
+        return fsrInstalled ? label : label + " (not installed)"
     }
 
     /// The reduced-grid choices came with the port's v4.7 release: an install of v3.2 from before keeps its own
@@ -144,31 +144,29 @@ struct Settings: Codable {
 
     func upscalerHint(fsrInstalled: Bool) -> String {
         let saved = values[upscaler.id]?.hasPrefix("fsr4-") == true
-        if fsrInstalled {
-            if Self.fsrNative { return upscaler.hint }
-            return "FSR 4 is experimental on M1 to M4: it costs more GPU time than on M5 and needs 1920 × 1080 output. "
-                + (saved ? "If it cannot start, MetalFX temporal upscales." : "MetalFX temporal is the default here.")
-        }
+        if fsrInstalled { return upscaler.hint + (Self.fsrNative ? "" : Self.fsrSlowerHint) }
         return (saved ? "FSR 4 is not installed, so MetalFX temporal upscales instead of this choice. " : "MetalFX temporal upscales. ")
             + "To use FSR 4, which keeps thin details steady in motion, install it on System → FSR 4 upscaler."
-            + (Self.fsrNative ? "" : " It is experimental on M1 to M4.")
     }
 
+    /// Said on M1 to M4, where FSR 4 is the default as on M5 and costs more.
+    static let fsrSlowerHint = " On M1 to M4 FSR 4 costs more GPU time than on M5: choose MetalFX temporal if the frame rate matters more."
+
     /// Whether the GPU runs FSR 4 on the port's tensor kernels (Apple GPU family 10, M5). M1 to M4 run its slower
-    /// simdgroup kernels, measured on one M3 Max only: FSR 4 is experimental there and MetalFX temporal stays the
-    /// default. A variable so that the launcher test covers both cases on any Mac.
+    /// simdgroup kernels: FSR 4 Lite is the default there too once installed, and the launcher says that it costs
+    /// more GPU time. A variable so that the launcher test covers both cases on any Mac.
     static var fsrNative = MTLCreateSystemDefaultDevice().map { device in
         MTLGPUFamily(rawValue: 1010).map(device.supportsFamily) ?? false
     } ?? false
 
-    /// The Upscaler choices this Mac lists: on M5 the default is FSR 4 Lite already.
+    /// The Upscaler choices listed: the default is FSR 4 Lite already.
     var upscalerChoices: [(String, String)] {
-        upscaler.choices.filter { !Self.fsrNative || $0.0 != "fsr4-lite" }
+        upscaler.choices.filter { $0.0 != "fsr4-lite" }
     }
 
-    /// The FSR 4 model asked for (a `WINMAC_FSR4_MODE`), or nil for another upscaler. Unset is FSR 4 Lite on M5.
+    /// The FSR 4 model asked for (a `WINMAC_FSR4_MODE`), or nil for another upscaler. Unset is FSR 4 Lite.
     var fsrMode: String? {
-        let choice = values[upscaler.id] ?? (Self.fsrNative ? "fsr4-lite" : "temporal")
+        let choice = values[upscaler.id] ?? "fsr4-lite"
         return choice.hasPrefix("fsr4-") ? String(choice.dropFirst(5)) : nil
     }
 

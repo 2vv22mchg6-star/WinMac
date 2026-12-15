@@ -79,11 +79,12 @@ that way on a 24 GB M5 Pro. Without
 the bridge it says so and MetalFX temporal upscales as before. An explicit
 `BRIDGE_DIR` or `WINMAC_METAL_DLL` still wins.
 
-On M5, WinMac.app asks for FSR 4 Lite by default, so it is used as soon as it
-is installed; **Graphics → Upscaler** lists the modes below and the MetalFX
-choices. On M1 to M4 FSR 4 is experimental: MetalFX temporal stays the default
-and the same menu lists the FSR 4 modes, marked experimental, for you to
-choose. If FSR 4 cannot start there, MetalFX temporal upscales.
+WinMac.app asks for FSR 4 Lite by default on every Apple Silicon Mac, so it is
+used as soon as it is installed; **Graphics → Upscaler** lists the modes below
+and the MetalFX choices. M1 to M4 run it on the port's slower kernels, so it
+costs more GPU time there than on M5, and the launcher says so: choose MetalFX
+temporal on that menu if the frame rate matters more. If FSR 4 cannot start,
+MetalFX temporal upscales.
 
 FSR 4 takes MetalFX temporal's place on the title's own FidelityFX upscale,
 with the same color, depth, motion and jitter, at whatever render size is set

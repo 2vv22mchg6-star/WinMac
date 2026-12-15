@@ -63,14 +63,14 @@ struct SetupGuide: View {
         Panel {
             HStack {
                 Text("FSR 4 upscaler").font(.title3.bold())
-                Text(Settings.fsrNative ? "Optional" : "Optional · Experimental on M1 to M4").font(.callout).foregroundStyle(.secondary)
+                Text("Optional").font(.callout).foregroundStyle(.secondary)
                 Spacer()
                 if installed { Button("Reinstall") { confirmFSR = true }.disabled(s.running) }
                 else if fsrSkipped { Button("Install") { confirmFSR = true }.disabled(s.running || !recent || prerequisites?.metal != true) }
             }
             if installed {
-                row(Settings.fsrNative ? "Installed. Graphics → Upscaler uses FSR 4 Lite unless you choose another."
-                    : "Installed. Experimental on this Mac: MetalFX temporal stays the default, and Graphics → Upscaler lists the FSR 4 models to try.", true)
+                row("Installed. Graphics → Upscaler uses FSR 4 Lite unless you choose another."
+                    + (Settings.fsrNative ? "" : " It costs more GPU time on M1 to M4 than on M5; MetalFX temporal is on the same menu."), true)
                 if !s.fsrReducedGrid {
                     Text("This is the port’s v3.2 release and it keeps working as it is. Reinstall downloads v4.7 (31 MB), which adds the two reduced-grid choices on Graphics → Upscaler.")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -84,7 +84,7 @@ struct SetupGuide: View {
                     Text("Skipped. MetalFX temporal upscales until you install it.").foregroundStyle(.secondary)
                 } else {
                     Text("AMD’s FSR 4 keeps thin details such as overhead wires steady while the camera moves. Installing takes about a minute and downloads 31 MB from a community Metal port’s release; about 120 MB is kept in your Library folder. Without it, MetalFX temporal upscales as before."
-                         + (Settings.fsrNative ? "" : " On M1 to M4 it is experimental: it costs more GPU time than on M5, MetalFX temporal stays the default, and you choose FSR 4 on Graphics → Upscaler."))
+                         + (Settings.fsrNative ? "" : " On M1 to M4 it costs more GPU time than on M5; once installed it is the default, and MetalFX temporal stays a choice on Graphics → Upscaler."))
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if let info = prerequisites, !info.metal {
