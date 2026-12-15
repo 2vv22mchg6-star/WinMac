@@ -44,7 +44,17 @@ if [[ -e .git ]]; then
         fail "Commit or stash your changes before updating."
     git fetch --no-tags https://github.com/sahib453/WinMac.git "refs/tags/$tag"
     commit=$(git rev-parse 'FETCH_HEAD^{commit}')
-    git merge-base --is-ancestor HEAD "$commit" || fail "This checkout has diverged. Update it manually."
+    if git merge-base --is-ancestor "$commit" HEAD; then
+        # The checkout holds this release already (it was pulled, or is past it) and only the launcher is older. The
+        # release's app and bridges would be older than the sources here, so the launcher is built from these sources
+        # and nothing of the release is installed.
+        [[ -f "Build Launcher.command" ]] && bash "./Build Launcher.command" > "$work/launcher.log" 2>&1 ||
+            fail "This checkout already has $tag, but its launcher could not be built. Run Build Launcher.command."
+        finished=yes
+        exit 0
+    fi
+    git merge-base --is-ancestor HEAD "$commit" ||
+        fail "This checkout has commits that $tag does not. Update it manually (git pull)."
 else
     shopt -s dotglob nullglob
     for entry in "$stage"/*; do

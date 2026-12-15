@@ -76,3 +76,30 @@ git -C "$work/checkout" restore setup.sh
 bash "$script" "$work/checkout" "$work/update.zip" "v$version"
 test -f "$work/checkout/new"
 codesign --verify --strict "$work/checkout/WinMac.app"
+
+# A checkout that holds the release already (here one commit past it) with an older launcher: nothing of the release
+# is installed and the launcher is built from the checkout's own sources.
+touch "$work/checkout/local"
+git -C "$work/checkout" add local
+git -C "$work/checkout" commit -qm ahead
+head=$(git -C "$work/checkout" rev-parse HEAD)
+rm -rf "$work/checkout/WinMac.app"
+mkdir "$work/checkout/WinMac.app"
+if bash "$script" "$work/checkout" "$work/update.zip" "v$version" 2> "$work/ahead.err"; then exit 1; fi
+grep -q "already has v$version" "$work/ahead.err"
+printf '#!/bin/bash\ntouch WinMac.app/built\n' > "$work/checkout/Build Launcher.command"
+bash "$script" "$work/checkout" "$work/update.zip" "v$version"
+test -f "$work/checkout/WinMac.app/built"
+test ! -e "$work/checkout/WinMac.app/Contents"
+test "$(git -C "$work/checkout" rev-parse HEAD)" = "$head"
+test ! -e "$work/checkout/.winmac-update"
+
+# Histories that each have a commit the other lacks are still refused.
+touch "$repo/next"
+git -C "$repo" add next
+git -C "$repo" commit -qm next
+git -C "$repo" tag -f "v$version" > /dev/null
+if bash "$script" "$work/checkout" "$work/update.zip" "v$version" 2> "$work/split.err"; then exit 1; fi
+grep -q "Update it manually" "$work/split.err"
+test "$(git -C "$work/checkout" rev-parse HEAD)" = "$head"
+echo "PASS launcher-update"
