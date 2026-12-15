@@ -330,13 +330,24 @@ struct Settings: Codable {
         return env
     }
 
-    /// Where tools/macos/fsr4/install.sh puts the FSR 4 runtime.
-    static let fsrRuntime = URL(fileURLWithPath: NSHomeDirectory())
-        .appendingPathComponent("Library/Application Support/fsr4-native-macos")
+    /// Where tools/macos/fsr4/install.sh downloads the FSR 4 runtime: WinMac's own folder, since the port's own
+    /// app keeps another version in `fsr4-native-macos` beside it.
+    static let fsrDownload = URL(fileURLWithPath: NSHomeDirectory())
+        .appendingPathComponent("Library/Application Support/WinMac/fsr4-native-macos-v3.2")
+
+    /// The runtime folder the FSR 4 bridge was built against: install.sh notes it beside the bridge. An install
+    /// from before that used the port's folder.
+    static func fsrRuntime(root: URL) -> URL {
+        let noted = (try? String(contentsOf: root.appendingPathComponent("target/metal-fsr4/fsr4-root"), encoding: .utf8))?
+            .split(separator: "\n").first.map(String.init) ?? ""
+        return noted.hasPrefix("/") ? URL(fileURLWithPath: noted)
+            : URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support/fsr4-native-macos")
+    }
 
     /// Whether the optional FSR 4 upscaler is ready: its bridge in the checkout and its runtime folder.
-    static func fsrInstalled(root: URL, runtime: URL = fsrRuntime) -> Bool {
+    static func fsrInstalled(root: URL, runtime: URL? = nil) -> Bool {
         let fm = FileManager.default
+        let runtime = runtime ?? fsrRuntime(root: root)
         // A bridge older than its sources is refused by repro-native.sh, so it does not count as installed.
         let dll = root.appendingPathComponent("target/metal-fsr4/x86_64-windows/winmac_metal.dll")
         func modified(_ url: URL) -> Date? { (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date }

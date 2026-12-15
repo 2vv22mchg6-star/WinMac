@@ -101,7 +101,7 @@ struct SetupGuide: View {
             Button("Cancel", role: .cancel) {}
             Button("Download and install") { fsrSkipped = false; s.installFSR(); showSession() }
         } message: {
-            Text("This runs tools/macos/fsr4/install.sh from \(root.path). It downloads the FSR 4 Metal port’s v3.2 release from GitHub, which includes AMD’s model data, into \(Settings.fsrRuntime.path), compiles it for this Mac and builds a second Metal bridge. Quit the game first. Keep WinMac open.")
+            Text("This runs tools/macos/fsr4/install.sh from \(root.path). It downloads the FSR 4 Metal port’s v3.2 release from GitHub, which includes AMD’s model data, into \(Settings.fsrDownload.path), compiles it for this Mac and builds a second Metal bridge. Quit the game first. Keep WinMac open.")
         }
     }
 

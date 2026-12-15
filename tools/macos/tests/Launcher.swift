@@ -288,6 +288,14 @@ struct LauncherTests {
         precondition(!Settings.fsrInstalled(root: repo, runtime: runtime))
         try fm.createDirectory(at: runtime.appendingPathComponent("build/fsr412_native_1080"), withIntermediateDirectories: true)
         precondition(Settings.fsrInstalled(root: repo, runtime: runtime))
+        // install.sh notes the runtime folder it used beside the bridge. Without the note it is the port's folder.
+        precondition(Settings.fsrRuntime(root: repo).path.hasSuffix("/Library/Application Support/fsr4-native-macos"))
+        try (runtime.path + "\n").write(to: repo.appendingPathComponent("target/metal-fsr4/fsr4-root"), atomically: true, encoding: .utf8)
+        precondition(Settings.fsrRuntime(root: repo).path == runtime.path)
+        precondition(Settings.fsrInstalled(root: repo))
+        try fm.removeItem(at: runtime.appendingPathComponent("build"))
+        precondition(!Settings.fsrInstalled(root: repo))
+        try fm.createDirectory(at: runtime.appendingPathComponent("build/fsr412_native_1080"), withIntermediateDirectories: true)
         // A bridge older than its source does not count.
         let bridgeSource = scripts.appendingPathComponent("metal-bridge.sh")
         try Data().write(to: bridgeSource)

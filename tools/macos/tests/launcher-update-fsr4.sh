@@ -35,7 +35,11 @@ set -eu
 printf '%s\n' "$1" >> "$CASE_DIR/builds"
 if [ "$1" = target/metal-fsr4 ]; then
     test "$WINMAC_BUILD_FSR4" = 1
-    test "$WINMAC_FSR4_ROOT" = "$HOME/Library/Application Support/fsr4-native-macos"
+    if [ "$UPDATE_CASE" = noted-root ]; then
+        test "$WINMAC_FSR4_ROOT" = "$CASE_DIR/noted runtime"
+    else
+        test "$WINMAC_FSR4_ROOT" = "$HOME/Library/Application Support/fsr4-native-macos"
+    fi
     if [ "$UPDATE_CASE" = build-failure ]; then exit 1; fi
 fi
 mkdir -p "$1/x86_64-unix" "$1/x86_64-windows"
@@ -58,6 +62,12 @@ run_case() {
     touch "$live/WinMac.app/old" "$case_dir/builds"
     local bridge="$live/target/metal-fsr4"
     seed_bridge "$bridge"
+    # install.sh notes the runtime folder it used beside the bridge: the rebuild is against that folder.
+    if [[ $name == noted-root ]]; then
+        rm -r "$case_home/Library/Application Support/fsr4-native-macos"
+        mkdir -p "$case_dir/noted runtime/src"
+        printf '%s\n' "$case_dir/noted runtime" > "$bridge/fsr4-root"
+    fi
 
     case "$name" in
         both-bridges|linked-target-with-metal) seed_bridge "$live/target/metal" ;;
@@ -76,7 +86,7 @@ run_case() {
 
     case "$name" in
         both-bridges) expected_builds=$'target/metal\ntarget/metal-fsr4'; expected_file=new ;;
-        fsr4-only) expected_builds=target/metal-fsr4; expected_file=new ;;
+        fsr4-only|noted-root) expected_builds=target/metal-fsr4; expected_file=new ;;
         build-failure) expected_builds=target/metal-fsr4 ;;
         rollback) expected_builds=target/metal-fsr4; expected_status=1 ;;
         linked-target-with-metal) expected_status=1 ;;
@@ -122,7 +132,7 @@ run_case() {
     echo "PASS $name"
 }
 
-for scenario in both-bridges fsr4-only build-failure rollback linked-bridge linked-unix linked-windows \
+for scenario in both-bridges fsr4-only noted-root build-failure rollback linked-bridge linked-unix linked-windows \
     linked-target-with-metal linked-target; do
     (run_case "$scenario")
 done

@@ -1,15 +1,26 @@
 #!/bin/sh
 # Compile the local, pinned FSR4 runtime. No installation, fetching or model generation.
+#   sh build.sh --check <folder>   only says (by its exit code) whether the folder holds a supported source
 set -eu
-if [ "$#" -ne 2 ] || [ ! -d "$1/src" ] || [ ! -d "$1/build" ]; then
+check=0
+if [ "$#" -eq 2 ] && [ "$1" = --check ]; then
+    check=1
+    shift
+    set -- "$1" ""
+    [ -d "$1/src" ] || exit 1
+elif [ "$#" -ne 2 ] || [ ! -d "$1/src" ] || [ ! -d "$1/build" ]; then
     echo 'Usage: sh build.sh /absolute/path/to/fsr4-native-macos /path/to/adapter.o' >&2
+    echo '       sh build.sh --check /absolute/path/to/fsr4-native-macos' >&2
     exit 2
 fi
 root=$(cd "$1" && pwd -P)
 out=$2
-dest=$(dirname "$out")
-tmp=$(mktemp -d "$dest/.winmac-fsr4.XXXXXXXX")
-trap 'rm -rf "$tmp"' EXIT
+tmp=--check
+if [ "$check" = 0 ]; then
+    dest=$(dirname "$out")
+    tmp=$(mktemp -d "$dest/.winmac-fsr4.XXXXXXXX")
+    trap 'rm -rf "$tmp"' EXIT
+fi
 
 # Supported sources are fsr4-native-macos at v3.2 (e9d12070) or the
 # pikandchute crossover-v4.8 tag. Both run the 4.1.2 INT8 Lite model.
@@ -20,7 +31,9 @@ import hashlib
 from pathlib import Path
 import sys
 
-root, out = map(Path, sys.argv[1:])
+root = Path(sys.argv[1])
+check = sys.argv[2] == "--check"
+out = Path(sys.argv[2])
 v5 = (root / "src/fsr41x/fsr411_runtime.h").is_file()
 if v5:
     manifest = """3b5973b4ebf442d5273a77b5e7473bb71093e3cd6f5e2c4f0a5e76862b045bda  src/fsr41x/fsr411_runtime.h
@@ -47,9 +60,7 @@ b9babc06275a638736485acb43f8f799de08b993be6efa502338c321c4cb0cf6  src/fsr41x/fsr
     specialized = "8e5d151cfb715cb3419633731b3ddb33584f9ce8bbed45eaf6474e30d1f3861b"
     if hashlib.sha256((root / "src/fsr41x/fsr411_runtime.h").read_bytes()).hexdigest() == specialized:
         manifest = manifest.replace(base, specialized)
-    (out / "winmac_version.h").write_text("#define WINMAC_FSR4_GRAPH_V5 1\n")
 else:
-    (out / "winmac_version.h").write_text("#define WINMAC_FSR4_GRAPH_V5 0\n")
     manifest = """9cff06a400f614b1218073b56f4d3a7a5d692f045f64dfa51997de672978b6e3  src/fsr411_runtime.h
 486daef1dc04f9ec801279b742f20f2a20ece17c98025b588a78d6fc6097466e  src/fsr4_input.h
 83865571ce5630f98485b5541528617fb64f2398cf4ad4e251f62ad3de689a85  src/fsr4_log.h
@@ -69,11 +80,19 @@ afda6b32cd4f3f02ce7d84084e31a46b7a121c4d8191c1c979e1bc08beb3b436  src/fsr411_hel
 """
 for line in manifest.splitlines():
     sha, name = line.split()
-    data = (root / name).read_bytes()
+    try:
+        data = (root / name).read_bytes()
+    except OSError:
+        data = b""
     if hashlib.sha256(data).hexdigest() != sha:
-        sys.exit(f"WinMac FSR4 needs a verified runtime source for {name}")
-    if name.endswith((".h", ".inc")):
+        # Another version of the port, for one: its own app keeps its files in the folder install.sh used before.
+        sys.exit(f"WinMac FSR4 needs a verified runtime source for {name}: {root} is not a release of the port this adapter"
+                 " supports (sh tools/macos/fsr4/install.sh sets up WinMac's own copy of v3.2)")
+    if not check and name.endswith((".h", ".inc")):
         (out / Path(name).name).write_bytes(data)
+if check:
+    sys.exit(0)
+(out / "winmac_version.h").write_text(f"#define WINMAC_FSR4_GRAPH_V5 {int(v5)}\n")
 
 path = out / "fsr411_runtime.h"
 source = path.read_text()
@@ -127,6 +146,7 @@ if "NSTask" in source or "executableURL" in source:
     sys.exit("Unexpected external task runner in native FSR runtime")
 path.write_text(source)
 PY
+[ "$check" = 0 ] || exit 0
 
 cat > "$tmp/winmac_fsr4.h" <<'HEADER'
 #pragma once

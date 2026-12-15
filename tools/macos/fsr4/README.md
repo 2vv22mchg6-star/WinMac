@@ -30,7 +30,7 @@ Rosetta and a finished `./setup.sh`. It
 1. downloads `fsr4-mac-v3.2-crossover.zip` from the port's
    [v3.2 release](https://github.com/UzenUPoZiTiV4ik/fsr4-native-macos/releases/tag/crossover-v3.2)
    (30 MB, checked against its SHA-256) into
-   `~/Library/Application Support/fsr4-native-macos`, or the folder
+   `~/Library/Application Support/WinMac/fsr4-native-macos-v3.2`, or the folder
    `WINMAC_FSR4_ROOT` names. That release carries the model data;
 2. compiles the graphs and native weights for every mode below with the
    port's own tools, inside that folder (about a minute);
@@ -39,8 +39,17 @@ Rosetta and a finished `./setup.sh`. It
    (`WINMAC_BUILD_FSR4=1 tools/macos/metal-bridge.sh`). The regular bridge in
    `target/metal` is not touched and needs none of this.
 
+The port's own app (FSR 4 for CrossOver) keeps its files in
+`~/Library/Application Support/fsr4-native-macos`, which is where this script
+put the release before. A v3.2 release there is still used. Any other version
+there is the app's: it is left alone, and the release goes to WinMac's own
+folder above. If every model fails its check the script stops with the reason
+and builds no bridge.
+
 Keep the runtime folder where it is: the graphs name it by its full path, and
-the bridge reads its `src` and `build` at run time. No installer of the port
+the bridge reads its `src` and `build` at run time. The script notes the folder
+in `target/metal-fsr4/fsr4-root`, where the launchers and the updater read it;
+a `WINMAC_FSR4_ROOT` in front of a launcher still wins. No installer of the port
 runs and no subprocess is started from the game.
 
 ## Running the game with it
