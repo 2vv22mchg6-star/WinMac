@@ -8244,7 +8244,7 @@ static NTSTATUS set_thread_qos(void *p)
         tc.constraint = (uint32_t)((double)a->rt_constraint_ns * ns_to_abs);
         tc.preemptible = 1;
         kern_return_t kr = thread_policy_set(
-            mach_thread_self(),
+            pthread_mach_thread_np(pthread_self()),
             THREAD_TIME_CONSTRAINT_POLICY,
             (thread_policy_t)&tc,
             THREAD_TIME_CONSTRAINT_POLICY_COUNT
@@ -8255,7 +8255,7 @@ static NTSTATUS set_thread_qos(void *p)
         thread_precedence_policy_data_t prec;
         prec.importance = 31;
         kern_return_t kr = thread_policy_set(
-            mach_thread_self(),
+            pthread_mach_thread_np(pthread_self()),
             THREAD_PRECEDENCE_POLICY,
             (thread_policy_t)&prec,
             THREAD_PRECEDENCE_POLICY_COUNT
