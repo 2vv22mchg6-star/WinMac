@@ -1773,11 +1773,20 @@ mod host {
     const EMPTY_SLOT_RECHECK: Duration = Duration::from_secs(1);
     const POLL_INTERVAL: Duration = Duration::from_millis(4);
 
-    /// `WINMAC_XINPUT_ASYNC` (on by default; `0` restores synchronous
-    /// title-thread XInput polling and rumble).
+    /// `WINMAC_XINPUT_ASYNC=1` (off by default): poll XInput controllers and
+    /// dispatch rumble on background threads so Wine HID stalls do not block
+    /// the title thread.
     fn async_xinput_on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var("WINMAC_XINPUT_ASYNC").as_deref() != Ok("0"))
+        *ON.get_or_init(|| {
+            let on = std::env::var_os("WINMAC_XINPUT_ASYNC").is_some_and(|v| v == "1");
+            if on {
+                tracing::info!(
+                    "WINMAC_XINPUT_ASYNC=1: XInput polling and rumble run on background threads"
+                );
+            }
+            on
+        })
     }
 
     /// Whether host XInput pads are enabled (`WINMAC_HOST_PADS!=0`).
