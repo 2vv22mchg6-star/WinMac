@@ -216,8 +216,8 @@ struct Launcher: View {
                         }
                     )) {
                         let fsr = opt.id != upscaler.id || s.fsrInstalled
-                        Text(fsr ? opt.defaultLabel : s.settings.upscalerDefault(fsrInstalled: false)).tag(nil as String?)
-                        ForEach(opt.choices, id: \.0) { value, label in
+                        Text(opt.id == upscaler.id ? s.settings.upscalerDefault(fsrInstalled: fsr) : opt.defaultLabel).tag(nil as String?)
+                        ForEach(opt.id == upscaler.id ? s.settings.upscalerChoices : opt.choices, id: \.0) { value, label in
                             Text(s.settings.upscalerLabel(value, label, fsrInstalled: fsr)).tag(Optional(value))
                                 .disabled((opt.id == "WINMAC_OUTPUT" && !s.settings.supportsOutput(value))
                                           || (!fsr && value.hasPrefix("fsr4-")))

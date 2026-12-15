@@ -227,6 +227,7 @@ struct LauncherTests {
         """.write(to: stub, atomically: false, encoding: .utf8)
         settings = Settings(exe: exe.path, folder: temp.path)
         settings.values["WINMAC_METALFX_FG"] = "0"
+        Settings.fsrNative = true
         // Before macOS 26 there is no frame generation: its setting is neither shown nor passed on.
         Settings.frameGeneration = false
         precondition(settings.active.allSatisfy { !$0.id.hasPrefix("WINMAC_METALFX_FG") })
@@ -244,7 +245,7 @@ struct LauncherTests {
         precondition(fsrLossy == "temporal\n412\nfull-lossy\n0\n")
         for choice in upscaler.choices.map(\.0) where choice.hasPrefix("fsr4-") {
             settings.values[upscaler.id] = choice
-            precondition(["lite-pixfix", "full", "full-exact", "full-lossy"].contains(settings.environment["WINMAC_FSR4_MODE"]!))
+            precondition(["lite", "lite-pixfix", "full", "full-exact", "full-lossy"].contains(settings.environment["WINMAC_FSR4_MODE"]!))
         }
         settings.values[upscaler.id] = "temporal"
         precondition(settings.environment["WINMAC_FSR4"] == nil)
@@ -258,6 +259,23 @@ struct LauncherTests {
         settings.values[upscaler.id] = "fsr4-full"
         precondition(settings.upscalerHint(fsrInstalled: false).hasPrefix("FSR 4 is not installed"))
         precondition(settings.upscalerHint(fsrInstalled: true) == upscaler.hint)
+        // On M1 to M4 FSR 4 is experimental: MetalFX temporal is the default, with frame generation as before, and
+        // FSR 4 runs only when it is chosen. A saved choice is kept.
+        precondition(!settings.upscalerChoices.contains { $0.0 == "fsr4-lite" })
+        Settings.fsrNative = false
+        settings.values[upscaler.id] = nil
+        precondition(settings.fsrMode == nil && settings.environment["WINMAC_FSR4"] == nil)
+        precondition(settings.environment[upscaler.id] == nil && settings.environment["WINMAC_METALFX_FG"] == "0")
+        precondition(settings.upscalerDefault(fsrInstalled: true) == "MetalFX temporal (default)")
+        precondition(settings.upscalerChoices.first?.0 == "fsr4-lite")
+        precondition(settings.upscalerLabel("fsr4-lite", "FSR 4 Lite", fsrInstalled: true) == "FSR 4 Lite (experimental)")
+        precondition(settings.upscalerLabel("fsr4-lite", "FSR 4 Lite", fsrInstalled: false) == "FSR 4 Lite (not installed)")
+        precondition(settings.upscalerLabel("temporal", "MetalFX temporal", fsrInstalled: true) == "MetalFX temporal")
+        precondition(settings.upscalerHint(fsrInstalled: true).hasPrefix("FSR 4 is experimental on M1 to M4"))
+        settings.values[upscaler.id] = "fsr4-lite"
+        let fsrExperimental = try run(settings.process(root: repo))
+        precondition(fsrExperimental == "temporal\n412\nlite\n0\n")
+        Settings.fsrNative = true
         // The System page's optional FSR 4 step: installed means the bridge and the runtime folder, and the
         // install runs the checkout's own script from its folder (a path with a space and a quote here).
         let runtime = temp.appendingPathComponent("fsr runtime")

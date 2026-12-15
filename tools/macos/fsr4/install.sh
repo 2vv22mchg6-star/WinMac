@@ -65,4 +65,4 @@ for mode in lite lite-pixfix full full-exact full-lossy; do
     fi
 done
 WINMAC_FSR4_ROOT="$root" WINMAC_BUILD_FSR4=1 sh "$repo/tools/macos/metal-bridge.sh" "$repo/target/metal-fsr4" "$cc"
-echo "fsr4: ready. WinMac.app uses it by default; on the command line put WINMAC_FSR4=1 in front of a launcher."
+echo "fsr4: ready. WinMac.app uses it by default on M5; on M1 to M4 it is experimental: choose it on Graphics, Upscaler. On the command line put WINMAC_FSR4=1 in front of a launcher."
