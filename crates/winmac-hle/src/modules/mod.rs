@@ -15,6 +15,7 @@ pub mod display;
 pub mod dsp;
 #[cfg(windows)]
 pub mod dstorage;
+pub(crate) mod dstorage_zlib;
 #[cfg(windows)]
 pub mod fidelityfx;
 #[cfg(windows)]
