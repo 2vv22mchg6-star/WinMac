@@ -526,6 +526,10 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(0);
     }
+    // The supported build's range allocator and rain height range races
+    // (`WINMAC_RANGE_FIX`, `WINMAC_RAIN_RANGE_FIX`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::title_fixes::install(title_hash.as_str(), image.base()) };
     // mac (`WINMAC_METAL_RT=1`): the title's calls into its ray-tracing structure
     // builder are observed.
     if winmac_hle::bvh::wanted() {

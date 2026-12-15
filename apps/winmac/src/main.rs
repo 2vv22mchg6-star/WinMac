@@ -23,6 +23,7 @@ mod subrender;
 mod tables;
 #[cfg(windows)]
 mod translate;
+mod title_fixes;
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
