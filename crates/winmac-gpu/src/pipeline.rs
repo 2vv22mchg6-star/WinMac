@@ -916,6 +916,12 @@ pub(crate) fn submission_lost() {
     builder::submission_lost();
 }
 
+/// True when this frame can trace against the title's acceleration structures.
+#[cfg(windows)]
+pub(crate) fn builder_runs() -> bool {
+    builder::runs()
+}
+
 /// Whether a dispatch with the title pipeline is held back: it is the
 /// acceleration-structure builder's, which does not run this frame
 /// ([`builder::runs`]).

@@ -131,6 +131,15 @@ This startup option uses the FidelityFX render-size function on the supported ex
 
 For experiments, `WINMAC_UPSCALER_MODE` also accepts whole percentages from `58%` through `66%`. For a little more detail, `RAYS=1 WINMAC_UPSCALER_MODE=60%` requests 1152×656 at 1080p output. Include the percent sign. `balanced` is equivalent to `58%`. `quality` keeps the original size, which is slightly higher than `66%`.
 
+### Screen-probe reflections on Metal
+
+If reflective surfaces show colored speckles or bright flashes, try
+`WINMAC_METAL_INIT_PROBE_RAYS=1` (off by default). When the BVH builder
+is inactive and `WINMAC_RAY_SKIP` omits ray activation, this initializes
+the reused direction buffer before the screen probes evaluate ray requests.
+Both reflection outputs remain enabled. Look for `Metal initialized probe
+ray directions` in the log. Omit the switch for a control run.
+
 ### Experimental M1 and M2 profile
 
 Rebuild the Metal bridge, then start with
