@@ -401,6 +401,8 @@ pub(crate) struct Recording {
     pending_clears: Vec<PendingClear>,
     /// Render state already emitted in the open pass (reset when a pass opens/ends).
     pass_rpipe: Option<(Handle, Handle)>,
+    /// The Metal formats of the open pass's colour attachments (0: none).
+    pass_formats: [u64; 8],
     pass_raster: Option<(u64, u64, u64, [u32; 3], u64)>,
     pass_vp_dirty: bool,
     pass_sc_dirty: bool,
@@ -1298,7 +1300,11 @@ impl Recording {
             layers = 1;
         }
         let mut colors = Vec::with_capacity(color_meta.len());
-        for entry in color_meta {
+        let mut formats = [0u64; 8];
+        for (i, entry) in color_meta.into_iter().enumerate() {
+            if let (Some((_, _, _, view_format)), Some(f)) = (&entry, formats.get_mut(i)) {
+                *f = *view_format;
+            }
             let (a, clear_color) = match entry {
                 Some((mut a, t, slice_count, view_format)) => {
                     let orig_tex = a.texture;
@@ -1331,6 +1337,7 @@ impl Recording {
             };
             colors.push((a, clear_color));
         }
+        self.pass_formats = formats;
         let depth = depth.take().map(|(mut a, t, view_format, stencil)| {
             let orig_tex = a.texture;
             let orig_slice = a.slice;
@@ -1472,9 +1479,10 @@ impl Recording {
             }
         }
         let s = &mut self.current.stream;
-        if self.pass_rpipe != Some((p.handle, p.depth)) {
-            s.render_pipeline(p.handle, p.depth);
-            self.pass_rpipe = Some((p.handle, p.depth));
+        let rpipe = p.handle_for(&self.pass_formats);
+        if self.pass_rpipe != Some((rpipe, p.depth)) {
+            s.render_pipeline(rpipe, p.depth);
+            self.pass_rpipe = Some((rpipe, p.depth));
         }
         let r = p.raster;
         let rkey = (r.cull, r.winding, r.fill, r.bias.map(f32::to_bits), r.clip);
