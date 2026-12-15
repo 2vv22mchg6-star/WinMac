@@ -431,6 +431,7 @@ fn large_value(bits: &mut Bits) -> u32 {
 ///
 /// The rotations come from [`Rotations`], built once per subframe size, so
 /// a subframe costs no sines or cosines and no allocation.
+#[cfg(test)]
 fn imdct_half(input: &[f32], out: &mut [f32], scale: f32) {
     imdct_half_with(input, out, scale, Kernels::configured());
 }
