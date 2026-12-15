@@ -237,7 +237,7 @@ starvation, not a count of audible glitches or CoreAudio underruns.
 
 | In the log | What it means | What to try |
 |---|---|---|
-| `audio diag` lines with `mixer_hz` under 187 | The title's mixer made fewer than its 187.5 blocks a second: other work held it back | `WINMAC_AUDIO_PRIORITY` and `WINMAC_PROCESS_PRIORITY` are on by default on native Metal; check for the `audio thread priority elevated` line, quit other programs, and try `WINMAC_DSTORAGE_WORKERS=4` |
+| `audio diag` lines with `mixer_hz` under 187 (summarize with `python3 tools/macos/mixer-summary.py < run.log`) | The title's mixer made fewer than its 187.5 blocks a second: other work held it back | `WINMAC_AUDIO_PRIORITY` and `WINMAC_PROCESS_PRIORITY` are on by default on native Metal; check for the `audio thread priority elevated` line, quit other programs, and try `WINMAC_DSTORAGE_WORKERS=4` |
 | `winmac_coreaudio: ... ran dry` lines that keep coming | The output buffer had too little for CoreAudio | `WINMAC_AUDIO_CUSHION_MS=20` |
 | `spatial audio diag` with `returned_full` above 0 | A full buffer was not free again within 40 ms | Report it with the log |
 | None of these | The gaps are in what the title mixed (decoding), not in its timing | Report it with the log |
