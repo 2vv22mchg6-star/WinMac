@@ -320,6 +320,8 @@ WINMAC_METALFX_FG=1 WINMAC_METALFX_FG_PROJECT=1 tools/macos/repro-native.sh "/pa
 
 Look for `projected interpolation active` in the terminal. The switch leaves the render size, temporal upscaler, lighting and presentation timing alone. To go back to MetalFX interpolation, leave out `WINMAC_METALFX_FG_PROJECT` or set it to `0`.
 
+The motion guard samples the repaired motion vectors on the GPU. During quick turns or fast local movement, MetalFX takes over until six quiet snapshots have completed. The guard reads completed work asynchronously, so the first frame of a sudden movement can still use projection. The log reports the first 24 changes of state. During sustained fast movement expect the usual MetalFX cost.
+
 When the title supplies a separate overlay plane, the bridge projects the scene and draws the same overlay on both frames. This keeps the overlay out of the motion calculation.
 
 For a single picture, the bridge looks for one final, blended six-vertex draw into the presented RGBA8 texture. It keeps a copy of the scene just before that draw and projects motion toward the middle of the frame interval. Nearer samples win overlaps. Where the final draw changed a pixel, the generated picture uses the current composite. A cut or a change between separated and combined pictures starts a new history.

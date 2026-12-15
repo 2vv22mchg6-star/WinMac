@@ -132,6 +132,27 @@ static void init(void)
     check(fg_project_init(gpu, tex[0], tex[1]), "MSL compilation");
     printf("GPU=%s validation=%d image=%ux%u motion=%ux%u\n", gpu.name.UTF8String, validation, W, H, IW, IH);
 }
+static void checkMotionRisk(void)
+{
+    for (int test = 0; test < 5; ++test) {
+        // Still, slow, pan, small passing vehicle, isolated bad vector.
+        for (int y = 0; y < IH; ++y)
+            for (int x = 0; x < IW; ++x) {
+                BOOL car = x >= IW/4 && x < IW/4 + 72 && y >= IH/2 && y < IH/2 + 42;
+                float dx = test == 1 ? 3 : test == 2 ? -48 : (test == 3 && car) ? 24 : 0;
+                vectors[y*IW+x] = (MV){dx, 0};
+            }
+        if (test == 4) vectors[5*IW+5] = (MV){100, 100};
+        transfer(1, vectors, NO);
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        id<MTLBuffer> risk = fg_motion_risk(enc, tex[1], 1, 1);
+        [enc endEncoding];
+        finish(cb);
+        check(risk && *(uint32_t *)risk.contents == (test == 2 || test == 3), "motion guard selection");
+    }
+    puts("Motion guard selection passed");
+}
 static double encode(BOOL useFx, BOOL reset, BOOL reverse)
 {
     id<MTLCommandBuffer> c = [queue commandBuffer];
@@ -411,6 +432,7 @@ int main(int argc, char **argv)
         vectors = malloc(4 * M);
         check(before && after && middle && composite && out && depth && vectors, "memory");
         init();
+        checkMotionRisk();
         checkGuards();
         for (int mode = 0; mode <= 9; mode++)
             for (int rev = 1; rev >= 0; rev--)

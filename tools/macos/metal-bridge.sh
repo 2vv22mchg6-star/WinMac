@@ -1762,6 +1762,18 @@ static int fg_snap_reset = 0;
 // Keep the target alive until present verifies that it really was displayed.
 static id<MTLTexture> fg_composite_target;
 static BOOL fg_prev_split, fg_was_projected;
+// Start on MetalFX and require six quiet snapshots before returning to
+// projection. Both paths keep the scene colour pair up to date.
+static _Atomic unsigned fg_motion_hold = 6;
+static void fg_motion_result(BOOL fast)
+{
+    if (fast) {
+        atomic_store(&fg_motion_hold, 6);
+    } else {
+        unsigned left = atomic_load(&fg_motion_hold);
+        if (left) atomic_compare_exchange_strong(&fg_motion_hold, &left, left - 1);
+    }
+}
 static void fg_drop_projection(void)
 {
     fg_composite_target = nil;
@@ -2764,7 +2776,18 @@ static NTSTATUS present(void *p)
                                     [fg_blit endEncoding];
                                 }
                                 BOOL reset_fg = fg_need_reset || fg_snap_reset;
-                                BOOL projected = project && fg_project_encode(cb_interp, fence, cur_c, fg_prev_color,
+                                BOOL risky = project && (reset_fg || atomic_load(&fg_motion_hold));
+                                if (project) {
+                                    static int last_risk = -1;
+                                    static unsigned notices;
+                                    if (risky != last_risk && notices < 24) {
+                                        fprintf(stderr, "winmac_metal: motion guard frame=%llu %s\n", a->frame,
+                                                risky ? "MetalFX (motion or reset)" : "projection eligible");
+                                        ++notices;
+                                    }
+                                    last_risk = risky;
+                                }
+                                BOOL projected = project && !risky && fg_project_encode(cb_interp, fence, cur_c, fg_prev_color,
                                     src, out_c, fg_depth_r32f, fg_motion_snap, mv_sx, mv_sy, fov_d,
                                     fg_snap_depth_rev != 0, reset_fg);
                                 if (!projected) {
@@ -6962,6 +6985,17 @@ static NTSTATUS submit(void *p)
                                 [compute dispatchThreadgroups:MTLSizeMake((sw + 15) / 16, (sh + 15) / 16, 1)
                                         threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
                                 compute_dirty = 1;
+                                if (fg_project_enabled && !fg_project_failed && fg_risk_pso) {
+                                    [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+                                    id<MTLBuffer> result = fg_motion_risk(compute, snap_m, sa.mv_sx, sa.mv_sy);
+                                    RESET_COMPUTE_CACHE();
+                                    if (result) {
+                                        [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                                            fg_motion_result(done.status != MTLCommandBufferStatusCompleted ||
+                                                             *(const uint32_t *)result.contents != 0);
+                                        }];
+                                    } else fg_motion_result(YES);
+                                }
                                 if (motionCapture) {
                                     END_COMPUTE
                                     if (!v2End(motionCapture, @{@"outDepth":snap_d, @"outMotion":snap_m}, commands, fence, NO)) {

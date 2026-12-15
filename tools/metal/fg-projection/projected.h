@@ -23,7 +23,7 @@ typedef struct {
     float f, invF, pixelAspect, pad;
 } FGProjectParams;
 _Static_assert(sizeof(FGProjectParams) == 48, "metal motion layout");
-static id<MTLComputePipelineState> fg_project_pso, fg_synthesize_pso, fg_camera_pso;
+static id<MTLComputePipelineState> fg_project_pso, fg_synthesize_pso, fg_camera_pso, fg_risk_pso;
 static id<MTLBuffer> fg_project_map, fg_project_camera;
 static id<MTLTexture> fg_project_depth, fg_project_motion;
 static BOOL fg_project_failed, fg_project_ready;
@@ -47,6 +47,29 @@ static BOOL fg_project_compile(id<MTLDevice> d)
         NSString *code =
             @"#include <metal_stdlib>\n"
             @"using namespace metal;\n"
+            @"// Sample the repaired field in input pixels. A passing vehicle can\n"
+            @"// occupy only a small fraction of the frame during a steady drive.\n"
+            @"kernel void wmMotionRisk(texture2d<float, access::read> m [[texture(0)]],\n"
+            @"                          constant float2 &scale [[buffer(0)]], device uint *risk [[buffer(1)]],\n"
+            @"                          uint i [[thread_index_in_threadgroup]])\n"
+            @"{\n"
+            @"    threadgroup uint2 votes[128];\n"
+            @"    uint2 counts = 0;\n"
+            @"    float2 size = float2(m.get_width(), m.get_height());\n"
+            @"    for (uint j = i; j < 96 * 54; j += 128) {\n"
+            @"        uint2 p = uint2((float2(j % 96, j / 96) + 0.5f) * size / float2(96, 54));\n"
+            @"        float2 v = m.read(p).xy * scale * (1120.0f / size.x);\n"
+            @"        float d = dot(v, v);\n"
+            @"        counts += uint2(d > 100.0f, d > 36.0f);\n"
+            @"    }\n"
+            @"    votes[i] = counts;\n"
+            @"    threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            @"    for (uint n = 64; n; n >>= 1) {\n"
+            @"        if (i < n) votes[i] += votes[i+n];\n"
+            @"        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            @"    }\n"
+            @"    if (!i) *risk = uint(votes[0].x >= 5 || votes[0].y >= 64);\n"
+            @"}\n"
             @"struct MotionParams {\n"
             @"    uint w, h, outW, outH;\n"
             @"    float sx, sy;\n"
@@ -337,7 +360,10 @@ static BOOL fg_project_compile(id<MTLDevice> d)
         fg_synthesize_pso = second ? [d newComputePipelineStateWithFunction:second error:&err] : nil;
         id<MTLFunction> model = [lib newFunctionWithName:@"wmCamera"];
         fg_camera_pso = model ? [d newComputePipelineStateWithFunction:model error:&err] : nil;
-        if (!fg_camera_pso || fg_camera_pso.maxTotalThreadsPerThreadgroup < 128 || !fg_project_pso ||
+        id<MTLFunction> risk = [lib newFunctionWithName:@"wmMotionRisk"];
+        fg_risk_pso = risk ? [d newComputePipelineStateWithFunction:risk error:&err] : nil;
+        if (!fg_risk_pso || fg_risk_pso.maxTotalThreadsPerThreadgroup < 128 ||
+            !fg_camera_pso || fg_camera_pso.maxTotalThreadsPerThreadgroup < 128 || !fg_project_pso ||
             !fg_synthesize_pso || fg_project_pso.maxTotalThreadsPerThreadgroup < 128 ||
             fg_synthesize_pso.maxTotalThreadsPerThreadgroup < 128) {
             fprintf(
@@ -348,6 +374,22 @@ static BOOL fg_project_compile(id<MTLDevice> d)
         }
     }
     return YES;
+}
+
+// Keep each result alive until GPU completion. Never wait for the GPU
+// from present, and never read a slot another command buffer could reuse.
+static id<MTLBuffer> fg_motion_risk(id<MTLComputeCommandEncoder> enc, id<MTLTexture> motion, float sx, float sy)
+{
+    if (!fg_risk_pso) return nil;
+    id<MTLBuffer> result = [motion.device newBufferWithLength:sizeof(uint32_t) options:MTLResourceStorageModeShared];
+    if (!result) return nil;
+    float scale[] = {sx, sy};
+    [enc setComputePipelineState:fg_risk_pso];
+    [enc setTexture:motion atIndex:0];
+    [enc setBytes:scale length:sizeof scale atIndex:0];
+    [enc setBuffer:result offset:0 atIndex:1];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    return result;
 }
 
 // Resources bound directly on a retained command buffer. The queue retains
