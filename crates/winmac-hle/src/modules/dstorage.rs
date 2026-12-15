@@ -247,6 +247,7 @@ extern "system" fn create_queue(
                 id,
                 capacity: usize::from(desc.capacity),
                 auto_submit,
+                batched: batch_on(),
                 unsubmitted: Mutex::new(Vec::new()),
                 active,
                 closed,
@@ -343,6 +344,7 @@ struct Queue {
     id: u64,
     capacity: usize,
     auto_submit: bool,
+    batched: bool,
     unsubmitted: Mutex<Vec<Command>>,
     /// Mirror of the lane's scheduler-side entry count (`Lane::entries()`).
     active: Arc<AtomicUsize>,
@@ -414,6 +416,10 @@ struct Lanes {
     /// Completed status-batch dispatches per class, used to bound how many
     /// smaller batches can preempt an older large batch.
     batch_completions: [u64; 3],
+    /// `WINMAC_DSTORAGE_BATCH=1` (off by default): drain same-class status
+    /// batches shortest-remaining-first with aging instead of per-request
+    /// byte round-robin.
+    batched: bool,
     /// Since the last debug summary: requests, bytes written, time spent
     /// running them.
     done: (u64, u64, std::time::Duration),
@@ -534,6 +540,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     now: 0,
                     lane_now: [0; 3],
                     batch_completions: [0; 3],
+                    batched: batch_on(),
                     done: Default::default(),
                     refused: 0,
                     bcpack: Default::default(),
@@ -706,30 +713,38 @@ impl Lanes {
     fn start(&mut self) -> Option<Job> {
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let completions = self.batch_completions[class];
-        let id = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| {
-                let first_seq = *l.reads.keys().next()?;
-                let key = match l.head_batch_status {
-                    Some(status_seq) => {
-                        let waited = completions.saturating_sub(l.head_batch_epoch);
-                        if waited >= MAX_BATCH_BYPASS {
-                            // Starvation-protected: drain oldest waiting batch next.
-                            (0u8, status_seq, l.head_batch_remaining, first_seq, id)
-                        } else {
-                            // Shortest remaining status batch first; as reads start
-                            // `head_batch_remaining` shrinks, keeping workers focused
-                            // on finishing this batch's status entry.
-                            (1u8, l.head_batch_remaining, status_seq, first_seq, id)
+        let id = if self.batched {
+            let completions = self.batch_completions[class];
+            busy()
+                .filter(|(_, l)| l.class == class)
+                .filter_map(|(&id, l)| {
+                    let first_seq = *l.reads.keys().next()?;
+                    let key = match l.head_batch_status {
+                        Some(status_seq) => {
+                            let waited = completions.saturating_sub(l.head_batch_epoch);
+                            if waited >= MAX_BATCH_BYPASS {
+                                // Starvation-protected: drain oldest waiting batch next.
+                                (0u8, status_seq, l.head_batch_remaining, first_seq, id)
+                            } else {
+                                // Shortest remaining status batch first; as reads start
+                                // `head_batch_remaining` shrinks, keeping workers focused
+                                // on finishing this batch's status entry.
+                                (1u8, l.head_batch_remaining, status_seq, first_seq, id)
+                            }
                         }
-                    }
-                    None => (2u8, l.clock, first_seq, first_seq, id),
-                };
-                Some((key, id))
-            })
-            .min_by_key(|&(k, _)| k)?
-            .1;
+                        None => (2u8, l.clock, first_seq, first_seq, id),
+                    };
+                    Some((key, id))
+                })
+                .min_by_key(|&(k, _)| k)?
+                .1
+        } else {
+            busy()
+                .filter(|(_, l)| l.class == class)
+                .filter_map(|(&id, l)| Some((l.clock, *l.reads.keys().next()?, id)))
+                .min()?
+                .2
+        };
         let (&seq, &request) = self.lanes.get(&id)?.reads.first_key_value()?;
         let staging = staging_bytes(&request);
         if self.staged > 0 && self.staged + staging > self.staging {
@@ -1008,6 +1023,27 @@ impl Lane {
 /// Reads of a lane looked through for one that needs no staging.
 const UNSTAGED_SCAN: usize = 256;
 
+/// `WINMAC_DSTORAGE_BATCH=1` (off by default): drain same-class status batches
+/// shortest-remaining-first with aging (`MAX_BATCH_BYPASS`) and stage non-full
+/// enqueues in a per-queue mutex off the global scheduler lock.
+fn batch_on() -> bool {
+    #[cfg(test)]
+    return tests::BATCH.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var_os("WINMAC_DSTORAGE_BATCH").is_some_and(|v| v == "1");
+            if on {
+                tracing::info!(
+                    "WINMAC_DSTORAGE_BATCH=1: DirectStorage drains status batches to completion and stages enqueues per queue"
+                );
+            }
+            on
+        })
+    }
+}
+
 /// `WINMAC_DSTORAGE_UNSTAGED=1`: while a read waits for staging room, reads that need
 /// none start ahead of it ([`Lanes::unstaged`]). Completions are still reported in order. Off unless set.
 fn unstaged_on() -> bool {
@@ -1258,7 +1294,7 @@ fn queue(this: QueueRef, command: Command) {
     }
     let cap = q.capacity.max(2);
     let mut pending_cmd = Some(command);
-    {
+    if q.batched {
         let mut unsub = q.unsubmitted.lock().unwrap_or_else(|e| e.into_inner());
         if q.closed.load(Ordering::Acquire) {
             drop(unsub);
@@ -2109,6 +2145,7 @@ mod tests {
             now: 0,
             lane_now: [0; 3],
             batch_completions: [0; 3],
+            batched: false,
             done: Default::default(),
             refused: 0,
             bcpack: Default::default(),
@@ -2207,6 +2244,8 @@ mod tests {
     thread_local! {
         /// `WINMAC_DSTORAGE_UNSTAGED` for the tests of the calling thread.
         pub(super) static UNSTAGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// `WINMAC_DSTORAGE_BATCH` for the tests of the calling thread.
+        pub(super) static BATCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     /// `WINMAC_DSTORAGE_UNSTAGED`.
@@ -2839,6 +2878,7 @@ mod tests {
     #[test]
     fn same_class_status_batches_drain_to_completion_without_interleaving() {
         let mut l = lanes(STAGING);
+        l.batched = true;
         let mut arrays = Vec::new();
         for id in 0..8u64 {
             l.lanes.insert(id, Lane::new(2, 64));
@@ -2876,6 +2916,7 @@ mod tests {
     #[test]
     fn smaller_status_batch_preempts_larger_without_starving_it() {
         let mut l = lanes(STAGING);
+        l.batched = true;
         let add_batch = |l: &mut Lanes, id: u64, count: usize, size: u32| {
             l.lanes.insert(id, Lane::new(2, 64));
             let array = status_array(1).cast::<Instance<StatusArray>>();
@@ -2930,6 +2971,7 @@ mod tests {
 
     #[test]
     fn queued_burst_and_full_queue_backpressure_preserve_order() {
+        BATCH.with(|b| b.set(true));
         let (_dir, file) = file_with(&pattern(256));
         let create: extern "system" fn(*mut c_void, *const QueueDesc, *const Guid, Out) -> HRESULT =
             call(factory(), 0x50);
@@ -2964,5 +3006,6 @@ mod tests {
         void(queue, 0x30);
         assert_eq!(wait(array, 0), S_OK);
         assert_eq!(out, pattern(256));
+        BATCH.with(|b| b.set(false));
     }
 }
