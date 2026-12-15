@@ -31,15 +31,24 @@ if ls "$(dirname "$0")/../../shaders/replace/"*.compute.views > /dev/null 2>&1 |
 fi
 if [ "${WINMAC_GPU:-}" = metal ]; then
   case "${RAYS:-$rays_default}" in
-    0) ;;
-    compute) . "$(dirname "$0")/rays-compute.sh" ;;
+    0)
+      lighting="stand-in (RAYS=0)"
+      if [ -z "${RAYS:-}" ]; then
+        lighting="stand-in (default). Use RAYS=1 for bundled hardware rays."
+      fi ;;
+    compute)
+      . "$(dirname "$0")/rays-compute.sh"
+      lighting="compute (RAYS=compute)" ;;
     *)
       . "$(dirname "$0")/rays.sh"
       if [ -z "${WINMAC_SHADER_REPLACE:-}" ]; then
         echo "play-main-mac.sh: hardware rays require tracing shaders. Use RAYS=compute or install the tracing pack." >&2
         exit 1
-      fi ;;
+      fi
+      lighting="hardware"
+      if [ "${RAYS:-}" = hybrid ]; then lighting="hybrid"; fi ;;
   esac
+  echo "play-main-mac.sh: selected lighting: $lighting" >&2
 fi
 d WINMAC_PATCH_MASKED all;        d WINMAC_FAULT_TRACKING 1
 d WINMAC_HALVES_LOCAL 1;          d WINMAC_HALVES_SHARED_LDS 1
