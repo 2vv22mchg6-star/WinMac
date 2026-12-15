@@ -82,7 +82,7 @@
 //! cards.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::{self, Relaxed}};
 use std::sync::{Mutex, OnceLock};
 
 /// The pager's page and a small page's slot.
@@ -883,6 +883,58 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
     unsafe { map.add(16 + 24 * i).cast::<u64>() }
 }
 
+/// Consecutive refusals on the same thread without an intervening release
+/// before yielding to let releasing threads run (adapted from skuza-oss/vodka /
+/// larpcity/larp#6659, GPL-3.0-or-later).
+const REFUSAL_SPIN_THRESHOLD: u32 = 16;
+
+/// Incremented whenever memory is returned to the pager so a spinning thread's
+/// refusal streak resets once room may be available again.
+static FREE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Default)]
+struct RefusalSpin {
+    epoch: u64,
+    streak: u32,
+}
+
+thread_local! {
+    static REFUSAL_SPIN: std::cell::Cell<RefusalSpin> = const {
+        std::cell::Cell::new(RefusalSpin { epoch: 0, streak: 0 })
+    };
+}
+
+fn reset_refusal_spin() {
+    let spin = REFUSAL_SPIN.get();
+    if spin.streak != 0 {
+        REFUSAL_SPIN.set(RefusalSpin { epoch: spin.epoch, streak: 0 });
+    }
+}
+
+/// Counts one refusal against this thread's streak at `epoch`; returns true
+/// once the streak passes [`REFUSAL_SPIN_THRESHOLD`].
+fn note_refusal(epoch: u64) -> bool {
+    let mut spin = REFUSAL_SPIN.get();
+    let past = if spin.streak == 0 || spin.epoch != epoch {
+        spin.epoch = epoch;
+        spin.streak = 1;
+        false
+    } else {
+        spin.streak = spin.streak.saturating_add(1);
+        spin.streak > REFUSAL_SPIN_THRESHOLD
+    };
+    REFUSAL_SPIN.set(spin);
+    past
+}
+
+/// Yield after a burst of refusals without parking the title thread for a full
+/// timer tick. Called after both pager locks are released.
+fn backoff_refusal() {
+    if note_refusal(FREE_EPOCH.load(Ordering::Acquire)) {
+        std::thread::yield_now();
+    }
+}
+
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of
 /// the map gets its memory (the destination of each written in the map,
 /// the map's base the first chunk's), or none does. True if they did.
@@ -893,7 +945,13 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
 /// the caller's for the call.
 pub unsafe fn alloc_map(map: *mut u8) -> bool {
     // SAFETY: by the contract.
-    unsafe { alloc_map_locked(map, Locked::take()) }
+    let ok = unsafe { alloc_map_locked(map, Locked::take()) };
+    if ok {
+        reset_refusal_spin();
+    } else {
+        backoff_refusal();
+    }
+    ok
 }
 
 /// [`alloc_map`] with the title's lock taken.
@@ -989,7 +1047,8 @@ fn slots_for(size: u64) -> u32 {
 /// As [`alloc_map`].
 pub unsafe fn free_map(map: *mut u8) {
     // SAFETY: by the contract.
-    unsafe { free_map_locked(map, Locked::take()) }
+    unsafe { free_map_locked(map, Locked::take()) };
+    FREE_EPOCH.fetch_add(1, Ordering::Release);
 }
 
 /// [`free_map`] with the title's lock taken.
@@ -1900,5 +1959,26 @@ mod tests {
             r.note(t0 + REFUSALS_EVERY, Refused::default()),
             Some((refused(1, u64::MAX, 0, 0), Some(REFUSALS_EVERY)))
         );
+    }
+
+    #[test]
+    fn refusal_spin_yields_past_threshold_and_resets_on_epoch_or_success() {
+        reset_refusal_spin();
+        let epoch = 42;
+        for _ in 0..REFUSAL_SPIN_THRESHOLD {
+            assert!(!note_refusal(epoch));
+        }
+        assert!(note_refusal(epoch));
+        assert!(note_refusal(epoch));
+        // A release advancing the epoch resets the streak.
+        assert!(!note_refusal(epoch + 1));
+        for _ in 1..REFUSAL_SPIN_THRESHOLD {
+            assert!(!note_refusal(epoch + 1));
+        }
+        assert!(note_refusal(epoch + 1));
+        // A successful allocation resets the streak too.
+        reset_refusal_spin();
+        assert!(!note_refusal(epoch + 1));
+        reset_refusal_spin();
     }
 }
