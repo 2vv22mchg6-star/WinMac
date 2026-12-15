@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -37,19 +37,25 @@ pub(crate) mod controls;
 #[path = "gameinput_menu.rs"]
 mod menu;
 
+type PromptKeys = Vec<(winmac_core::pad::PadControl, Vec<u8>)>;
+
+/// Gameplay and menu bindings, respectively.
 /// What the on-screen prompts show for each pad control: the keys `controls.ini` binds to it, first choice
 /// first; `None` outside the PC layout. A right stick direction with no key is drawn as a mouse movement.
-pub fn bound_keys() -> Option<Vec<(winmac_core::pad::PadControl, Vec<u8>)>> {
+pub fn bound_keys() -> Option<(PromptKeys, PromptKeys)> {
+    pc_keymap_enabled().then(|| {
+        let bindings = bind::load();
+        (prompt_keys(&bindings, false), prompt_keys(&bindings, true))
+    })
+}
+
+fn prompt_keys(bindings: &bind::Bindings, menu: bool) -> PromptKeys {
     use winmac_core::pad::PadControl as C;
-    if !pc_keymap_enabled() {
-        return None;
-    }
-    let bindings = bind::load();
     let of = |actions: &[&str]| actions.iter().flat_map(|a| bindings.keys(a)).copied().collect::<Vec<u8>>();
     let actions: [(C, &[&str]); 20] = [
         (C::Menu, &["menu", "pause"]),
         (C::View, &["view", "map"]),
-        (C::A, &["sprint", "confirm"]),
+        (C::A, if menu { &["confirm", "sprint"] } else { &["sprint", "confirm"] }),
         (C::B, &["cancel", "reload"]),
         (C::X, &["jump", "melee"]),
         (C::Y, &["enter_vehicle"]),
@@ -78,7 +84,27 @@ pub fn bound_keys() -> Option<Vec<(winmac_core::pad::PadControl, Vec<u8>)>> {
     for control in [C::RightStickUp, C::RightStickDown, C::RightStickLeft, C::RightStickRight] {
         keys.push((control, Vec::new()));
     }
-    Some(keys)
+    keys
+}
+
+#[test]
+fn menu_prompts_prefer_confirm_and_fall_back_to_gameplay() {
+    use winmac_core::pad::PadControl;
+    let first = |text, menu| {
+        prompt_keys(&bind::Bindings::parse(text), menu)
+            .into_iter().find(|(button, _)| *button == PadControl::A).unwrap().1[0]
+    };
+    assert_eq!(first("", false), 0x20);
+    assert_eq!(first("", true), 0x0D);
+    assert_eq!(first("confirm = K", true), b'K');
+    assert_eq!(first("confirm = none\nsprint = J", true), b'J');
+}
+
+/// Start on the front end. The icon callback only reads the latest input poll.
+static MENU_PROMPTS: AtomicBool = AtomicBool::new(true);
+
+pub fn menu_prompts() -> bool {
+    MENU_PROMPTS.load(Ordering::Relaxed)
 }
 
 /// `controls.ini`'s value of option `name` (its default when the file leaves it out), for the settings menu.
@@ -963,6 +989,7 @@ impl State {
                 .map(|b| b.1),
         );
         let title = crate::modules::title_controls::look();
+        MENU_PROMPTS.store(title.map || !title.playing, Ordering::Relaxed);
         let (mut pad, look) = self.play.apply(mouse, &down, title, take_motion(), now);
         #[cfg(windows)]
         {
