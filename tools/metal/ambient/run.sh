@@ -4,8 +4,8 @@
 set -eu
 cd "$(dirname "$0")/../../.."
 case "${1:-gather}" in
-    gather|shade|both|groups|unroll|occlusion) export AMBIENT_TEST="${1:-gather}" ;;
-    *) echo "usage: $0 [gather|shade|both|groups|unroll|occlusion]" >&2; exit 1 ;;
+    gather|shade|both|groups|unroll|ao|ao-cached|occlusion) export AMBIENT_TEST="${1:-gather}" ;;
+    *) echo "usage: $0 [gather|shade|both|groups|unroll|ao|ao-cached|occlusion]" >&2; exit 1 ;;
 esac
 mkdir -p target/metal
 {
@@ -50,7 +50,10 @@ int main(void) {
         BOOL groups = strcmp(test, "groups") == 0;
         BOOL unroll = strcmp(test, "unroll") == 0;
         BOOL occlusion = strcmp(test, "occlusion") == 0;
-        if (occlusion) printf("Testing cached 32x32 shading with and without occlusion unrolling on %s\n", dev.name.UTF8String);
+        BOOL cached = occlusion || strcmp(test, "ao-cached") == 0;
+        BOOL ao = strcmp(test, "ao") == 0 || strcmp(test, "ao-cached") == 0;
+        if (ao) printf("Testing runtime spiral unrolling (%s)\n", test);
+        else if (occlusion) printf("Testing cached 32x32 shading with and without occlusion unrolling on %s\n", dev.name.UTF8String);
         else if (unroll) puts("Testing compiler default vs six-way gather unrolling with both reciprocal paths enabled");
         else if (groups) puts("Testing 8x8 vs 32x32 shading with both reciprocal paths enabled");
         else printf("Testing %s against original arithmetic\n", test);
@@ -58,9 +61,10 @@ int main(void) {
             NSError *err = nil;
             MTLCompileOptions *co = [MTLCompileOptions new];
             co.mathMode = MTLMathModeSafe;
-            if (mode || groups || unroll || occlusion) co.preprocessorMacros = @{
-                @"AMBIENT_UNROLL": @(occlusion || (unroll && mode)),
-                @"AMBIENT_DEPTH_CACHE": @(occlusion),
+            if (mode || groups || unroll || ao || occlusion) co.preprocessorMacros = @{
+                @"AMBIENT_UNROLL": @(ao || occlusion || (unroll && mode)),
+                @"AMBIENT_DEPTH_CACHE": @(cached),
+                @"AMBIENT_UNROLL_AO": @(ao && mode),
                 @"AMBIENT_OCCLUSION_UNROLL": @(occlusion && mode),
                 @"AMBIENT_RECIP": @(strcmp(test, "shade") != 0 ? 1 : 0),
                 @"AMBIENT_SHADE": @(strcmp(test, "gather") != 0 ? 1 : 0)
@@ -71,13 +75,13 @@ int main(void) {
             raise[mode] = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"ambient_raise"] error:&err];
             if (!gather[mode] || !raise[mode]) { NSLog(@"Pipeline failed %@", err); return 1; }
         }
-        if (((groups || occlusion) && raise[1].maxTotalThreadsPerThreadgroup < 1024) ||
-            (occlusion && raise[0].maxTotalThreadsPerThreadgroup < 1024)) {
+        if (((groups || cached) && raise[1].maxTotalThreadsPerThreadgroup < 1024) ||
+            (cached && raise[0].maxTotalThreadsPerThreadgroup < 1024)) {
             fprintf(stderr, "32x32 exceeds the shading pipeline limit on this device\n");
             return 4;
         }
         id<MTLBuffer> cache = nil;
-        if (occlusion) {
+        if (cached) {
             cache = [dev newBufferWithLength:160*90*sizeof(float) options:MTLResourceStorageModePrivate];
             if (!cache) return 1;
         }
@@ -147,9 +151,13 @@ int main(void) {
                 [e setBuffer:points offset:0 atIndex:1];
                 if (cache) [e setBuffer:cache offset:0 atIndex:3];
                 [e setBytes:s length:sizeof s atIndex:2];
+                if (ao && m) {
+                    const float spiral[2] = {2.399963f, 12.0f};
+                    [e setBytes:spiral length:sizeof spiral atIndex:4];
+                }
                 [e setTexture:light atIndex:0];
                 [e setTexture:depth atIndex:1];
-                int side = occlusion || (groups && m) ? 32 : 8;
+                int side = cached || (groups && m) ? 32 : 8;
                 [e dispatchThreadgroups:MTLSizeMake((W+side-1)/side,(H+side-1)/side,1)
                     threadsPerThreadgroup:MTLSizeMake(side,side,1)];
                 [e endEncoding];
@@ -178,7 +186,7 @@ int main(void) {
             printf("shade median %.1f -> %.1f us  ", shade[0][SAMPLES/2], shade[1][SAMPLES/2]);
             printf("scene %d  gather median %.1f -> %.1f us  max point error %.8g  changed RGB9E5 %d/%d  max steps %g\n",
                    scene, times[0][SAMPLES/2], times[1][SAMPLES/2], maxError, changed, W*H, maxSteps);
-            if ((groups || unroll || occlusion) && (changed || maxError != 0)) return 3;
+            if ((groups || unroll || ao || occlusion) && (changed || maxError != 0)) return 3;
             if (!lit || maxSteps > 1 || maxError > 1e-4 || changed > W*H/1000) return 3;
         }
     }
