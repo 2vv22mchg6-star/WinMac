@@ -63,11 +63,23 @@ func percentages(_ low: Int) -> String {
     stride(from: low, through: 150, by: 10).map { "\(Double($0)/100):\($0)%" }.joined(separator: "|")
 }
 let world = [
+    Option("METAL_INIT_PROBE_RAYS", "Reflection speckle fix", "1:On|0:Off",
+           "Clear stale ray directions to prevent colored flashes in reflections with stand-in lighting."),
     Option("WAIT_FOR_CULL", "Scenery flicker fix", "1:On|0:Off",
            "Wait for the GPU before culling distant scenery. Can stop trees and buildings blinking, but may lower frame rate."),
     Option("CROWD_DENSITY", "Crowds", percentages(0)),
     Option("TRAFFIC_DENSITY", "Traffic", percentages(0)),
     Option("DRAW_SCALE", "Draw distance", percentages(20))
+]
+// VODKA's screen-effect rows (crates/winmac-shader/src/emit/postfx.rs): each effect stays unless set to Off.
+// Only the programs that make an effect are translated again, on the next start after a change.
+let screenEffects = [
+    Option("DEPTH_OF_FIELD", "Depth of field", "1:On|0:Off",
+           "Off keeps the whole picture in focus, backgrounds in cutscenes and when aiming included."),
+    Option("DARK_EDGES", "Dark screen edges", "1:On|0:Off",
+           "Off removes the dark gradient at the top and bottom of the screen. It is strongest at night."),
+    Option("VIGNETTE", "Vignette", "1:On|0:Off", "Off removes the darker corners."),
+    Option("HEAT_HAZE", "Heat haze", "1:On|0:Off", "Off removes heat shimmer. The sky and haze stay.")
 ]
 let inputOptions = [
     Option("KEYMAP", "Control layout", "pc:PC|xbox:Xbox (pre-PR #21)|legacy:Legacy",
@@ -95,7 +107,7 @@ let memoryOptions = [
 ]
 let compute = [Option("COMPUTE_PACK", "Bundled compute helpers"), Option("BVH_BRANCH", "Traversal mode", "2:Previous|3:Standard|4:Experimental")]
 let hybrid = [Option("RAYS_PLUS", "Load all replacements")]
-let allOptions = quick + display + world + inputOptions + memoryOptions + compute + hybrid
+let allOptions = quick + display + world + screenEffects + inputOptions + memoryOptions + compute + hybrid
 
 struct Settings: Codable {
     var exe = ""
@@ -196,7 +208,7 @@ struct Settings: Codable {
     var xboxLayout: Bool { values["WINMAC_KEYMAP"] == "xbox" }
 
     var active: [Option] {
-        var options = quick + display + world + inputOptions + memoryOptions
+        var options = quick + display + world + screenEffects + inputOptions + memoryOptions
         if xboxLayout {
             options.removeAll { ["WINMAC_PROMPTS", "WINMAC_ONE_PAD"].contains($0.id) }
         }

@@ -222,6 +222,16 @@ struct LauncherTests {
         #!/bin/bash
         echo "$WINMAC_UPSCALER_MODE"
         """.write(to: stub, atomically: false, encoding: .utf8)
+        let effects = ["WINMAC_DEPTH_OF_FIELD", "WINMAC_DARK_EDGES", "WINMAC_VIGNETTE", "WINMAC_HEAT_HAZE"]
+        precondition(screenEffects.map(\.id) == effects)
+        var edited = settings
+        for key in effects + ["WINMAC_METAL_INIT_PROBE_RAYS"] {
+            precondition(edited.environment[key] == nil)
+            edited.values[key] = key == "WINMAC_METAL_INIT_PROBE_RAYS" ? "1" : "0"
+        }
+        let restoredGraphics = try JSONDecoder().decode(Settings.self, from: JSONEncoder().encode(edited))
+        precondition(restoredGraphics.environment["WINMAC_METAL_INIT_PROBE_RAYS"] == "1")
+        precondition(effects.allSatisfy { restoredGraphics.environment[$0] == "0" })
         let cases: [(String?, String)] = [(nil, "balanced"), ("", "balanced"), ("quality", "quality"), ("62%", "62%")]
         for (inherited, expected) in cases {
             let launch = settings.process(root: repo)
