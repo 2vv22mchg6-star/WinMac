@@ -290,9 +290,143 @@ pub(crate) struct Tracked {
     untracked: Vec<(usize, usize)>,
 }
 
+// A 48-bit byte address has 32 bits of 64 KiB page number. Split them 9/9/14:
+// one root, sparse directories and 2 KiB leaves, each covering 1 GiB.
+// GUARDS supplies synchronization. Single-bit removal retains leaves for
+// re-arming after write faults. Adapted from skuza-oss/vodka (GPL-3.0-or-later).
+const FANOUT: usize = 512;
+const LEAF_PAGES: usize = 1 << 14;
+const DIR_PAGES: usize = FANOUT * LEAF_PAGES;
+const PAGE_LIMIT: usize = FANOUT * DIR_PAGES;
+type PageLeaf = [u64; LEAF_PAGES / 64];
+type PageDirectory = [Option<Box<PageLeaf>>; FANOUT];
+
+struct PageBits {
+    roots: [Option<Box<PageDirectory>>; FANOUT],
+    len: usize,
+}
+
+impl PageBits {
+    const fn new() -> Self {
+        Self { roots: [const { None }; FANOUT], len: 0 }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn leaf(&self, page: usize) -> Option<&PageLeaf> {
+        let dir = self.roots.get(page / DIR_PAGES)?.as_ref()?;
+        dir[page / LEAF_PAGES % FANOUT].as_deref()
+    }
+
+    #[inline]
+    fn contains(&self, &page: &usize) -> bool {
+        self.leaf(page).is_some_and(|leaf| leaf[page % LEAF_PAGES / 64] & (1 << (page % 64)) != 0)
+    }
+
+    #[inline]
+    fn insert(&mut self, page: usize) {
+        let Some(root) = self.roots.get_mut(page / DIR_PAGES) else { return };
+        let dir = root.get_or_insert_with(|| Box::new([const { None }; FANOUT]));
+        let leaf = dir[page / LEAF_PAGES % FANOUT].get_or_insert_with(|| Box::new([0; LEAF_PAGES / 64]));
+        let word = &mut leaf[page % LEAF_PAGES / 64];
+        let mask = 1 << (page % 64);
+        self.len += usize::from(*word & mask == 0);
+        *word |= mask;
+    }
+
+    #[inline]
+    fn remove(&mut self, &page: &usize) -> bool {
+        let Some(Some(dir)) = self.roots.get_mut(page / DIR_PAGES) else { return false };
+        let Some(leaf) = &mut dir[page / LEAF_PAGES % FANOUT] else { return false };
+        let word = &mut leaf[page % LEAF_PAGES / 64];
+        let mask = 1 << (page % 64);
+        let had = *word & mask != 0;
+        *word &= !mask;
+        self.len -= usize::from(had);
+        had
+    }
+
+    // Half-open spans cut at a directory, leaf or word boundary. Never fold
+    // out-of-range probes onto a valid address.
+    #[inline]
+    fn spans(first: usize, last: usize, width: usize) -> impl Iterator<Item = (usize, usize)> {
+        (first / width..last.min(PAGE_LIMIT).div_ceil(width))
+            .map(move |i| (first.max(i * width), last.min((i + 1) * width)))
+    }
+
+    #[inline]
+    fn words(first: usize, last: usize) -> impl Iterator<Item = (usize, u64)> {
+        Self::spans(first, last, 64).map(|(lo, hi)| {
+            let mask = (u64::MAX << (lo % 64)) & (u64::MAX >> (63 - (hi - 1) % 64));
+            (lo % LEAF_PAGES / 64, mask)
+        })
+    }
+
+    fn insert_range(&mut self, first: usize, last: usize) {
+        if first >= last {
+            return;
+        }
+        for (a, b) in Self::spans(first, last, DIR_PAGES) {
+            let dir = self.roots[a / DIR_PAGES].get_or_insert_with(|| Box::new([const { None }; FANOUT]));
+            for (lo, hi) in Self::spans(a, b, LEAF_PAGES) {
+                let leaf = dir[lo / LEAF_PAGES % FANOUT].get_or_insert_with(|| Box::new([0; LEAF_PAGES / 64]));
+                for (i, mask) in Self::words(lo, hi) {
+                    self.len += (mask & !leaf[i]).count_ones() as usize;
+                    leaf[i] |= mask;
+                }
+            }
+        }
+    }
+
+    fn any(&self, first: usize, last: usize) -> bool {
+        self.visit(first, last, |_, _| true)
+    }
+
+    // Visit only nonempty words in address order, stopping on the first hit.
+    fn visit(&self, first: usize, last: usize, mut hit: impl FnMut(usize, u64) -> bool) -> bool {
+        if first >= last || self.is_empty() {
+            return false;
+        }
+        for (a, b) in Self::spans(first, last, DIR_PAGES) {
+            let Some(dir) = &self.roots[a / DIR_PAGES] else { continue };
+            for (lo, hi) in Self::spans(a, b, LEAF_PAGES) {
+                let Some(leaf) = &dir[lo / LEAF_PAGES % FANOUT] else { continue };
+                for (i, mask) in Self::words(lo, hi) {
+                    let bits = leaf[i] & mask;
+                    if bits != 0 && hit(lo / LEAF_PAGES * LEAF_PAGES + i * 64, bits) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn for_each(&self, first: usize, last: usize, mut f: impl FnMut(usize)) {
+        self.visit(first, last, |base, bits| {
+            Self::each_bit(base, bits, &mut f);
+            false
+        });
+    }
+
+    fn each_bit(base: usize, mut bits: u64, mut f: impl FnMut(usize)) {
+        while bits != 0 {
+            f(base + bits.trailing_zeros() as usize);
+            bits &= bits - 1;
+        }
+    }
+}
+
 struct Guards {
     /// Blocks (pages) we made read-only.
-    protected: BTreeSet<usize>,
+    protected: PageBits,
     /// The trackers holding each page.
     holders: BTreeMap<usize, Vec<Arc<Changed>>>,
     /// Pages `[first, last)` of writes the guards do not see that are under
@@ -451,7 +585,7 @@ fn forget_faulted(first: usize, last: usize) {
 /// `WINMAC_NMT_COPIES` asks for it ([`guards_read`]); everything else, and
 /// everything without the switch, takes it for writing ([`guards`]).
 static GUARDS: std::sync::RwLock<Guards> = std::sync::RwLock::new(Guards {
-    protected: BTreeSet::new(),
+    protected: PageBits::new(),
     holders: BTreeMap::new(),
     busy: Vec::new(),
     alias_of: BTreeMap::new(),
@@ -2649,7 +2783,7 @@ fn protect_asked(
         let run_ends = &ends[first..=i];
         i += 1;
         if set(run[0], run[run.len() - 1] + 1) {
-            g.protected.extend(run);
+            g.protected.insert_range(run[0], run[run.len() - 1] + 1);
             for page in run {
                 g.exempt.remove(page);
             }
@@ -2742,7 +2876,7 @@ impl RuntimeRegions {
 /// in every tracker holding them. True if one of `[first, last)` was
 /// guarded.
 fn changed(g: &mut Guards, first: usize, last: usize, save: bool) -> bool {
-    let guarded = g.protected.range(first..last).next().is_some();
+    let guarded = g.protected.any(first, last);
     let others: Vec<usize> = g.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect();
     #[cfg(feature = "diagnostics")]
     {
@@ -2766,7 +2900,8 @@ fn changed(g: &mut Guards, first: usize, last: usize, save: bool) -> bool {
 
 /// Gives write access back to the pages of `[first, last)` we guarded.
 fn open_guarded(g: &mut Guards, first: usize, last: usize) {
-    let guarded: Vec<usize> = g.protected.range(first..last).copied().collect();
+    let mut guarded = Vec::new();
+    g.protected.for_each(first, last, |p| guarded.push(p));
     // In runs: one protection change for consecutive pages (a run across
     // two views fails, and goes page by page).
     let mut i = 0;
@@ -2914,7 +3049,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texback::remapped(at, len);
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
     let touches = |g: &Guards| {
-        g.protected.range(first..last).next().is_some()
+        g.protected.any(first, last)
             || g.holders.range(first..last).next().is_some()
             || g.alias_of.range(first..last).next().is_some()
             || g.vetted.range(first..last).next().is_some()
@@ -3656,7 +3791,7 @@ pub(crate) mod tests {
         }
         let (first, last) = (p / PAGE, (p + len).div_ceil(PAGE));
         let g = guards();
-        g.protected.range(first..last).next().is_some()
+        g.protected.any(first, last)
             || g.holders.range(first..last).next().is_some()
     }
 
@@ -5163,5 +5298,53 @@ pub(crate) mod tests {
         assert!(!guards().protected.contains(&(alias_c / PAGE)));
         drop(tc2);
         title_memory_remapped(alias_c, PAGE);
+    }
+
+    #[test]
+    fn page_bits_operations_and_boundaries() {
+        let mut bits = PageBits::new();
+        assert!(bits.is_empty());
+        assert_eq!(bits.len(), 0);
+        assert!(!bits.any(0, PAGE_LIMIT));
+
+        // Cross word (64), leaf (16384), and directory (512 * 16384) boundaries.
+        let ranges = [
+            (60, 70),
+            (LEAF_PAGES - 3, LEAF_PAGES + 5),
+            (DIR_PAGES - 2, DIR_PAGES + 3),
+        ];
+        for &(lo, hi) in &ranges {
+            bits.insert_range(lo, hi);
+        }
+        // Re-inserting overlapping ranges keeps len accurate.
+        bits.insert_range(62, 68);
+        bits.insert(LEAF_PAGES);
+        let expected_len: usize = ranges.iter().map(|&(lo, hi)| hi - lo).sum();
+        assert_eq!(bits.len(), expected_len);
+        assert!(!bits.is_empty());
+
+        for &(lo, hi) in &ranges {
+            assert!(!bits.contains(&(lo - 1)));
+            assert!(bits.contains(&lo));
+            assert!(bits.contains(&(hi - 1)));
+            assert!(!bits.contains(&hi));
+            assert!(bits.any(lo - 1, lo + 1));
+            assert!(!bits.any(lo - 10, lo));
+            let mut got = Vec::new();
+            bits.for_each(lo - 2, hi + 2, |p| got.push(p));
+            assert_eq!(got, (lo..hi).collect::<Vec<_>>());
+        }
+
+        // Remove individual bits and verify count and membership.
+        assert!(bits.remove(&65));
+        assert!(!bits.remove(&65));
+        assert!(!bits.contains(&65));
+        assert_eq!(bits.len(), expected_len - 1);
+
+        // Out-of-range probes above PAGE_LIMIT never panic or fold onto valid pages.
+        bits.insert(PAGE_LIMIT);
+        assert!(!bits.contains(&PAGE_LIMIT));
+        assert!(!bits.remove(&PAGE_LIMIT));
+        assert!(!bits.any(PAGE_LIMIT, usize::MAX));
     }
 }
