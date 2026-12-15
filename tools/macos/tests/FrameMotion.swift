@@ -127,6 +127,52 @@ for var linear: UInt32 in [0, 1] {
 }
 print("Generated frame guard passed")
 
+// A bright road sample has leaked across a slow near silhouette. Keep
+// genuine highlights on the fast side and away from depth boundaries.
+desc.fragmentFunction = present.makeFunction(name: "fg_edge_fragment")
+let edgeState = try d.makeRenderPipelineState(descriptor: desc)
+let edgeDepth = texture(.r32Float), edgeMotion = texture(.rg32Float)
+for reverse: Float in [0, 1] {
+  for boundary in [false, true] {
+    var z = [Float](repeating: reverse, count: 16)
+    var motion = [Float](repeating: 0, count: 32)
+    // Pixel 1 moves by two pixels. Current pixel 0 (94) matches
+    // previous pixel 2 (80) better than the same-coordinate pair.
+    motion[2] = 2
+    for i in 12..<16 {
+      if boundary { z[i] = 1 - reverse }
+      motion[2*i+1] = 22
+    }
+    edgeDepth.replace(region: region, mipmapLevel: 0, withBytes: z, bytesPerRow: 16)
+    edgeMotion.replace(region: region, mipmapLevel: 0, withBytes: motion, bytesPerRow: 32)
+    let pass = MTLRenderPassDescriptor()
+    pass.colorAttachments[0].texture = planes[3]
+    pass.colorAttachments[0].storeAction = .store
+    let cb = q.makeCommandBuffer()!
+    let enc = cb.makeRenderCommandEncoder(descriptor: pass)!
+    enc.setRenderPipelineState(edgeState)
+    for j in 0..<3 { enc.setFragmentTexture(planes[j], index: j) }
+    enc.setFragmentTexture(edgeMotion, index: 3)
+    enc.setFragmentTexture(edgeDepth, index: 4)
+    var linear: UInt32 = 0
+    var params = SIMD4<Float>(1, 1, reverse, 0)
+    enc.setFragmentBytes(&linear, length: 4, index: 0)
+    enc.setFragmentBytes(&params, length: 16, index: 1)
+    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+    enc.endEncoding()
+    cb.commit()
+    cb.waitUntilCompleted()
+    precondition(cb.status == .completed)
+    var out = [UInt8](repeating: 0, count: 64)
+    planes[3].getBytes(&out, bytesPerRow: 16, from: region, mipmapLevel: 0)
+    precondition(boundary ? (82...83).contains(out[8]) : out[8] == 250)
+    // RGB distance sqrt(3)*14/255 gives ~79% confidence, blending 130 toward 87.
+    precondition(boundary ? (95...97).contains(out[4]) : out[4] == 130)
+    precondition(out[56] == 250 && out[12] == 42)
+  }
+}
+print("Generated frame motion edge checks passed")
+
 // Compare both output planes bit for bit, including partial groups and ties.
 // Pass --benchmark for alternating GPU timings on a balanced render size.
 func compareTiles(width w: Int, height h: Int, safe: Bool, benchmark: Bool) throws {

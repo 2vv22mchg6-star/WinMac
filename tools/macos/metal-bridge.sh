@@ -1171,7 +1171,7 @@ struct fps_hud_uniform {
     float bar_frac, bar_w;
     uint8_t chars[128];
 };
-static id<MTLRenderPipelineState> fg_guard_pipeline;
+static id<MTLRenderPipelineState> fg_guard_pipeline, fg_edge_pipeline;
 static NSString *const PRESENT_SOURCE = @
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
@@ -1189,14 +1189,7 @@ static NSString *const PRESENT_SOURCE = @
     "    constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
     "    return float4(plane.sample(s, v.uv).rgb, 1);\n"
     "}\n"
-    "fragment float4 fg_guard_fragment(V v [[stage_in]], texture2d<float> mid [[texture(0)]],\n"
-    "    texture2d<float> prev [[texture(1)]], texture2d<float> curr [[texture(2)]],\n"
-    "    constant uint &linear [[buffer(0)]]) {\n"
-    "    constexpr sampler bilinear(filter::linear, address::clamp_to_edge);\n"
-    "    constexpr sampler point(filter::nearest, address::clamp_to_edge);\n"
-    "    float3 m = linear ? mid.sample(bilinear, v.uv).rgb : mid.sample(point, v.uv).rgb;\n"
-    "    float3 a = linear ? prev.sample(bilinear, v.uv).rgb : prev.sample(point, v.uv).rgb;\n"
-    "    float3 b = linear ? curr.sample(bilinear, v.uv).rgb : curr.sample(point, v.uv).rgb;\n"
+    "inline float3 guard_color(float3 m, float3 a, float3 b) {\n"
     "    float3 center = (a + b) * 0.5f;\n"
     "    float3 luma = float3(0.2126f, 0.7152f, 0.0722f);\n"
     "    float change = dot(abs(a - b), luma);\n"
@@ -1205,7 +1198,62 @@ static NSString *const PRESENT_SOURCE = @
     "    float reject = smoothstep(0.008f, 0.038f, abs(error) - 0.6f * change);\n"
     "    // A bright marking can cross this pixel entirely between real frames.\n"
     "    float highlight = smoothstep(0.81f, 0.94f, dot(m, luma)) * smoothstep(0.02f, 0.08f, error);\n"
-    "    return float4(mix(m, center, agree * reject * (1.0f - highlight)), 1);\n"
+    "    return mix(m, center, agree * reject * (1.0f - highlight));\n"
+    "}\n"
+    "fragment float4 fg_guard_fragment(V v [[stage_in]], texture2d<float> mid [[texture(0)]],\n"
+    "    texture2d<float> prev [[texture(1)]], texture2d<float> curr [[texture(2)]],\n"
+    "    constant uint &linear [[buffer(0)]]) {\n"
+    "    constexpr sampler bilinear(filter::linear, address::clamp_to_edge);\n"
+    "    constexpr sampler point(filter::nearest, address::clamp_to_edge);\n"
+    "    float3 m = linear ? mid.sample(bilinear, v.uv).rgb : mid.sample(point, v.uv).rgb;\n"
+    "    float3 a = linear ? prev.sample(bilinear, v.uv).rgb : prev.sample(point, v.uv).rgb;\n"
+    "    float3 b = linear ? curr.sample(bilinear, v.uv).rgb : curr.sample(point, v.uv).rgb;\n"
+    "    return float4(guard_color(m, a, b), 1);\n"
+    "}\n"
+    "fragment float4 fg_edge_fragment(V v [[stage_in]], texture2d<float> mid [[texture(0)]],\n"
+    "    texture2d<float> prev [[texture(1)]], texture2d<float> curr [[texture(2)]],\n"
+    "    texture2d<float, access::read> motion [[texture(3)]], texture2d<float, access::read> depth [[texture(4)]],\n"
+    "    constant uint &linear [[buffer(0)]], constant float4 &params [[buffer(1)]]) {\n"
+    "    constexpr sampler bilinear(filter::linear, address::clamp_to_edge);\n"
+    "    constexpr sampler point(filter::nearest, address::clamp_to_edge);\n"
+    "    float3 m = linear ? mid.sample(bilinear, v.uv).rgb : mid.sample(point, v.uv).rgb;\n"
+    "    float3 a = linear ? prev.sample(bilinear, v.uv).rgb : prev.sample(point, v.uv).rgb;\n"
+    "    float3 b = linear ? curr.sample(bilinear, v.uv).rgb : curr.sample(point, v.uv).rgb;\n"
+    "    float3 guarded = guard_color(m, a, b);\n"
+    "    // A slow foreground silhouette can pick up road pixels even when\n"
+    "    // the two rendered colours disagree because the camera is bobbing.\n"
+    "    float3 difference = abs(guarded - b);\n"
+    "    if (max(max(difference.r, difference.g), difference.b) < 0.025f) return float4(guarded, 1);\n"
+    "    int2 size = int2(motion.get_width(), motion.get_height());\n"
+    "    int2 p = clamp(int2(v.uv * float2(size)), int2(0), size - 1);\n"
+    "    float2 velocity = motion.read(uint2(p)).xy * params.xy;\n"
+    "    float speed = length(velocity);\n"
+    "    float z = depth.read(uint2(p)).r;\n"
+    "    float nearZ = params.z > 0 ? z : 1.0f - z;\n"
+    "    if (!isfinite(speed) || speed >= 8.0f || nearZ <= 0.0f) return float4(guarded, 1);\n"
+    "    // Require a depth step and a large velocity jump at the same edge.\n"
+    "    // This also works on side views, with either depth convention.\n"
+    "    constexpr int2 taps[] = { int2(0,3), int2(0,-3), int2(3,0), int2(-3,0),\n"
+    "                              int2(0,8), int2(0,-8), int2(8,0), int2(-8,0) };\n"
+    "    float edge = 0;\n"
+    "    for (uint i = 0; i < 8; ++i) {\n"
+    "        uint2 q = uint2(clamp(p + taps[i], int2(0), size - 1));\n"
+    "        float other = depth.read(q).r;\n"
+    "        other = params.z > 0 ? other : 1.0f - other;\n"
+    "        float2 mv = motion.read(q).xy * params.xy;\n"
+    "        float jump = length(mv - velocity);\n"
+    "        if (other < nearZ * 0.93f && length(mv) > speed + 6.0f)\n"
+    "            edge = max(edge, smoothstep(6.0f, 14.0f, jump));\n"
+    "    }\n"
+    "    if (edge <= 0) return float4(guarded, 1);\n"
+    "    // Reconstruct the foreground halfway along its own motion. Refuse\n"
+    "    // the correction where the two reprojected samples do not agree.\n"
+    "    float2 delta = velocity * 0.5f / float2(size);\n"
+    "    float3 now = curr.sample(bilinear, v.uv - delta).rgb;\n"
+    "    float3 old = prev.sample(bilinear, v.uv + delta).rgb;\n"
+    "    float confidence = 1.0f - smoothstep(0.06f, 0.18f, length(now - old));\n"
+    "    float weight = edge * confidence * (1.0f - smoothstep(4.0f, 8.0f, speed));\n"
+    "    return float4(mix(guarded, (now + old) * 0.5f, weight), 1);\n"
     "}\n"
     "fragment float4 overlay_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    uint2 size = uint2(plane.get_width(), plane.get_height());\n"
@@ -1633,6 +1681,13 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     if (guard && !strcmp(guard, "1")) {
         d.fragmentFunction = [library newFunctionWithName:@"fg_guard_fragment"];
         fg_guard_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+        const char *edge = getenv("WINMAC_METALFX_FG_EDGE");
+        if (edge && !strcmp(edge, "1")) {
+            d.fragmentFunction = [library newFunctionWithName:@"fg_edge_fragment"];
+            fg_edge_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+            fprintf(stderr, "winmac_metal: FG motion edge guard %s\n",
+                    fg_edge_pipeline ? "enabled" : (e.localizedDescription.UTF8String ?: "unavailable"));
+        }
         fprintf(stderr, "winmac_metal: FG color guard %s\n",
                 fg_guard_pipeline ? "enabled" : (e.localizedDescription.UTF8String ?: "unavailable"));
     }
@@ -2870,9 +2925,20 @@ static NTSTATUS present(void *p)
                                 // The guard compares scene colours. Applying it over the
                                 // final composite can erase UI pixels that both scenes lack.
                                 if (fg_guard_pipeline && !reset_fg && !split) {
-                                    replayGuard = !iscaled;
+                                    BOOL edge = fg_edge_pipeline && risky && !projected;
+                                    replayGuard = !iscaled && !edge;
                                     uint32_t linear = filter == 1;
-                                    [ienc setRenderPipelineState:fg_guard_pipeline];
+                                    [ienc setRenderPipelineState:edge ? fg_edge_pipeline : fg_guard_pipeline];
+                                    if (edge) {
+                                        float params[4] = {mv_sx, mv_sy, fg_snap_depth_rev, 0};
+                                        [ienc setFragmentTexture:fg_motion_snap atIndex:3];
+                                        [ienc setFragmentTexture:fg_depth_r32f atIndex:4];
+                                        [ienc setFragmentBytes:params length:sizeof(params) atIndex:1];
+                                        static dispatch_once_t notice;
+                                        dispatch_once(&notice, ^{
+                                            fprintf(stderr, "winmac_metal: FG motion edge guard active\n");
+                                        });
+                                    }
                                     [ienc setFragmentTexture:fg_prev_color atIndex:1];
                                     [ienc setFragmentTexture:cur_c atIndex:2];
                                     [ienc setFragmentBytes:&linear length:sizeof(linear) atIndex:0];
