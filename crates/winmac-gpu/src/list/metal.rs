@@ -3245,20 +3245,20 @@ impl Recording {
                     let row = u64::from(bw) * fe;
                     let image = row * u64::from(bh);
                     let bytes = (image * u64::from(src_size[2])) as usize;
-                    let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer(bytes.next_multiple_of(1 << 16))) else {
+                    let Some(scratch) = crate::metal::metal().and_then(|m| m.blit_scratch(bytes)) else {
                         return false;
                     };
                     self.end_pass();
                     self.fresh(&from);
                     let s = &mut self.current.stream;
                     s.barrier();
-                    s.download(from.handle, level, slice, origin, src_size, buf.handle, 0, row, image);
+                    s.download(from.handle, level, slice, origin, src_size, scratch, 0, row, image);
                     s.barrier();
-                    s.upload(buf.handle, 0, row, image, to.handle, to_level, to_slice, at, dst_size);
+                    s.upload(scratch, 0, row, image, to.handle, to_level, to_slice, at, dst_size);
                     s.barrier();
                     to.gpu_wrote();
                     self.current.keep.extend([from, to]);
-                    self.current.temp_buffers.push(TempBuffer(buf.handle));
+                    self.current.temp_buffers.push(TempBuffer(scratch));
                     return true;
                 }
                 let whole = level_size(&from, level);
@@ -3275,7 +3275,7 @@ impl Recording {
                     let row = u64::from(size[0]) * 4;
                     let image = row * u64::from(size[1]);
                     let bytes = (image * u64::from(size[2])) as usize;
-                    let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer(bytes.next_multiple_of(1 << 16))) else {
+                    let Some(scratch) = crate::metal::metal().and_then(|m| m.blit_scratch(bytes)) else {
                         return false;
                     };
                     self.end_pass();
@@ -3284,13 +3284,13 @@ impl Recording {
                     self.use_depth_twin(&to, crate::metal::texture::DEPTH, true);
                     let s = &mut self.current.stream;
                     s.barrier();
-                    s.download(from.handle, level, slice, origin, size, buf.handle, 0, row, image);
+                    s.download(from.handle, level, slice, origin, size, scratch, 0, row, image);
                     s.barrier();
-                    s.upload(buf.handle, 0, row, image, to.handle, to_level, to_slice, at, size);
+                    s.upload(scratch, 0, row, image, to.handle, to_level, to_slice, at, size);
                     s.barrier();
                     to.gpu_wrote();
                     self.current.keep.extend([from, to]);
-                    self.current.temp_buffers.push(TempBuffer(buf.handle));
+                    self.current.temp_buffers.push(TempBuffer(scratch));
                     self.note_texback(dst.resource);
                     return true;
                 }

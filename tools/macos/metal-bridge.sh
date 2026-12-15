@@ -8088,6 +8088,8 @@ static const NSUInteger BUF_HEAP_MAX_ALLOC = 32ull << 20;
 // backing a physical-page section, made resident (directly or via its heap).
 // With `ok` 2 on the way in (WINMAC_METAL_ALIAS_LAZY, as call 4 has it for wraps): a buffer of its own, in no
 // heap and not resident, so that a page of it nothing writes does not exist; call 17 makes it resident.
+// With ok=3 the GPU writes all consumed bytes before use. Older bridges
+// treat this as an ordinary resident buffer and still clear it.
 struct new_buffer_args { u64 len, ok, handle, gpu, cpu; };
 static NTSTATUS make_buffer(void *p)
 {
@@ -8095,6 +8097,7 @@ static NTSTATUS make_buffer(void *p)
     @autoreleasepool {
         if (a->len == 0) return 0;
         int deferred = a->ok == 2;
+        int blit_scratch = a->ok == 3;
         a->ok = 0;
         MTLResourceOptions opts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
         id<MTLBuffer> b = nil;
@@ -8142,7 +8145,7 @@ static NTSTATUS make_buffer(void *p)
         }
         if (pooled) {
             // Reused heap regions are not guaranteed zeroed by Metal.
-            memset(b.contents, 0, a->len);
+            if (!blit_scratch) memset(b.contents, 0, a->len);
         } else {
             b = [device newBufferWithLength:a->len options:opts];
             if (!b) return 0;
