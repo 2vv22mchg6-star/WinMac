@@ -4033,6 +4033,27 @@ static const char *CLAMP_SOURCE =
     "    threadgroup uint costs[64];\n"
     "    uint walked = r.counted ? min(r.records, count[0]) : r.records;\n"
     "    uint words = r.kind >= 4 ? 8u : 5u;\n"
+    "#ifdef FAST_SINGLE_RECORD\n"
+    "    // A single record needs no threadgroup scratch exchange or prefix walk.\n"
+    "    if (r.records == 1u) {\n"
+    "        if (lane != 0u) return;\n"
+    "        if (!walked) {\n"
+    "            for (uint j = 0; j < words; j++) dest[j] = 0;\n"
+    "            return;\n"
+    "        }\n"
+    "        uint cost = clamped((device const uint *)args, dest, r.kind, r.widest, r.vertices);\n"
+    "        if (cost) {\n"
+    "            uint used = atomic_load_explicit(budget, memory_order_relaxed);\n"
+    "            if (cost <= (1u << 27) - min(used, 1u << 27)) {\n"
+    "                atomic_fetch_add_explicit(budget, cost, memory_order_relaxed);\n"
+    "            } else {\n"
+    "                dest[0] = 0;\n"
+    "                if (r.kind >= 4) { dest[5] = 0; dest[6] = 0; dest[7] = 0; }\n"
+    "            }\n"
+    "        }\n"
+    "        return;\n"
+    "    }\n"
+    "#endif\n"
     "    for (uint tile = 0; tile < (r.records + 63) / 64; tile++) {\n"
     "        uint record = tile * 64 + lane;\n"
     "        device uint *d = dest + record * words;\n"
@@ -5096,10 +5117,16 @@ static id<MTLComputePipelineState> clamp_batch_pipeline(void)
         // counts to at most 1 left at no groups at all: the sand next to the camera drew black. (0, y, z) stays empty.
         MTLCompileOptions *co = nil;
         const char *n00 = getenv("WINMAC_METAL_MESH_N00");
+        const char *fast = getenv("WINMAC_METAL_SINGLE_CLAMP");
+        NSMutableDictionary *macros = [NSMutableDictionary dictionary];
+        if (fast && !strcmp(fast, "1")) macros[@"FAST_SINGLE_RECORD"] = @1;
         if (n00 && atoi(n00)) {
-            co = [MTLCompileOptions new];
-            co.preprocessorMacros = @{ @"MESH_N00": @1 };
+            macros[@"MESH_N00"] = @1;
             fprintf(stderr, "winmac_metal: mesh records (n, 0, 0) run as (n, 1, 1) (WINMAC_METAL_MESH_N00)\n");
+        }
+        if (macros.count) {
+            co = [MTLCompileOptions new];
+            co.preprocessorMacros = macros;
         }
         id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:CLAMP_SOURCE] options:co error:&e];
         id<MTLFunction> f = [l newFunctionWithName:@"clamp_batch"];

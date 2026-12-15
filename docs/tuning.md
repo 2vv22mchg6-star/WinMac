@@ -151,6 +151,13 @@ This puts a fence before an indirect dispatch when earlier GPU work may
 have written its arguments. It can increase frame time. Set the variable
 to `1` to compare the usual scheduling on the same scene.
 
+### Single-record indirect arguments
+
+Set `WINMAC_METAL_SINGLE_CLAMP=1` to let one lane clamp a single indirect record without
+the shared cost array and two threadgroup barriers. The default is off. Counted jobs
+with a zero count still write an empty record. Jobs with multiple records keep the
+original path. Only commands that go through the clamp kernel benefit.
+
 ### Output size (`WINMAC_OUTPUT`)
 
 The bridge keeps the temporal scaler the upscale last had made (sizes, formats and flags) beside
