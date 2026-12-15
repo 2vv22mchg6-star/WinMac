@@ -33,7 +33,15 @@ static STREAMS: AtomicU64 = AtomicU64::new(0);
 static MAX_WAIT_US: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn on() -> bool {
-    queued::enabled() || super::super::apu::audio_diag_on() || retry()
+    queued::enabled() || super::super::apu::audio_diag_on() || retry() || output_marked()
+}
+
+/// The thread that writes the stream's periods is told apart for `WINMAC_SLEEP_DIRECT` and `WINMAC_AUDIO_OUTPUT_RT`.
+fn output_marked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        super::super::sleep_direct::on() || std::env::var_os("WINMAC_AUDIO_OUTPUT_RT").is_some_and(|v| v == "1")
+    })
 }
 
 fn retry() -> bool {
@@ -267,6 +275,9 @@ impl ISpatialAudioObjectRenderStreamBase_Impl for SteadyStream_Impl {
         static CALLS: AtomicU64 = AtomicU64::new(0);
         if super::super::apu::audio_diag_on() && CALLS.fetch_add(1, Ordering::Relaxed) % 256 == 0 {
             report();
+        }
+        if output_marked() {
+            super::super::apu::promote_audio_thread("audio-output");
         }
         retry_full(retry(), RETRY_FOR, || {
             // SAFETY: the title's output pointers remain live for the synchronous call.

@@ -196,6 +196,8 @@ fn async_worker_count() -> usize {
 /// `WINMAC_AUDIO_PRIORITY=1` turns it on; `WINMAC_AUDIO_RT=0` then keeps
 /// the mixer off the real-time policy.
 pub(crate) fn promote_audio_thread(role: &'static str) {
+    // Told apart for `WINMAC_SLEEP_DIRECT` whether or not the priority is raised.
+    super::sleep_direct::mark_audio_thread();
     #[cfg(windows)]
     {
         static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -217,7 +219,9 @@ pub(crate) fn promote_audio_thread(role: &'static str) {
             };
             // SAFETY: elevates only the calling thread to `THREAD_PRIORITY_HIGHEST`.
             let ok = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) } != 0;
-            let realtime = matches!(role, "apu-mixer" | "apu-caller" | "dsp-caller")
+            // The thread that writes each 10 ms period to the device: real-time only with WINMAC_AUDIO_OUTPUT_RT=1.
+            let output_rt = role == "audio-output" && std::env::var_os("WINMAC_AUDIO_OUTPUT_RT").is_some_and(|v| v == "1");
+            let realtime = (matches!(role, "apu-mixer" | "apu-caller" | "dsp-caller") || output_rt)
                 && std::env::var_os("WINMAC_AUDIO_RT").is_none_or(|v| v != "0");
             let (qos_ok, qos_status, qos_rc, rt_kr) = winmac_gpu::promote_current_thread_qos(realtime);
             // SAFETY: plain query of calling thread's Windows TID.
