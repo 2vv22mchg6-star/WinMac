@@ -798,8 +798,13 @@ pub(crate) fn host_shader_with(
         options.frame_seconds_at =
             crate::exposure_rate::step_byte_for(rule, &blake3::hash(container).to_hex()[..16]);
     }
-    let translate =
-        |c: &[u8]| winmac_shader::emit::translate_with(c, options).map_err(|e| e.to_string());
+    // The screen effects left out at the switches' request (`crate::postfx`): only a program
+    // they change is translated without them, under a key of its own (below).
+    let strips = crate::postfx::strips(container);
+    let translate = |c: &[u8]| {
+        winmac_shader::emit::with_postfx_strips(strips, || winmac_shader::emit::translate_with(c, options))
+            .map_err(|e| e.to_string())
+    };
     // Diagnostic (`WINMAC_HALVES_REPORT=<16-digit hashes>`, comma list, or `all`): these
     // programs are translated again, past the cache, and the log says how their wave64 halves
     // were handled.
@@ -822,6 +827,19 @@ pub(crate) fn host_shader_with(
         *h.finalize().as_bytes()
     });
     let build = replaced.as_ref().unwrap_or(build);
+    // A program with screen effects left out: its own key over that one; none, the key is as before.
+    let stripped = strips.any().then(|| crate::postfx::key(build, strips));
+    if stripped.is_some() {
+        tracing::info!(
+            hash = %&blake3::hash(container).to_hex()[..16],
+            depth_of_field = !strips.dof,
+            vignette = !strips.vignette,
+            dark_edges = !strips.gradient,
+            heat_haze = !strips.heat_haze,
+            "screen effects left out of this program"
+        );
+    }
+    let build = stripped.as_ref().unwrap_or(build);
     match CACHE.get() {
         Some(cache) => cached(cache, build, container, translate),
         None => (translate(container), false),

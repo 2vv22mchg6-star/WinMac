@@ -153,6 +153,10 @@ struct Launcher: View {
                                 .foregroundStyle(.secondary)
                             heading("World detail")
                             options(world)
+                            heading("Screen effects")
+                            options(screenEffects)
+                            Text("Off leaves an effect out of the shaders that make it. A change takes effect on the next start, which translates those few shaders again.")
+                                .foregroundStyle(.secondary)
                         case .controls:
                             Controls(settings: s.settings)
                             options(inputOptions.filter { opt in s.settings.active.contains { $0.id == opt.id } })
