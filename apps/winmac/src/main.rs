@@ -10,7 +10,7 @@ mod inspect;
 // The title's mip streaming replaced whole (`WINMAC_MIPS_ON_CARD`).
 #[cfg(windows)]
 mod mips;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod prebuild;
 mod replay;
 mod run;
@@ -21,7 +21,7 @@ mod pager;
 mod subrender;
 // Where each patch of the title's code takes its table from: the profile, else built in.
 mod tables;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod translate;
 mod title_fixes;
 
@@ -218,14 +218,14 @@ fn main() -> Result<()> {
             cache: true,
             ..
         } => {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "macos"))]
             {
                 translate::warm(paths, jobs.map(NonZeroUsize::get), pipelines)
             }
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "macos")))]
             {
                 let _ = (paths, jobs, pipelines);
-                anyhow::bail!("translate needs a Windows host for now")
+                anyhow::bail!("translate needs a Windows or macOS host for now")
             }
         }
         Command::Translate {
