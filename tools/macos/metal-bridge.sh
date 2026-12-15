@@ -8042,8 +8042,10 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
 // metal/governor.rs): what is allocated now and the working set macOS recommends. `target` (in) is what the caller
 // aims to stay under, 0 for none: above it the empty heaps of every pool are given back here and at every release.
 // With `detail` set the pools' sizes and what is used of them are counted too (a walk of every heap: the caller
-// asks for it once a minute). `pruned` is the bytes of empty heaps given back since the start.
-struct memory_args { u64 target, detail, allocated, working_set, pruned, tex, tex_used, rt, rt_used, buf, buf_used; };
+// asks for it once a minute), and `resident` is the residency set's allocated size: what of `allocated` is outside it
+// (wrapped title memory nothing has used yet, and what the set leaves out) is said in the governor's line and still
+// counted as use. `pruned` is the bytes of empty heaps given back since the start.
+struct memory_args { u64 target, detail, allocated, working_set, pruned, tex, tex_used, rt, rt_used, buf, buf_used, resident; };
 static void pool_bytes_locked(NSMutableArray<id<MTLHeap>> *pool, u64 *size, u64 *used)
 {
     u64 t = 0, u = 0;
@@ -8069,6 +8071,9 @@ static NTSTATUS memory(void *p)
             os_unfair_lock_lock(&buf_heap_lock);
             pool_bytes_locked(buf_heaps, &a->buf, &a->buf_used);
             os_unfair_lock_unlock(&buf_heap_lock);
+            os_unfair_lock_lock(&residency_lock);
+            a->resident = residency.allocatedSize;
+            os_unfair_lock_unlock(&residency_lock);
         }
     }
     return 0;

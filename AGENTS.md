@@ -100,7 +100,7 @@ To quit: the game's own menu, or close the window. If it hangs:
 | Quality levels | The game's own for every setting |
 | Frame-rate counter | On |
 | Controls | PC keyboard and mouse; click the window to capture the mouse, F6 or Option+Esc releases it; left / right click are the triggers; game pads work |
-| Memory | On Macs with 32 GB or less, Metal may hold 45 % of memory; use `WINMAC_SET=16gb` on a 16 GB Mac |
+| Memory | On Macs with 32 GB or less, empty Metal heaps are given back at once past 45 % of memory (not a cap); use `WINMAC_SET=16gb` on a 16 GB Mac, which also gives unused textures up near the device's working set (`WINMAC_METAL_GOVERNOR=1`) |
 
 ## Tuning
 
