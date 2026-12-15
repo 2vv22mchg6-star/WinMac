@@ -446,6 +446,42 @@ static int ct_on(void)
 }
 
 #include "frame-pace.h"
+#include "fg-spacing.h"
+
+static FGSpacing spacing;
+static int spacing_slow; // presenting thread, under submit_lock
+static os_unfair_lock spacing_lock = OS_UNFAIR_LOCK_INIT;
+static BOOL spacing_enabled(void)
+{
+    static dispatch_once_t once;
+    static BOOL on;
+    dispatch_once(&once, ^{
+        const char *v = getenv("WINMAC_METALFX_FG_SPACING");
+        on = v && !strcmp(v, "1");
+    });
+    return on;
+}
+
+// Handlers may arrive out of order. Each pair owns its timestamps and
+// neither handler retains a drawable. Only the second callback updates state.
+static double spacing_pair(id<MTLDrawable> generated, id<MTLDrawable> real, u64 frame, double dt, BOOL reset)
+{
+    double target = fmin(0.030, fmax(0.004, dt * 0.5));
+    os_unfair_lock_lock(&spacing_lock);
+    double delay = spacing_delay(&spacing, target, reset);
+    u64 epoch = spacing.epoch;
+    os_unfair_lock_unlock(&spacing_lock);
+    __block double first = 0, second = 0;
+    void (^sample)(double, BOOL) = ^(double time, BOOL is_real) {
+        os_unfair_lock_lock(&spacing_lock);
+        if (is_real) second = time; else first = time;
+        if (first && second) spacing_sample(&spacing, epoch, frame, target, first, second);
+        os_unfair_lock_unlock(&spacing_lock);
+    };
+    [generated addPresentedHandler:^(id<MTLDrawable> d) { sample(d.presentedTime, NO); }];
+    [real addPresentedHandler:^(id<MTLDrawable> d) { sample(d.presentedTime, YES); }];
+    return delay;
+}
 // WINMAC_METAL_ASYNC_RESIDENCY=1: new allocations are committed to the residency set by a background thread about 2 ms after
 // they were added (several adds share one commit), so submit usually finds the set committed. A commit costs per added
 // allocation (about 0.35 ms for wrapped memory in the 160-185 s scene change of the boat run) and ran on the submit
@@ -2589,7 +2625,12 @@ static NTSTATUS present(void *p)
         id<MTLTexture> src = a->texture ? OBJ(a->texture) : nil;
         int filter = pipeline ? present_filter() : 0;
         id<MTLTexture> present_src = src;
-        BOOL split = fg_composite_target && fg_composite_target == src && !a->overlay && fg_curr_color;
+        // The optional overlay is composited independently on both drawables
+        // after interpolation. Only the game's final composite belongs in src.
+        BOOL split = fg_composite_target && fg_composite_target == src && fg_curr_color;
+        if (before_fg && want_fg && !(a->frame % 120))
+            fprintf(stderr, "pace32 projection frame=%llu enabled=%d failed=%d captured=%d split=%d overlay=%d\n",
+                    a->frame, (int)fg_project_enabled, (int)fg_project_failed, fg_composite_target != nil, (int)split, !!a->overlay);
         fg_composite_target = nil;
         int fg_seeded_this_frame = 0;
         BOOL replayGuard = NO;
@@ -2624,8 +2665,16 @@ static NTSTATUS present(void *p)
                         && (fg_motion_snap.usage & fg.motionTextureUsage) == fg.motionTextureUsage) {
                         MTLTextureUsage col_u = MTLTextureUsageShaderRead | fg.colorTextureUsage;
                         MTLTextureUsage out_u = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | fg.outputTextureUsage;
-                        if (split) out_u |= MTLTextureUsageShaderWrite;
-                        BOOL cut = split && (fg_snap_reset || fg_snap_dt > 0.180f
+                        // A separate overlay plane already gives us the uncomposited scene.
+                        // The normal history blit copies src into cur_c. Passing src as
+                        // the comparison texture leaves all scene pixels eligible for
+                        // projection. The overlay is drawn once on each drawable below.
+                        BOOL separate = fg_project_enabled && !fg_project_failed && a->overlay && overlay_pipeline
+                            && fg_project_size(in_w, in_h, out_w, out_h)
+                            && fg_project_match(src, MTLPixelFormatRGBA8Unorm, out_w, out_h, MTLTextureUsageShaderRead);
+                        BOOL project = split || separate;
+                        if (project) out_u |= MTLTextureUsageShaderWrite;
+                        BOOL cut = project && (fg_snap_reset || fg_snap_dt > 0.180f
                             || (fg_prev_time_ns && now_ns() - fg_prev_time_ns > 180000000ull));
                         int prev_matches = atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
                             && fg_prev_split == split && !cut
@@ -2715,7 +2764,7 @@ static NTSTATUS present(void *p)
                                     [fg_blit endEncoding];
                                 }
                                 BOOL reset_fg = fg_need_reset || fg_snap_reset;
-                                BOOL projected = split && fg_project_encode(cb_interp, fence, cur_c, fg_prev_color,
+                                BOOL projected = project && fg_project_encode(cb_interp, fence, cur_c, fg_prev_color,
                                     src, out_c, fg_depth_r32f, fg_motion_snap, mv_sx, mv_sy, fov_d,
                                     fg_snap_depth_rev != 0, reset_fg);
                                 if (!projected) {
@@ -2760,9 +2809,10 @@ static NTSTATUS present(void *p)
                                 fg_need_reset = 0;
 
                                 u64 fg_seq = ++fg_interp_count;
-                                if (fg_seq == 1 && !projected) {
+                                if (fg_seq == 1) {
                                     fprintf(stderr,
-                                            "winmac_metal: MetalFX Frame Generation active (world=%lux%lu fmt=%lu, mv/depth=%lux%lu, mv_scale=%.2f,%.2f, near=%.3f far=%.1f fov=%.1f dt=%.4f, drawable=%lux%lu)\n",
+                                            "winmac_metal: %s Frame Generation active (world=%lux%lu fmt=%lu, mv/depth=%lux%lu, mv_scale=%.2f,%.2f, near=%.3f far=%.1f fov=%.1f dt=%.4f, drawable=%lux%lu)\n",
+                                            projected ? "Projected" : "MetalFX",
                                             (unsigned long)out_w, (unsigned long)out_h, (unsigned long)src.pixelFormat,
                                             (unsigned long)in_w, (unsigned long)in_h, mv_sx, mv_sy,
                                             near_p, far_p, fov_d, dt,
@@ -2825,6 +2875,7 @@ static NTSTATUS present(void *p)
                                 [ienc endEncoding];
 
                                 [fg_retain addObject:fg];
+                                u64 pace_id = before_fg ? a->frame : 0;
                                 [cb_interp addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                     (void)fg_retain;
                                     if (done.status == MTLCommandBufferStatusError) {
@@ -2836,9 +2887,18 @@ static NTSTATUS present(void *p)
                                     } else if (gpu_word && done.status == MTLCommandBufferStatusCompleted
                                                && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
                                         u64 cb_ns = (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9);
+                                        if (pace_id) fprintf(stderr, "pace32 interp frame=%llu projected=%d gpu_ns=%llu\n",
+                                                             pace_id, (int)projected, cb_ns);
                                         atomic_fetch_add(gpu_word, cb_ns);
                                     }
                                 }];
+                                if (!bail_hold && spacing_enabled()) {
+                                    int was_slow = spacing_slow;
+                                    spacing_slow = spacing_active(was_slow && !reset_fg, fg_ema_dt);
+                                    if (spacing_slow)
+                                        half_dt = spacing_pair(drawable_interp, drawable, a->frame, fg_ema_dt,
+                                                               reset_fg || !was_slow);
+                                }
                                 if (before_fg) pace_display(drawable_interp, a->frame, 1);
                                 [cb_interp presentDrawable:drawable_interp];
                                 commit_timed(cb_interp);
@@ -2987,6 +3047,12 @@ static NTSTATUS present(void *p)
             }
         }];
         // With a frame made in between, the real one follows it by half a frame's time.
+        if (!fg_paced_real && spacing_slow) {
+            spacing_slow = 0;
+            os_unfair_lock_lock(&spacing_lock);
+            spacing_delay(&spacing, 0, 1);
+            os_unfair_lock_unlock(&spacing_lock);
+        }
         if (before_fg) pace_display(drawable, a->frame, 0);
         if (fg_paced_real) [commands presentDrawable:drawable afterMinimumDuration:fg_pace_dt];
         else [commands presentDrawable:drawable];

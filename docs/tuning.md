@@ -252,6 +252,7 @@ If memory is tight or textures turn to coloured noise:
 | `WINMAC_FSR4` | off; WinMac.app: on once installed (M1 to M4 too, where it costs more GPU time) | `1`: AMD's FSR 4 upscales in MetalFX temporal's place, which keeps thin things such as wires whole in motion. Optional: WinMac.app's **System → FSR 4 upscaler → Install FSR 4**, or `sh tools/macos/fsr4/install.sh`, sets it up once ([tools/macos/fsr4/README.md](../tools/macos/fsr4/README.md)). Frame generation works with it as with MetalFX temporal. Needs 1920×1080 output |
 | `WINMAC_FSR4_MODE` | `lite` | The FSR 4 model: `lite` (4.1.2 INT8 Lite), `lite-pixfix` (Lite with the port's pixelization fix), `full` (the 4.1.1 model), `full-exact` (the same with exact math), `full-lossy` (the 4.1.1 model on fewer frames), and with the port's v4.7 release `lite-rg` and `full-rg` (Lite and the 4.1.1 model on the port's reduced grid, which is lossy and not yet played here). The full models cost more GPU time |
 | `WINMAC_METALFX_FG` | `1` | MetalFX frame generation; `0` off |
+| `WINMAC_METALFX_FG_SPACING` | off | Set to `1` to target half the smoothed render interval, with feedback from actual drawable presentation times. Feedback starts at 46 ms per rendered frame and stops below 42 ms. Requests stay within 4–35 ms. A longer delay may increase latency or expose interpolation artifacts. |
 | `WINMAC_METALFX_FG_FALLBACK` | off | Set `1` to use the first drawable for the rendered frame when the second request fails during frame generation. This skips interpolation for that pair and lets the normal single-frame path refresh history. It does not shorten the wait for the second drawable. |
 | `WINMAC_METALFX_FG_PROJECT` | `0` | [Experimental motion projection](#projected-frames) for the frame between two rendered pictures on Apple family 10. Requires frame generation. |
 | `WINMAC_METALFX_FG_CLEAN` | `1` | Motion-vector clean-up for frame generation |
@@ -319,9 +320,11 @@ WINMAC_METALFX_FG=1 WINMAC_METALFX_FG_PROJECT=1 tools/macos/repro-native.sh "/pa
 
 Look for `projected interpolation active` in the terminal. The switch leaves the render size, temporal upscaler, lighting and presentation timing alone. To go back to MetalFX interpolation, leave out `WINMAC_METALFX_FG_PROJECT` or set it to `0`.
 
-The bridge looks for one final, blended six-vertex draw into the presented RGBA8 texture. It keeps a copy of the scene just before that draw and projects motion toward the middle of the frame interval. Nearer samples win overlaps. Where the final draw changed a pixel, the generated picture uses the current composite. A cut or a change between separated and combined pictures starts a new history.
+When the title supplies a separate overlay plane, the bridge projects the scene and draws the same overlay on both frames. This keeps the overlay out of the motion calculation.
 
-Eligible motion grids are 1120×624 and 1280×720 for 1920×1080 output, and 1280×720 for 2560×1440 output. Other sizes and unrecognized final passes use the regular MetalFX path. This switch does not select a resolution. The extra motion and depth history plus scratch buffers take about 14 MiB at 1280×720 with RG16F motion, or 18 MiB with RG32F.
+For a single picture, the bridge looks for one final, blended six-vertex draw into the presented RGBA8 texture. It keeps a copy of the scene just before that draw and projects motion toward the middle of the frame interval. Nearer samples win overlaps. Where the final draw changed a pixel, the generated picture uses the current composite. A cut or a change between separated and combined pictures starts a new history.
+
+Eligible motion grids are 1120×624 and 1280×720 for 1920×1080 output, and 1280×720 for 2560×1440 output. Other sizes and unrecognized single-plane final passes use the regular MetalFX path. This switch does not select a resolution. The extra motion and depth history plus scratch buffers take about 14 MiB at 1280×720 with RG16F motion, or 18 MiB with RG32F.
 
 The final draw is a heuristic. Earlier UI, transparent details, newly visible surfaces and quick changes of direction can still produce artifacts. The colour guard is skipped on separated pictures because comparing the two scenes can erase the HUD.
 
@@ -411,6 +414,14 @@ positive presentation timestamps, including generated frames. Missing
 callbacks or zero timestamps alone do not prove dropped frames. `longest`
 lists up to ten tick intervals with available hitch information. Sample
 percentiles use the zero-based index `floor((n-1)*p)`.
+
+For each generated, rendered, next-generated sequence with valid timestamps,
+`generated_to_real_ms` and `real_to_generated_ms` give the two display gaps.
+`pair_imbalance_ms` measures their absolute difference. Inspect the tail of
+`display_ms` as well as the median. `interp_gpu_ms` covers the interpolation
+command buffer including its final display pass. It excludes the earlier
+motion snapshot and scene capture. `projected` counts projected frames
+with valid GPU timing, so a fallback to MetalFX is visible in the report.
 
 `fg_us` and `real_us` measure drawable acquisition. `cb_us`, `rc_us` and
 `free_us` accumulate CPU time for command buffer commits, residency commits

@@ -32,7 +32,7 @@ def distribution(values):
 
 def parse(lines):
     summaries, cold, displays = [], [], []
-    ticks, hitches = {}, {}
+    ticks, hitches, interp = {}, {}, {}
     transfer = None
     verified = translated = 0
     for line in lines:
@@ -62,6 +62,9 @@ def parse(lines):
                     raise ValueError("Missing shader hash in uncached translation")
                 shader = match[1]
                 cold.append((end-timedelta(milliseconds=duration), end, shader, duration))
+        elif "pace32 interp " in line:
+            row = numbers(line)
+            interp[row["frame"]] = row
         elif "pace32 display " in line:
             displays.append(numbers(line))
         elif "pace32 tick " in line or "metal hitch:" in line:
@@ -72,6 +75,10 @@ def parse(lines):
             target[row["frame"]] = row
     if len(summaries) < 2:
         raise ValueError("Need two or more complete frame summaries")
+    # GPU completion and the CPU tick may arrive in either order.
+    for frame, row in interp.items():
+        if frame in ticks:
+            ticks[frame].update(interp_gpu_ms=row["gpu_ns"]/1e6, projected=row["projected"])
     return summaries, cold, displays, ticks, hitches, verified, translated
 
 
@@ -93,13 +100,28 @@ def detail(start, end, ticks, hitches, displays):
     actual = {row["frame"] for row in callbacks if not row["fg"]}
     shown = sorted(row["shown_ns"] for row in callbacks if row["shown_ns"] > 0)
     metrics = {}
-    for key in ("interval_ms", "submit_ms", "guard_wait_ms", "upload_ms", "pso_us", "pso_max_us",
+    for key in ("interp_gpu_ms", "interval_ms", "submit_ms", "guard_wait_ms", "upload_ms", "pso_us", "pso_max_us",
                 "cb_us", "cb_max_us", "rc_us", "rc_max_us", "fg_us", "real_us", "free_us",
                 "free_n", "peak", "pending", "pipes"):
         metrics[key] = distribution(row[key] for row in records if key in row)
     metrics["display_ms"] = distribution((later-earlier)/1e6 for earlier, later in zip(shown, shown[1:]))
+    # Use only complete consecutive pairs. A missing timestamp must never
+    # join the rendered frame to an unrelated generated frame.
+    times = {(row["frame"], row["fg"]): row["shown_ns"] for row in callbacks if row["shown_ns"]}
+    pairs = []
+    for (frame, fg), first in times.items():
+        if not fg:
+            continue
+        second = times.get((frame, 0), 0)
+        third = times.get((frame+1, 1), 0)
+        if first < second < third:
+            pairs.append(((second-first)/1e6, (third-second)/1e6))
+    metrics["generated_to_real_ms"] = distribution(a for a, b in pairs)
+    metrics["real_to_generated_ms"] = distribution(b for a, b in pairs)
+    metrics["pair_imbalance_ms"] = distribution(abs(a-b) for a, b in pairs)
     timed = [row for row in records if "interval_ms" in row]
-    return dict(ticks=len(records), failed_drawables=sum(not row["ok"] for row in records),
+    return dict(projected=sum(row.get("projected", 0) for row in records),
+                ticks=len(records), failed_drawables=sum(not row["ok"] for row in records),
                 intervals_over_50ms=sum(row["interval_ms"] > 50 for row in timed) if timed else None,
                 intervals_over_100ms=sum(row["interval_ms"] > 100 for row in timed) if timed else None,
                 missing_real_callbacks=len(expected-actual), orphan_real_callbacks=len(actual-expected),
