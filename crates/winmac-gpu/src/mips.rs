@@ -437,6 +437,14 @@ pub(crate) fn take() -> Vec<Op> {
     std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// Return unrecorded operations ahead of any new arrivals. In particular
+/// a texture exchange must never pass the uploads or copies that fill it.
+pub(crate) fn put_back(mut tail: Vec<Op>) {
+    let mut pending = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    tail.append(&mut *pending);
+    *pending = tail;
+}
+
 /// The record of `handle`, or the premise its use breaks: not of a
 /// handle's shape or never handed out ([`UNKNOWN`]), released ([`STALE`]).
 fn record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
@@ -2143,6 +2151,22 @@ mod tests {
         assert_eq!(d.done, [(0, 0)]);
         assert_eq!(d.cpu, [(0, vec![0x5a; 64 * 64 * 8])]);
         assert!(d.upload.is_none());
+    }
+
+    #[test]
+    fn deferred_copies_precede_concurrent_exchanges() {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let shape = mipcard::handle_shape(&desc(), 0).unwrap();
+        let from = Hosted::for_handle(&shape).unwrap();
+        let into = Hosted::for_handle(&shape).unwrap();
+        queue([Op::Copy { from, into: into.clone(), pieces: vec![(1, 0)] }]);
+        let deferred = take();
+        let handle = hand_out(&range(Kind::InPlace, 0, shape.layout().size));
+        with_mips(|m| exchange(handle, record(m, handle).unwrap(), 0, shape, into, Vec::new()));
+        release(handle);
+        put_back(deferred);
+        let ops = take();
+        assert!(matches!(ops.as_slice(), [Op::Copy { into, .. }, Op::Shows { hosted, .. }] if Arc::ptr_eq(into, hosted)));
     }
 
     /// A change is complete only when it was issued and every byte of its
