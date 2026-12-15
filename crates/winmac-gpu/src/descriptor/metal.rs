@@ -1752,40 +1752,83 @@ pub(crate) fn forgotten() -> u64 {
     FORGOTTEN.load(Ordering::Relaxed)
 }
 
-/// Wrap instance `wrap_id` is gone: every slot still made from it is null
-/// until made again (a typed view's texture buffer and the wrap's GPU
-/// addresses are gone).
-fn forget_uses(wrap_id: u64) {
-    let Some(list) = use_shard(wrap_id).lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|u| u.remove(&wrap_id)) else {
-        return;
-    };
+/// Wrap instances in `wrap_ids` are gone: every slot still made from any of
+/// them is made null until rebuilt. Locks each touched `USES` shard at most
+/// once, locks `LIVE` at most once (and skips it entirely when none of the
+/// wraps had recorded uses), scans each affected 1,024-slot chunk once, and
+/// locks each heap's `forgotten` queue once. Returns `true` if at least one
+/// descriptor slot was actually forgotten.
+fn forget_uses_batch(wrap_ids: &[u64]) -> bool {
+    if wrap_ids.is_empty() {
+        return false;
+    }
+    let mut by_shard: Vec<(usize, u64)> = wrap_ids.iter().map(|&id| ((id as usize) & (USE_SHARDS - 1), id)).collect();
+    by_shard.sort_unstable();
+    by_shard.dedup();
+    let mut used_ids: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut chunks_by_heap: HashMap<usize, Vec<u32>> = HashMap::new();
+    let mut i = 0usize;
+    while i < by_shard.len() {
+        let shard = by_shard[i].0;
+        let mut j = i + 1;
+        while j < by_shard.len() && by_shard[j].0 == shard {
+            j += 1;
+        }
+        let mut guard = USES[shard].lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(u) = guard.as_mut() {
+            for &(_, wrap_id) in &by_shard[i..j] {
+                if let Some(list) = u.remove(&wrap_id) {
+                    used_ids.insert(wrap_id);
+                    for (heap, chunk) in list {
+                        chunks_by_heap.entry(heap).or_default().push(chunk);
+                    }
+                }
+            }
+        }
+        i = j;
+    }
+    if used_ids.is_empty() {
+        return false;
+    }
     let heaps: HashMap<usize, Arc<MetalHeap>> = {
         let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
         live.iter().flatten().filter_map(|(&addr, w)| Some((addr, w.upgrade()?))).collect()
     };
     let default_stand = stand_in(0).unwrap_or(0);
-    for (heap, chunk) in list {
+    let mut total_forgotten = 0u64;
+    for (heap, mut chunks) in chunks_by_heap {
         let Some(h) = heaps.get(&heap) else {
             continue;
         };
-        let first = (chunk as usize) << WRAP_CHUNK_SHIFT;
-        let last = ((chunk as usize + 1) << WRAP_CHUNK_SHIFT).min(h.count as usize);
+        chunks.sort_unstable();
+        chunks.dedup();
         let mut added = Vec::new();
-        for slot in first..last {
-            if h.slot_wraps[slot].load(Ordering::Relaxed) == wrap_id {
-                h.slot_wraps[slot].store(0, Ordering::Relaxed);
-                h.show_shadow(slot, None);
-                h.keys[slot].store(FORGOTTEN_KEY, Ordering::Release);
-                let null_view = h.slot_nulls[slot].load(Ordering::Relaxed);
-                let view = if null_view != 0 { null_view } else { default_stand };
-                h.set(slot as u32, Entry { view, ..Entry::default() }, false, None);
-                added.push(slot as u32);
+        for chunk in chunks {
+            let first = (chunk as usize) << WRAP_CHUNK_SHIFT;
+            let last = ((chunk as usize + 1) << WRAP_CHUNK_SHIFT).min(h.count as usize);
+            for slot in first..last {
+                let w = h.slot_wraps[slot].load(Ordering::Relaxed);
+                if w != 0 && used_ids.contains(&w) {
+                    h.slot_wraps[slot].store(0, Ordering::Relaxed);
+                    h.show_shadow(slot, None);
+                    h.keys[slot].store(FORGOTTEN_KEY, Ordering::Release);
+                    let null_view = h.slot_nulls[slot].load(Ordering::Relaxed);
+                    let view = if null_view != 0 { null_view } else { default_stand };
+                    h.set(slot as u32, Entry { view, ..Entry::default() }, false, None);
+                    added.push(slot as u32);
+                }
             }
         }
         if !added.is_empty() {
-            FORGOTTEN.fetch_add(added.len() as u64, Ordering::Relaxed);
+            total_forgotten += added.len() as u64;
             h.forgotten.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&added);
         }
+    }
+    if total_forgotten > 0 {
+        FORGOTTEN.fetch_add(total_forgotten, Ordering::Relaxed);
+        true
+    } else {
+        false
     }
 }
 
@@ -3720,41 +3763,72 @@ fn typed_view(
     Ok(v.resource_id)
 }
 
+/// Wrap instances in `wrap_ids` are released (`crate::metal::memory`): slots
+/// made from any of them are made null in a single batched pass, and their
+/// typed/shadowed views are removed and returned to be buried once in-flight
+/// GPU work finishes. Returns `(views, any_slots_forgotten)`.
+pub(crate) fn wrap_gone_batch(wrap_ids: &[u64]) -> (Vec<Handle>, bool) {
+    if wrap_ids.is_empty() {
+        return (Vec::new(), false);
+    }
+    let any_forgotten = forget_uses_batch(wrap_ids);
+    let mut views = Vec::new();
+    let mut by_shard: Vec<(usize, u64)> = wrap_ids.iter().map(|&id| ((id as usize) & (TYPED_SHARDS - 1), id)).collect();
+    by_shard.sort_unstable();
+    by_shard.dedup();
+    let mut i = 0usize;
+    while i < by_shard.len() {
+        let shard = by_shard[i].0;
+        let mut j = i + 1;
+        while j < by_shard.len() && by_shard[j].0 == shard {
+            j += 1;
+        }
+        let mut guard = TYPED[shard].write().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = guard.as_mut() {
+            for &(_, wrap_id) in &by_shard[i..j] {
+                if let Some(removed) = m.remove(&wrap_id) {
+                    views.extend(removed.into_values().map(|(view, _)| view));
+                }
+            }
+        }
+        i = j;
+    }
+    // The generation moves under the write lock, so a refresh's plan never holds a shadow that has gone.
+    if SHADOW_TYPED_COUNT.load(Ordering::Relaxed) != 0 {
+        let removed_maps: Vec<_> = {
+            let mut guard = SHADOW_TYPED.write().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            if let Some(m) = guard.as_mut() {
+                for &(_, wrap_id) in &by_shard {
+                    if let Some(removed) = m.remove(&wrap_id) {
+                        out.push(removed);
+                    }
+                }
+                if !out.is_empty() {
+                    SHADOW_GENERATION.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            out
+        };
+        for removed in removed_maps {
+            SHADOW_TYPED_COUNT.fetch_sub(removed.len(), Ordering::Relaxed);
+            for s in removed.into_values() {
+                SHADOW_TYPED_BYTES[0].fetch_sub(s.alloc_bytes, Ordering::Relaxed);
+                SHADOW_TYPED_BYTES[1].fetch_sub(s.data_bytes, Ordering::Relaxed);
+                views.push(s.view_handle);
+                views.extend(shadow_buf_gone(s.buf));
+            }
+        }
+    }
+    (views, any_forgotten)
+}
+
 /// Wrap instance `wrap_id` is released (`crate::metal::memory`): the slots
 /// made from it are made null, and its typed views are removed in O(1) and
 /// returned to be buried once in-flight GPU work finishes.
+#[cfg(test)]
 pub(crate) fn wrap_gone(wrap_id: u64) -> Vec<Handle> {
-    forget_uses(wrap_id);
-    let mut views = Vec::new();
-    if let Some(removed) = typed_shard(wrap_id)
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_mut()
-        .and_then(|m| m.remove(&wrap_id))
-    {
-        views.extend(removed.into_values().map(|(view, _)| view));
-    }
-    // The generation moves under the write lock, so a refresh's plan never holds a shadow that has gone.
-    let removed = (SHADOW_TYPED_COUNT.load(Ordering::Relaxed) != 0)
-        .then(|| {
-            let mut guard = SHADOW_TYPED.write().unwrap_or_else(|e| e.into_inner());
-            let removed = guard.as_mut().and_then(|m| m.remove(&wrap_id));
-            if removed.is_some() {
-                SHADOW_GENERATION.fetch_add(1, Ordering::Relaxed);
-            }
-            removed
-        })
-        .flatten();
-    if let Some(removed) = removed {
-        SHADOW_TYPED_COUNT.fetch_sub(removed.len(), Ordering::Relaxed);
-        for s in removed.into_values() {
-            SHADOW_TYPED_BYTES[0].fetch_sub(s.alloc_bytes, Ordering::Relaxed);
-            SHADOW_TYPED_BYTES[1].fetch_sub(s.data_bytes, Ordering::Relaxed);
-            views.push(s.view_handle);
-            views.extend(shadow_buf_gone(s.buf));
-        }
-    }
-    views
+    wrap_gone_batch(&[wrap_id]).0
 }
 
 /// `WINMAC_METAL_CUT_WAITS=0` turns it off. A
@@ -5191,5 +5265,13 @@ mod tests {
         drop(h);
         let late = LATE.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!late.iter().any(|e| e.0 == at), "no entry is left for a heap made at its address");
+    }
+
+    #[test]
+    fn wrap_gone_batch_returns_false_when_unused() {
+        let (views, forgotten) = wrap_gone_batch(&[]);
+        assert!(views.is_empty() && !forgotten);
+        let (views, forgotten) = wrap_gone_batch(&[u64::MAX - 101, u64::MAX - 102, u64::MAX - 101]);
+        assert!(views.is_empty() && !forgotten);
     }
 }

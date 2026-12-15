@@ -160,6 +160,10 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # Entries of buffer views (constant, table and placed) are kept by record on each recording thread while no wrap
   # moves, in place of being made again for every use. 0 turns it off.
   d WINMAC_METAL_BUFFER_CACHE 1
+  # Route lookups and GPU page-table entries inside multi-wrap owned spans through the canonical owned MTLBuffer
+  # so sub-allocations inside a coalesced span do not see stale single-wrap addresses (fixes close-up foliage and
+  # geometry popping in and out). Uses a lock-free 2 MiB region bitmap and batched wrap drain. 0 turns it off.
+  d WINMAC_METAL_CANONICAL_SPANS 1
   # Commit before meshlet culling reads the indirect group count. Waiting as well can
   # stop distant scenery blinking on M3 Max, but costs frame time on M5 Pro.
   # An explicit WINMAC_DRAIN_BEFORE (including empty) takes precedence.

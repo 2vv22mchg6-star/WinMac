@@ -489,6 +489,39 @@ pub(crate) fn add_pair(gpu: u64, len: u64) -> Option<u32> {
     Some(id)
 }
 
+/// Redirects the 64 KiB GPU page-table entries covering `[va, va + len)` onto
+/// an owned multi-wrap span's canonical `MTLBuffer` GPU address `gpu`, reusing
+/// `existing_id` when live or allocating a fresh pair id. Underlying
+/// constituent wrap pairs stay live so in-flight GPU work finishes cleanly;
+/// when the owned span goes, [`unmap`] restores page ownership to surviving
+/// spans or wraps.
+pub(crate) fn take_over_pages(va: u64, len: u64, gpu: u64, existing_id: Option<u32>) -> Option<u32> {
+    if len == 0 {
+        return existing_id;
+    }
+    let mut o = owners();
+    let id = match existing_id {
+        Some(id) if o.ids.get(id as usize).copied().flatten().is_some() => id,
+        _ => match o.free.pop_front() {
+            Some(id) => id,
+            None if (o.ids.len() as u32) < IDS => {
+                o.ids.push(None);
+                o.ids.len() as u32 - 1
+            }
+            None => return None,
+        },
+    };
+    o.ids[id as usize] = Some(Named { va, gpu, len, exposed: true, lazy: None });
+    for t in o.live() {
+        t.pair(id, gpu, len);
+    }
+    for (page, bytes) in pages(va, len) {
+        let Some(entry) = o.entry(page, true) else { continue };
+        o.own(entry, Some((id, bytes)));
+    }
+    Some(id)
+}
+
 /// Clears a pair slot allocated by [`add_pair`]; returns `true` when the
 /// caller must return `id` via [`free_ids`] once in-flight GPU work finishes.
 pub(crate) fn unmap_pair(id: u32) -> bool {
@@ -711,5 +744,57 @@ mod tests {
         let none = winmac_shader::emit::VIEW_MARK_NONE;
         assert_eq!(words, [none, 0, none, 0, none, 0]);
         assert!(view_writes().is_some());
+    }
+
+    #[test]
+    fn take_over_pages_redirects_page_table_and_unmap_restores_underlying_wrap() {
+        const PAGE: u64 = 1 << PAGE_SHIFT;
+        let va = 0x8c_0000_0000u64;
+        let len = 2 * PAGE;
+        let wrap_gpu = 0x51_0000_0000u64;
+        let owned_gpu = 0x62_0000_0000u64;
+
+        let wrap_id = added(va, len, wrap_gpu, None).expect("underlying wrap");
+        name_buffer(va, len);
+        let p0 = va >> PAGE_SHIFT;
+        let p1 = (va + PAGE) >> PAGE_SHIFT;
+        {
+            let mut o = owners();
+            let e0 = o.entry(p0, false).expect("p0 entry");
+            let e1 = o.entry(p1, false).expect("p1 entry");
+            assert_eq!(o.named(e0), Some((wrap_id, va)));
+            assert_eq!(o.named(e1), Some((wrap_id, va)));
+        }
+
+        let owned_id = take_over_pages(va, len, owned_gpu, None).expect("take_over_pages");
+        assert_ne!(owned_id, wrap_id);
+        {
+            let mut o = owners();
+            let e0 = o.entry(p0, false).expect("p0 entry");
+            let e1 = o.entry(p1, false).expect("p1 entry");
+            assert_eq!(o.named(e0), Some((owned_id, va)));
+            assert_eq!(o.named(e1), Some((owned_id, va)));
+            assert_eq!(o.ids[owned_id as usize].map(|n| (n.va, n.gpu, n.len)), Some((va, owned_gpu, len)));
+        }
+
+        let reused_id = take_over_pages(va, len, owned_gpu, Some(owned_id)).expect("reuse owned_id");
+        assert_eq!(reused_id, owned_id);
+
+        let (live, exposed) = unmap(owned_id, va, len, |_, _| Some((wrap_id, PAGE as u32)));
+        assert!(live && exposed);
+        {
+            let mut o = owners();
+            let e0 = o.entry(p0, false).expect("p0 entry");
+            let e1 = o.entry(p1, false).expect("p1 entry");
+            assert_eq!(o.named(e0), Some((wrap_id, va)));
+            assert_eq!(o.named(e1), Some((wrap_id, va)));
+        }
+        free_ids(&[owned_id]);
+
+        let (wrap_live, _) = unmap(wrap_id, va, len, |_, _| None);
+        if wrap_live {
+            free_ids(&[wrap_id]);
+        }
+        buffer_released(va, len);
     }
 }
