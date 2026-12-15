@@ -71,6 +71,10 @@ struct SetupGuide: View {
             if installed {
                 row(Settings.fsrNative ? "Installed. Graphics → Upscaler uses FSR 4 Lite unless you choose another."
                     : "Installed. Experimental on this Mac: MetalFX temporal stays the default, and Graphics → Upscaler lists the FSR 4 models to try.", true)
+                if !s.fsrReducedGrid {
+                    Text("This is the port’s v3.2 release and it keeps working as it is. Reinstall downloads v4.7 (31 MB), which adds the two reduced-grid choices on Graphics → Upscaler.")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
             } else if !recent {
                 Text("FSR 4 needs macOS 26 or newer. MetalFX temporal upscales on this Mac.").foregroundStyle(.secondary)
             } else if s.settingUp {
@@ -79,7 +83,7 @@ struct SetupGuide: View {
                 if fsrSkipped {
                     Text("Skipped. MetalFX temporal upscales until you install it.").foregroundStyle(.secondary)
                 } else {
-                    Text("AMD’s FSR 4 keeps thin details such as overhead wires steady while the camera moves. Installing takes about a minute and downloads 30 MB from a community Metal port’s release; about 120 MB is kept in your Library folder. Without it, MetalFX temporal upscales as before."
+                    Text("AMD’s FSR 4 keeps thin details such as overhead wires steady while the camera moves. Installing takes about a minute and downloads 31 MB from a community Metal port’s release; about 120 MB is kept in your Library folder. Without it, MetalFX temporal upscales as before."
                          + (Settings.fsrNative ? "" : " On M1 to M4 it is experimental: it costs more GPU time than on M5, MetalFX temporal stays the default, and you choose FSR 4 on Graphics → Upscaler."))
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -101,7 +105,7 @@ struct SetupGuide: View {
             Button("Cancel", role: .cancel) {}
             Button("Download and install") { fsrSkipped = false; s.installFSR(); showSession() }
         } message: {
-            Text("This runs tools/macos/fsr4/install.sh from \(root.path). It downloads the FSR 4 Metal port’s v3.2 release from GitHub, which includes AMD’s model data, into \(Settings.fsrDownload.path), compiles it for this Mac and builds a second Metal bridge. Quit the game first. Keep WinMac open.")
+            Text("This runs tools/macos/fsr4/install.sh from \(root.path). It downloads the FSR 4 Metal port’s v4.7 release from GitHub, which includes AMD’s model data, into \(Settings.fsrDownload.path), compiles it for this Mac and builds a second Metal bridge. Quit the game first. Keep WinMac open.")
         }
     }
 

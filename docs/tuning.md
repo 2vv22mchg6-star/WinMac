@@ -241,7 +241,7 @@ If memory is tight or textures turn to coloured noise:
 |---|---|---|
 | `WINMAC_FIDELITYFX_METALFX` | `temporal` | `spatial`, `bilinear`, or `0` for the title's own upscaler |
 | `WINMAC_FSR4` | off; WinMac.app: on once installed on M5, a choice on M1 to M4 (experimental) | `1`: AMD's FSR 4 upscales in MetalFX temporal's place, which keeps thin things such as wires whole in motion. Optional: WinMac.app's **System → FSR 4 upscaler → Install FSR 4**, or `sh tools/macos/fsr4/install.sh`, sets it up once ([tools/macos/fsr4/README.md](../tools/macos/fsr4/README.md)). Frame generation works with it as with MetalFX temporal. Needs 1920×1080 output |
-| `WINMAC_FSR4_MODE` | `lite` | The FSR 4 model: `lite` (4.1.2 INT8 Lite), `lite-pixfix` (Lite with the port's pixelization fix), `full` (the 4.1.1 model), `full-exact` (the same with exact math), `full-lossy` (the 4.1.1 model on fewer frames). The full models cost more GPU time |
+| `WINMAC_FSR4_MODE` | `lite` | The FSR 4 model: `lite` (4.1.2 INT8 Lite), `lite-pixfix` (Lite with the port's pixelization fix), `full` (the 4.1.1 model), `full-exact` (the same with exact math), `full-lossy` (the 4.1.1 model on fewer frames), and with the port's v4.7 release `lite-rg` and `full-rg` (Lite and the 4.1.1 model on the port's reduced grid, which is lossy and not yet played here). The full models cost more GPU time |
 | `WINMAC_METALFX_FG` | `1` | MetalFX frame generation; `0` off |
 | `WINMAC_METALFX_FG_CLEAN` | `1` | Motion-vector clean-up for frame generation |
 | `WINMAC_METALFX_FG_SAFE_MATH` | off | `1` preserves non-finite checks in the frame generation depth and motion snapshot shaders. Motion cleanup still follows `WINMAC_METALFX_FG_CLEAN`. |

@@ -95,6 +95,7 @@ final class Session: ObservableObject {
     }
 
     var fsrInstalled: Bool { Settings.fsrInstalled(root: root) }
+    var fsrReducedGrid: Bool { Settings.fsrReducedGrid(root: root) }
 
     /// The optional FSR 4 upscaler, from the System page. Its log is kept in bench-logs like setup's.
     func installFSR() {

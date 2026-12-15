@@ -245,7 +245,7 @@ struct LauncherTests {
         precondition(fsrLossy == "temporal\n412\nfull-lossy\n0\n")
         for choice in upscaler.choices.map(\.0) where choice.hasPrefix("fsr4-") {
             settings.values[upscaler.id] = choice
-            precondition(["lite", "lite-pixfix", "full", "full-exact", "full-lossy"].contains(settings.environment["WINMAC_FSR4_MODE"]!))
+            precondition(["lite", "lite-pixfix", "full", "full-exact", "full-lossy", "lite-rg", "full-rg"].contains(settings.environment["WINMAC_FSR4_MODE"]!))
         }
         settings.values[upscaler.id] = "temporal"
         precondition(settings.environment["WINMAC_FSR4"] == nil)
@@ -296,6 +296,16 @@ struct LauncherTests {
         try fm.removeItem(at: runtime.appendingPathComponent("build"))
         precondition(!Settings.fsrInstalled(root: repo))
         try fm.createDirectory(at: runtime.appendingPathComponent("build/fsr412_native_1080"), withIntermediateDirectories: true)
+        // The reduced-grid choices need the port's v4.7 release: an install of v3.2 lists them as needing a reinstall.
+        precondition(!Settings.fsrReducedGrid(root: repo))
+        precondition(settings.upscalerLabel("fsr4-lite-rg", "FSR 4 Lite, reduced grid", fsrInstalled: true, reducedGrid: false).hasSuffix("(reinstall FSR 4)"))
+        precondition(settings.upscalerLabel("fsr4-full", "FSR 4.1.1 full model", fsrInstalled: true, reducedGrid: false) == "FSR 4.1.1 full model")
+        precondition(settings.upscalerLabel("fsr4-lite-rg", "FSR 4 Lite, reduced grid", fsrInstalled: false, reducedGrid: false).hasSuffix("(not installed)"))
+        let grid = runtime.appendingPathComponent("src/fsr41x/fsr41x_reduced_grid.h")
+        try fm.createDirectory(at: grid.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: grid)
+        precondition(Settings.fsrReducedGrid(root: repo))
+        precondition(settings.upscalerLabel("fsr4-lite-rg", "FSR 4 Lite, reduced grid", fsrInstalled: true) == "FSR 4 Lite, reduced grid")
         // A bridge older than its source does not count.
         let bridgeSource = scripts.appendingPathComponent("metal-bridge.sh")
         try Data().write(to: bridgeSource)

@@ -9,7 +9,8 @@ exe="$1"; shift
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 # WINMAC_FSR4=1 (or 412): FSR 4.1.2 INT8 Lite upscales in MetalFX temporal's place (tools/macos/fsr4/README.md). It
 # needs the optional bridge in target/metal-fsr4 and its runtime folder, which sh tools/macos/fsr4/install.sh makes.
-# WINMAC_FSR4_MODE picks the model (lite, lite-pixfix, full, full-exact, full-lossy). An explicit BRIDGE_DIR or
+# WINMAC_FSR4_MODE picks the model (lite, lite-pixfix, full, full-exact, full-lossy, and lite-rg and full-rg with
+# the port's v4.7 release). An explicit BRIDGE_DIR or
 # WINMAC_METAL_DLL still wins.
 case "${WINMAC_FSR4:-0}" in
     1|412)

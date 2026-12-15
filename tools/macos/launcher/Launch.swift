@@ -43,8 +43,8 @@ let renderQuality = Option("UPSCALER_MODE", "Render quality",
 // (tools/macos/fsr4). Unset is FSR 4 Lite on M5 and MetalFX temporal on M1 to M4, where FSR 4 is experimental and
 // "fsr4-lite" asks for it. Where the optional FSR 4 bridge is not installed, MetalFX temporal upscales.
 let upscaler = Option("FIDELITYFX_METALFX", "Upscaler",
-    "fsr4-lite:FSR 4 Lite|fsr4-lite-pixfix:FSR 4 Lite + pixel fix|fsr4-full:FSR 4.1.1 full model|fsr4-full-exact:FSR 4.1.1 full, exact math|fsr4-full-lossy:FSR 4.1.1 full, lossy|temporal:MetalFX temporal|spatial:MetalFX spatial|bilinear:Bilinear|0:Game",
-    "FSR 4 needs its optional component (System → FSR 4 upscaler → Install) and 1920 × 1080 output. Without the bridge, MetalFX temporal upscales. The full models cost more GPU time than Lite.")
+    "fsr4-lite:FSR 4 Lite|fsr4-lite-pixfix:FSR 4 Lite + pixel fix|fsr4-full:FSR 4.1.1 full model|fsr4-full-exact:FSR 4.1.1 full, exact math|fsr4-full-lossy:FSR 4.1.1 full, lossy|fsr4-lite-rg:FSR 4 Lite, reduced grid|fsr4-full-rg:FSR 4.1.1 full, reduced grid|temporal:MetalFX temporal|spatial:MetalFX spatial|bilinear:Bilinear|0:Game",
+    "FSR 4 needs its optional component (System → FSR 4 upscaler → Install) and 1920 × 1080 output. Without the bridge, MetalFX temporal upscales. The full models cost more GPU time than Lite. The reduced-grid choices cost less and are lossy.")
 let display = [
     renderQuality,
     upscaler,
@@ -127,9 +127,19 @@ struct Settings: Codable {
         fsrInstalled && Self.fsrNative ? upscaler.defaultLabel : "MetalFX temporal (default)"
     }
 
-    func upscalerLabel(_ value: String, _ label: String, fsrInstalled: Bool) -> String {
+    func upscalerLabel(_ value: String, _ label: String, fsrInstalled: Bool, reducedGrid: Bool = true) -> String {
         guard value.hasPrefix("fsr4-") else { return label }
+        if fsrInstalled && !reducedGrid && Self.needsReducedGrid(value) { return label + " (reinstall FSR 4)" }
         return !fsrInstalled ? label + " (not installed)" : Self.fsrNative ? label : label + " (experimental)"
+    }
+
+    /// The reduced-grid choices came with the port's v4.7 release: an install of v3.2 from before keeps its own
+    /// modes, and lists these as needing the FSR 4 step on the System page run again.
+    static func needsReducedGrid(_ value: String) -> Bool { value.hasPrefix("fsr4-") && value.hasSuffix("-rg") }
+
+    static func fsrReducedGrid(root: URL, runtime: URL? = nil) -> Bool {
+        FileManager.default.fileExists(atPath: (runtime ?? fsrRuntime(root: root))
+            .appendingPathComponent("src/fsr41x/fsr41x_reduced_grid.h").path)
     }
 
     func upscalerHint(fsrInstalled: Bool) -> String {
@@ -333,7 +343,7 @@ struct Settings: Codable {
     /// Where tools/macos/fsr4/install.sh downloads the FSR 4 runtime: WinMac's own folder, since the port's own
     /// app keeps another version in `fsr4-native-macos` beside it.
     static let fsrDownload = URL(fileURLWithPath: NSHomeDirectory())
-        .appendingPathComponent("Library/Application Support/WinMac/fsr4-native-macos-v3.2")
+        .appendingPathComponent("Library/Application Support/WinMac/fsr4-native-macos-v4.7")
 
     /// The runtime folder the FSR 4 bridge was built against: install.sh notes it beside the bridge. An install
     /// from before that used the port's folder.

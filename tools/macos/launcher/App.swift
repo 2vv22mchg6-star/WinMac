@@ -216,11 +216,13 @@ struct Launcher: View {
                         }
                     )) {
                         let fsr = opt.id != upscaler.id || s.fsrInstalled
+                        let grid = opt.id != upscaler.id || s.fsrReducedGrid
                         Text(opt.id == upscaler.id ? s.settings.upscalerDefault(fsrInstalled: fsr) : opt.defaultLabel).tag(nil as String?)
                         ForEach(opt.id == upscaler.id ? s.settings.upscalerChoices : opt.choices, id: \.0) { value, label in
-                            Text(s.settings.upscalerLabel(value, label, fsrInstalled: fsr)).tag(Optional(value))
+                            Text(s.settings.upscalerLabel(value, label, fsrInstalled: fsr, reducedGrid: grid)).tag(Optional(value))
                                 .disabled((opt.id == "WINMAC_OUTPUT" && !s.settings.supportsOutput(value))
-                                          || (!fsr && value.hasPrefix("fsr4-")))
+                                          || (!fsr && value.hasPrefix("fsr4-"))
+                                          || (!grid && Settings.needsReducedGrid(value)))
                         }
                     }.labelsHidden().frame(width: 175).disabled(!active.contains(opt.id))
                 }.help(opt.id)

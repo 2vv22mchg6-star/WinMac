@@ -22,8 +22,9 @@ if [ "$check" = 0 ]; then
     trap 'rm -rf "$tmp"' EXIT
 fi
 
-# Supported sources are fsr4-native-macos at v3.2 (e9d12070) or the
-# pikandchute crossover-v4.8 tag. Both run the 4.1.2 INT8 Lite model.
+# Supported sources are fsr4-native-macos at v3.2 (e9d12070) or v4.7, or the
+# pikandchute crossover-v4.8 tag. All run the 4.1.2 INT8 Lite model. v4.7 and
+# the tag also carry the reduced-grid path (WINMAC_FSR4_MODE=lite-rg, full-rg).
 # Copy only verified sources. Insert the upstream encoder into WinMac's
 # existing fence chain and disallow running graph preparation subprocesses.
 python3 - "$root" "$tmp" <<'PY'
@@ -58,9 +59,29 @@ b9babc06275a638736485acb43f8f799de08b993be6efa502338c321c4cb0cf6  src/fsr41x/fsr
     # The unmodified upstream runtime remains a supported build input.
     base = "3b5973b4ebf442d5273a77b5e7473bb71093e3cd6f5e2c4f0a5e76862b045bda"
     specialized = "8e5d151cfb715cb3419633731b3ddb33584f9ce8bbed45eaf6474e30d1f3861b"
-    if hashlib.sha256((root / "src/fsr41x/fsr411_runtime.h").read_bytes()).hexdigest() == specialized:
+    runtime = hashlib.sha256((root / "src/fsr41x/fsr411_runtime.h").read_bytes()).hexdigest()
+    if runtime == specialized:
         manifest = manifest.replace(base, specialized)
+    # The port's own v4.7 release, which install.sh downloads: the same layout before the tag's wide POST.
+    v47 = runtime == "6a593ab8e3da11ab02736bb1e97c6a10cf300de3b21cf89f50f48b84d00d4918"
+    if v47:
+        manifest = """6a593ab8e3da11ab02736bb1e97c6a10cf300de3b21cf89f50f48b84d00d4918  src/fsr41x/fsr411_runtime.h
+787f2b975acea31e621baae4511260fb0ba49a96d68c982a4eea1798c98ad83a  src/fsr41x/fsr412_session.inc
+256948b7ed3c70b169bf1450cd8a0fa81c18a1c338a5e3a4cbd381bc54c18c3f  src/fsr41x/shaders/fsr411_mpp.metal
+fc5cfe7ead42348be7ad9950c6c3b3f43799667b650d0d7dd201358a1ec73286  src/fsr41x/shaders/fsr411_simd.metal
+afda6b32cd4f3f02ce7d84084e31a46b7a121c4d8191c1c979e1bc08beb3b436  src/fsr41x/shaders/fsr411_helpers.metal
+3fb3e926bcc20011dcdc89241b67e6fd26b52ca60a4cb2dc5b148cd24d3b7dba  src/fsr41x/fsr411_mpp_policy.h
+53241ebc19cd92a46695dbdc63fa130965748bc52d8e8ba51f673de6aa665060  src/fsr41x/fsr411_model.h
+2e345c14d57bca459416381d08088960e6bad5139967e0384631ba8e25cfb77f  src/fsr41x/fsr412_neural_tile.h
+f51116885af716a39f46216e8c5512b16613736a36c25098f2c760f3db26fc0b  src/fsr41x/fsr41x_reduced_grid.h
+867f733a9f60cf565bdda7e6edeb05c7d569bb80069b583994a5e766c0882f33  src/fsr41x/fsr411_simd_weights.h
+771f8806e4cbfc2edeb2df0123f8448ce22692b19a159ccf9c7f89ff0adf93c7  src/fsr41x/fsr411_scratch_layout.h
+486daef1dc04f9ec801279b742f20f2a20ece17c98025b588a78d6fc6097466e  src/common/fsr4_input.h
+83865571ce5630f98485b5541528617fb64f2398cf4ad4e251f62ad3de689a85  src/common/fsr4_log.h
+7f403c1291415d15b443003ddb89514c9db2ed2d18346d668325f0339c5af19b  src/fsr41x/shaders/fsr41x_reduced_grid.metal
+"""
 else:
+    v47 = False
     manifest = """9cff06a400f614b1218073b56f4d3a7a5d692f045f64dfa51997de672978b6e3  src/fsr411_runtime.h
 486daef1dc04f9ec801279b742f20f2a20ece17c98025b588a78d6fc6097466e  src/fsr4_input.h
 83865571ce5630f98485b5541528617fb64f2398cf4ad4e251f62ad3de689a85  src/fsr4_log.h
@@ -87,16 +108,19 @@ for line in manifest.splitlines():
     if hashlib.sha256(data).hexdigest() != sha:
         # Another version of the port, for one: its own app keeps its files in the folder install.sh used before.
         sys.exit(f"WinMac FSR4 needs a verified runtime source for {name}: {root} is not a release of the port this adapter"
-                 " supports (sh tools/macos/fsr4/install.sh sets up WinMac's own copy of v3.2)")
+                 " supports (sh tools/macos/fsr4/install.sh sets up WinMac's own copy)")
     if not check and name.endswith((".h", ".inc")):
         (out / Path(name).name).write_bytes(data)
 if check:
     sys.exit(0)
-(out / "winmac_version.h").write_text(f"#define WINMAC_FSR4_GRAPH_V5 {int(v5)}\n")
+# GRAPH_V5: the fsr41x layout, with the reduced-grid options. WIDE: the tag's wide POST fields in the view.
+(out / "winmac_version.h").write_text(f"#define WINMAC_FSR4_GRAPH_V5 {int(v5)}\n"
+                                      f"#define WINMAC_FSR4_WIDE {int(v5 and not v47)}\n")
 
 path = out / "fsr411_runtime.h"
 source = path.read_text()
-targets = ("if (!ensure_targets(view, *session, p, frame, options, prepareColor, rgGeom, rgPre, rgZeroTargets,"
+targets = ("if (!ensure_targets(view, *session, p, frame, options, rgGeom, rgZeroTargets, metal4Buffer, error))" if v47
+           else "if (!ensure_targets(view, *session, p, frame, options, prepareColor, rgGeom, rgPre, rgZeroTargets,"
            if v5 else "if (!ensure_targets(view, *session, p, frame, options, error))")
 color_size = "p.rw,p.rh,metal4)" if v5 else "p.rw,p.rh)"
 # One invalid HDR sample can poison both the exposure reduction and history.
@@ -208,12 +232,14 @@ struct State {
         : queue(q), runtime(q.device, root, root + "/build") {
         options.allowCompile = false;
 #if WINMAC_FSR4_GRAPH_V5
-        options.reducedGrid.enabled = false;
+        // The port's reduced grid: the same model and weights on a coarser grid every frame, with its own final
+        // pass (cheaper, and lossy). Never a skipped frame: frame generation takes every picture.
+        options.reducedGrid.enabled = mode == "lite-rg" || mode == "full-rg";
 #endif
         // WINMAC_FSR4_MODE: which of the port's models upscales. Each needs its own prepared graphs.
-        options.modelLite = mode == "lite" || mode == "lite-pixfix";
+        options.modelLite = mode == "lite" || mode == "lite-pixfix" || mode == "lite-rg";
         options.pixelFix = mode == "lite-pixfix";
-        options.profile = mode == "full" ? fsr411::Profile::ExactFast
+        options.profile = mode == "full" || mode == "full-rg" ? fsr411::Profile::ExactFast
             : mode == "full-exact" ? fsr411::Profile::Exact
             : mode == "full-lossy" ? fsr411::Profile::Lossy : fsr411::Profile::Int8Lite;
         // Apple GPU family 10 (M5) has INT8 tensor instructions. M1 to M4 run the same model through the port's
@@ -225,10 +251,15 @@ struct State {
 
 // lite: FSR 4.1.2 INT8 Lite. lite-pixfix: the same with the port's pixelization fix. full: the FSR 4.1.1 model
 // with fast pre and post math. full-exact: the same with exact math. full-lossy: the 4.1.1 model run on fewer frames.
+// lite-rg and full-rg: the Lite and the full model on the port's reduced grid, which its v4.7 release brought.
 const char *requested_mode() {
     const char *mode = getenv("WINMAC_FSR4_MODE");
     if (!mode || !*mode) return "lite";
-    for (const char *known : {"lite", "lite-pixfix", "full", "full-exact", "full-lossy"})
+    for (const char *known : {"lite", "lite-pixfix", "full", "full-exact", "full-lossy",
+#if WINMAC_FSR4_GRAPH_V5
+                              "lite-rg", "full-rg",
+#endif
+                              })
         if (!strcmp(mode, known)) return known;
     return nullptr;
 }
@@ -303,7 +334,8 @@ int encode(id<MTLCommandBuffer> cb, const WinMacFSR4Frame &f) {
         const char *root = getenv("WINMAC_FSR4_ROOT");
         if (!root || *root != '/') return skip("set WINMAC_FSR4_ROOT to the native runtime folder");
         const char *model = requested_mode();
-        if (!model) return skip("unknown WINMAC_FSR4_MODE");
+        if (!model) return skip("unknown WINMAC_FSR4_MODE (lite-rg and full-rg need the port's v4.7 release:"
+                                " sh tools/macos/fsr4/install.sh)");
         active = std::make_unique<State>(cb.commandQueue, root, model);
     }
 
@@ -354,10 +386,13 @@ int encode(id<MTLCommandBuffer> cb, const WinMacFSR4Frame &f) {
     static std::string last;
     if (last != s.view.variantKey) {
         last = s.view.variantKey;
-#if WINMAC_FSR4_GRAPH_V5
+#if WINMAC_FSR4_WIDE
         fprintf(stderr, "winmac_fsr4: encoded %s (%s) inline=%d wide=%d tensor=%d tuned=%u features=%x rg=%d\n",
                 last.c_str(), s.view.backendLabel.c_str(), (int)s.view.inlineTileColor, (int)s.view.widePost,
                 (int)s.view.preTensorProjection, s.view.mppFastPasses, s.view.mppFeatures, s.view.rgActive);
+#elif WINMAC_FSR4_GRAPH_V5
+        fprintf(stderr, "winmac_fsr4: encoded %s (%s) tuned=%u features=%x rg=%d\n",
+                last.c_str(), s.view.backendLabel.c_str(), s.view.mppFastPasses, s.view.mppFeatures, s.view.rgActive);
 #else
         fprintf(stderr, "winmac_fsr4: encoded %s (%s)\n", last.c_str(), s.view.backendLabel.c_str());
 #endif
