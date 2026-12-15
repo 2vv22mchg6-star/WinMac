@@ -5605,7 +5605,10 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
             if (k == 0 && rec[i].pipe) {
                 int b = -1;
                 for (unsigned j = 0, at = (unsigned)((rec[i].pipe >> 4) * 0x9E3779B1u) & 2047; j < 2048; j++, at = (at + 1) & 2047) {
-                    if (gt.pp[at].pipe == rec[i].pipe || !gt.pp[at].pipe) { b = (int)at; break; }
+                    // A mixed encoder's first pipeline does not own its whole time.
+                    // Keep separate rows so an unsplit run still has usable samples.
+                    if (!gt.pp[at].pipe || (gt.pp[at].pipe == rec[i].pipe &&
+                        (gt.pp[at].mixed != 0) == (rec[i].pipes > 1))) { b = (int)at; break; }
                 }
                 if (b >= 0) {
                     if (!gt.pp[b].pipe) { gt.pp[b].pipe = rec[i].pipe; gt.pp[b].gx = rec[i].gx; gt.pp[b].gy = rec[i].gy; gt.pp[b].gz = rec[i].gz;
