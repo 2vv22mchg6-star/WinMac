@@ -140,9 +140,9 @@ version_out=$(tools/macos/winmac.sh --version) || {
 }
 
 # 8. The bridge to Metal for the native backend (tools/macos/repro-native.sh). Built
-# again when tools/macos/metal-bridge.sh is newer than the stub it made.
+# again when the bridge or its interpolation kernels change.
 bridge=target/metal/x86_64-windows/winmac_metal.dll
-if [[ ! -f $bridge || tools/macos/metal-bridge.sh -nt $bridge ]]; then
+if [[ ! -f $bridge || tools/macos/metal-bridge.sh -nt $bridge || tools/metal/fg-projection/projected.h -nt $bridge ]]; then
   say "building the Metal bridge"
   mingw_cc="$BREW/bin/x86_64-w64-mingw32-gcc"
   [[ -x $mingw_cc ]] || die "no $mingw_cc: brew install mingw-w64 and run ./setup.sh again"
