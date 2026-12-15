@@ -16,8 +16,12 @@ case "${WINMAC_FSR4:-0}" in
     1|412)
         if [ -z "${BRIDGE_DIR:-}" ] && [ -z "${WINMAC_METAL_DLL:-}" ]; then
             fsr_dll="$REPO/target/metal-fsr4/x86_64-windows/winmac_metal.dll"
-            if [ -s "$fsr_dll" ] && { [ "$REPO/tools/macos/metal-bridge.sh" -nt "$fsr_dll" ] ||
-                                      [ "$REPO/tools/macos/fsr4/build.sh" -nt "$fsr_dll" ]; }; then
+            fsr_stale=0
+            for src in "$REPO"/tools/metal/bridge/*.h "$REPO/tools/metal/fg-projection/projected.h" \
+                       "$REPO/tools/macos/metal-bridge.sh" "$REPO/tools/macos/fsr4/build.sh"; do
+                [ "$src" -nt "$fsr_dll" ] && fsr_stale=1
+            done
+            if [ -s "$fsr_dll" ] && [ "$fsr_stale" = 1 ]; then
                 # A bridge older than the program reads the wrong fields (docs/tuning.md, "When something is wrong").
                 echo "repro-native: the FSR 4 bridge is older than its source (sh tools/macos/fsr4/install.sh builds it again); MetalFX temporal upscales" >&2
             elif [ -s "$REPO/target/metal-fsr4/x86_64-unix/winmac_metal.so" ] && [ -s "$fsr_dll" ]; then

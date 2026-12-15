@@ -252,9 +252,14 @@ If memory is tight or textures turn to coloured noise:
 | `WINMAC_FSR4` | off; WinMac.app: on once installed (M1 to M4 too, where it costs more GPU time) | `1`: AMD's FSR 4 upscales in MetalFX temporal's place, which keeps thin things such as wires whole in motion. Optional: WinMac.app's **System → FSR 4 upscaler → Install FSR 4**, or `sh tools/macos/fsr4/install.sh`, sets it up once ([tools/macos/fsr4/README.md](../tools/macos/fsr4/README.md)). Frame generation works with it as with MetalFX temporal. Needs 1920×1080 output |
 | `WINMAC_FSR4_MODE` | `lite` | The FSR 4 model: `lite` (4.1.2 INT8 Lite), `lite-pixfix` (Lite with the port's pixelization fix), `full` (the 4.1.1 model), `full-exact` (the same with exact math), `full-lossy` (the 4.1.1 model on fewer frames), and with the port's v4.7 release `lite-rg` and `full-rg` (Lite and the 4.1.1 model on the port's reduced grid, which is lossy and not yet played here). The full models cost more GPU time |
 | `WINMAC_METALFX_FG` | `1` | MetalFX frame generation; `0` off |
+| `WINMAC_METALFX_FG_SPACING` | off | Set to `1` to target half the smoothed render interval, with feedback from actual drawable presentation times. Feedback starts at 46 ms per rendered frame and stops below 42 ms. Requests stay within 4–35 ms. A longer delay may increase latency or expose interpolation artifacts. |
+| `WINMAC_METALFX_FG_FALLBACK` | off | Set `1` to use the first drawable for the rendered frame when the second request fails during frame generation. This skips interpolation for that pair and lets the normal single-frame path refresh history. It does not shorten the wait for the second drawable. |
+| `WINMAC_METALFX_FG_PROJECT` | `0` | [Experimental motion projection](#projected-frames) for the frame between two rendered pictures on Apple family 10. Requires frame generation. |
 | `WINMAC_METALFX_FG_CLEAN` | `1` | Motion-vector clean-up for frame generation |
+| `WINMAC_METALFX_FG_TILED` | off | Set to `1` to share depth and motion validity across each 16×16 frame generation group. Helps when many vectors need repair. Can cost more when all are valid. Compare both paths with `swift tools/macos/tests/FrameMotion.swift --benchmark`. |
 | `WINMAC_METALFX_FG_SAFE_MATH` | off | `1` preserves non-finite checks in the frame generation depth and motion snapshot shaders. Motion cleanup still follows `WINMAC_METALFX_FG_CLEAN`. |
 | `WINMAC_METALFX_FG_PRESERVE` | `1` | With motion clean-up on, keep valid motion at vehicle edges and repair invalid vectors. Set `0` to widen foreground motion by one pixel. |
+| `WINMAC_METALFX_FG_EDGE` | off | With projection and the colour guard enabled, set to `1` to repair the slow side of a depth and motion boundary during fast-motion MetalFX fallback. Checks that the two motion-adjusted samples agree before replacing a generated pixel. |
 | `WINMAC_METALFX_FG_GUARD` | `1` | Reduce seams and duplicate outlines in generated frames when both rendered frames agree. Set `0` to disable this correction if fast-moving detail looks soft. |
 | `WINMAC_METALFX_FG_HITCH_SKIP` | off | `1` bails out of real-frame pacing hold on moderate hitches (`>1.35×` EMA and `>50 ms`) and skips interpolation on severe hitches (`>2×` EMA and `>80 ms`) so slow frames do not compound into multi-frame stalls |
 | `WINMAC_METAL_AMBIENT_RECIP` | on for estimated lighting | `1` computes the estimated lighting weights with reciprocals. Keeps all samples, with small rounding changes. Applies only to `WINMAC_AMBIENT=estimate`. |
@@ -305,6 +310,30 @@ If memory is tight or textures turn to coloured noise:
 | `WINMAC_HEAT_HAZE` | `1` | `0` takes the early composite's and the in-scattering programs' own no-heat-haze path: no shimmer, with the sky and haze kept. 6 programs |
 
 **Screen effects.** The last four rows are VODKA's screen-effect rows (github.com/skuza-oss/vodka, from Darner), ported in `crates/winmac-shader/src/emit/postfx.rs`: the console code of a program is patched before translation, and only where it has exactly the shape looked for. A switch that is off translates only the programs it changes again, under keys of their own; every other program keeps its translation. In WinMac.app they are **Graphics → Screen effects**, and a change applies on the next start. To check a cache's programs: `WINMAC_TEST_POSTFX_DIR=<cache>/shader-containers cargo test --release -p winmac-shader --lib postfx::tests::real_containers -- --ignored --nocapture`.
+
+### Projected frames
+
+On an Apple family 10 GPU with MetalFX frame generation available, run the launcher with both switches enabled.
+
+```bash
+WINMAC_METALFX_FG=1 WINMAC_METALFX_FG_PROJECT=1 tools/macos/repro-native.sh "/path/to/<title executable>.exe"
+```
+
+Look for `projected interpolation active` in the terminal. The switch leaves the render size, temporal upscaler, lighting and presentation timing alone. To go back to MetalFX interpolation, leave out `WINMAC_METALFX_FG_PROJECT` or set it to `0`.
+
+The motion guard samples the repaired motion vectors on the GPU. During quick turns or fast local movement, MetalFX takes over until six quiet snapshots have completed. The guard reads completed work asynchronously, so the first frame of a sudden movement can still use projection. The log reports the first 24 changes of state. During sustained fast movement expect the usual MetalFX cost.
+
+When the title supplies a separate overlay plane, the bridge projects the scene and draws the same overlay on both frames. This keeps the overlay out of the motion calculation.
+
+For a single picture, the bridge looks for one final, blended six-vertex draw into the presented RGBA8 texture. It keeps a copy of the scene just before that draw and projects motion toward the middle of the frame interval. Nearer samples win overlaps. Where the final draw changed a pixel, the generated picture uses the current composite. A cut or a change between separated and combined pictures starts a new history.
+
+Eligible motion grids are 1120×624 and 1280×720 for 1920×1080 output, and 1280×720 for 2560×1440 output. Other sizes and unrecognized single-plane final passes use the regular MetalFX path. This switch does not select a resolution. The extra motion and depth history plus scratch buffers take about 14 MiB at 1280×720 with RG16F motion, or 18 MiB with RG32F.
+
+The final draw is a heuristic. Earlier UI, transparent details, newly visible surfaces and quick changes of direction can still produce artifacts. The colour guard is skipped on separated pictures because comparing the two scenes can erase the HUD.
+
+Run `tools/macos/tests/fg-projection.sh` to check pass selection. On macOS 26+ with the matching SDK, `tools/metal/fg-projection/run.sh --time` compares the two interpolators using synthetic motion and an independently calculated midpoint. The reported GPU times cover interpolation, including clearing its buffers and updating history. Rendering, frame presentation and CPU preparation are outside the measurement.
+
+### Texture data and shader cache
 
 **Textures packed in BCPack.** Many of the title's textures are stored in Microsoft's BCPack format. WinMac unpacks them with the format's constant tables, built in (`crates/winmac-formats/src/bcpack-tables.bin`). `WINMAC_BCPACK_TABLES=<file>` reads another copy of the tables instead (a macOS or `Z:\...` path); you should not need it.
 
@@ -365,3 +394,41 @@ A value the option does not take is reported in the log and ignored. Keys from o
 | A pad is not seen | [macos.md](macos.md), game controllers |
 
 More switches, and the problems they solve: [macos.md](macos.md).
+
+## Metal frame pacing diagnostics
+
+Set `WINMAC_PACE_32=1` before launch with a rebuilt Metal bridge. Save
+stderr and the application's timestamped log together for one session.
+Unset the variable and restart to disable the extra logging. Per-frame
+logging and callbacks add overhead, so use this mode for diagnosis.
+
+```sh
+python3 tools/macos/frame-pace.py session.log > report.json
+python3 tools/macos/frame-pace.py session.log --span 100:300 --span 300:500
+```
+
+Use actual `metal frame summary` frame numbers as endpoints. The first
+endpoint is excluded and the second included. Without `--span`, the tool
+uses the first and last summaries. At least two are required. Older logs
+without `pace32` ticks still provide summary statistics. Times use UTC.
+
+`interval_ms` measures consecutive bridge ticks. `display_ms` uses sorted
+positive presentation timestamps, including generated frames. Missing
+callbacks or zero timestamps alone do not prove dropped frames. `longest`
+lists up to ten tick intervals with available hitch information. Sample
+percentiles use the zero-based index `floor((n-1)*p)`.
+
+For each generated, rendered, next-generated sequence with valid timestamps,
+`generated_to_real_ms` and `real_to_generated_ms` give the two display gaps.
+`pair_imbalance_ms` measures their absolute difference. Inspect the tail of
+`display_ms` as well as the median. `interp_gpu_ms` covers the interpolation
+command buffer including its final display pass. It excludes the earlier
+motion snapshot and scene capture. `projected` counts projected frames
+with valid GPU timing, so a fallback to MetalFX is visible in the report.
+
+`fg_us` and `real_us` measure drawable acquisition. `cb_us`, `rc_us` and
+`free_us` accumulate CPU time for command buffer commits, residency commits
+and handle releases. Concurrent operations can overlap and counters may
+straddle a tick boundary. `pending` and `peak` track outstanding timed
+command buffers. Shader translation overlap is elapsed wall time, not a
+measurement of time blocked on compilation.
