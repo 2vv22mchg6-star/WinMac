@@ -167,7 +167,14 @@ static void update_brake(uint64_t strength, uint64_t hint, double now)
     set_brake(strength, !strength && prepare ? hint : 0);
 }
 
-// Optional extra time only after sustained throttle on the same light curve.
+// Retry follows the early braking opt-in. The title sends preparation
+// hints only when vehicle braking and game effects are also active.
+static bool brake_retry_enabled(const char *early, const char *retry_value)
+{
+    return early && !strcmp(early, "1") && (!retry_value || !strcmp(retry_value, "1"));
+}
+
+// Extra time only after sustained throttle on the same light curve.
 // Releasing a short tap gives the next pull its own confirmation deadline.
 // A held pull that timed out cannot rearm on release, nor can tapping L2
 // extend the coast. There is no signed speed in this controller signal.
@@ -1055,8 +1062,8 @@ uint32_t wm_dualsense_call(void *args)
     dispatch_once(&once, ^{
         const char *log = getenv("WINMAC_DUALSENSE_TRACE");
         trace = log && !strcmp(log, "1");
-        const char *retry_env = getenv("WINMAC_DUALSENSE_BRAKE_RETRY");
-        brake_retry = retry_env && !strcmp(retry_env, "1");
+        brake_retry = brake_retry_enabled(getenv("WINMAC_DUALSENSE_EARLY_BRAKE"),
+                                          getenv("WINMAC_DUALSENSE_BRAKE_RETRY"));
         if (trace && brake_retry) fprintf(stderr, "winmac_metal: DualSense L2 brake retry enabled\n");
         const char *pulses = getenv("WINMAC_DUALSENSE_PULSES");
         wanted.pulses = keep_pulses = pulses && !strcmp(pulses, "1");

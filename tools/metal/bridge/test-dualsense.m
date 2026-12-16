@@ -945,10 +945,21 @@ static void test_early_brake(void)
 // receives only changes of effect. No title, timers or physical controller.
 static void test_brake_retry(void)
 {
+    assert(!brake_retry_enabled(NULL, NULL));
+    assert(!brake_retry_enabled(NULL, "1"));
+    assert(!brake_retry_enabled("0", "1"));
+    assert(!brake_retry_enabled("1", "0"));
+    assert(!brake_retry_enabled("1", "invalid"));
+    assert(brake_retry_enabled("1", NULL));
+    assert(brake_retry_enabled("1", "1"));
+
     enum { ConfirmedStop = 4 }; // Other nonnegative values are zero-strength op 5 hints.
     WMTestPad *l2 = [WMTestPad new];
-    for (int enabled = 0; enabled <= 1; enabled++) {
-        brake_retry = enabled;
+    // Exercise the entire driving sequence with opt-out, default and explicit on.
+    const char *overrides[] = {"0", NULL, "1"};
+    for (unsigned i = 0; i < 3; ++i) {
+        bool enabled = i != 0;
+        brake_retry = brake_retry_enabled("1", overrides[i]);
         __block Sample pad = {.connection = 27, .packet = 100};
         __block Sample car = {.op = 4, .connection = 27, .buttons = 3,
                               .motors = {0, 0, 0, vehicle_strength}};

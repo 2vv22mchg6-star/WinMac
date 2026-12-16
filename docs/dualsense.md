@@ -34,6 +34,10 @@ speaker playback and audio-based haptics are future work.
    **Native input** and use Wine. Disconnecting the DualSense also returns input to Wine.
 3. For driving, enable **Adaptive triggers for driving**. The R2 stop defaults to 20% strength
    at about 70% travel. **Brake resistance** adds an L2 stop for recognized braking effects.
+   With **Brake resistance** and **Game effects** on, **Early braking** can prepare L2
+   before the game confirms a brake. It also covers quick repeat taps after sustained
+   acceleration. If you feel resistance when reversing, turn off **Early braking** or
+   [disable just the repeat window](macos.md#optional-brake-resistance-on-l2).
    The [adaptive speed limiter](macos.md#optional-adaptive-speed-limiter) is a separate opt-in
    that changes driving input. The trigger stop alone does not limit speed.
    **F10 → Vehicle resistance** shows **inactive** until the driving feature starts. Your saved

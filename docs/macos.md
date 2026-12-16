@@ -353,17 +353,18 @@ actually reported resistance. The standalone R2 test cannot verify the game's br
 Check L2 on foot, reverse from rest, then drive forward and brake. Hold through the stop into
 reverse and check whether the resistance clears. Verify these transitions in the same car.
 
-For a first-pull comparison, also set `WINMAC_DUALSENSE_EFFECTS=1` and
-`WINMAC_DUALSENSE_EARLY_BRAKE=1`. This experiment prepares the same stop when the
+To enable early braking, also set `WINMAC_DUALSENSE_EFFECTS=1` and
+`WINMAC_DUALSENSE_EARLY_BRAKE=1`. This prepares the same stop when the
 lighter L2 curve is active, the R2 stop is available, R2 is at least 15% down and L2 is
-at most 5% down. Preparation expires after 2.25 seconds of coasting or 500 ms
+at most 5% down. The initial window expires after 2.25 seconds of coasting or 500 ms
 after L2 passes 5%, whichever comes first.
 Changing the effect cancels preparation immediately. A recognized brake takes over
 without resending the stop. Holding only L2 from rest cannot start preparation.
 The game can still send its own brake effect. This test has no signed speed signal,
 so check quick changes into reverse separately. Neither trigger input is altered.
 
-For an optional comparison, add `WINMAC_DUALSENSE_BRAKE_RETRY=1` alongside early braking.
+Early braking includes retry by default. Set `WINMAC_DUALSENSE_BRAKE_RETRY=0` before
+launch to keep only the initial window. Setting it to `1` cannot enable early braking by itself.
 After at least half a second of continuous qualifying throttle on the same light
 curve, preparation can last up to 3.75 seconds from the last qualifying sample.
 Returning L2 to 5% or less before its 500 ms deadline lets a new pull use a fresh
@@ -374,10 +375,10 @@ car or loss of focus clears the extension. Neither a tap nor a release extends t
 This opt-in does not determine direction. A quick stop followed by reverse while
 the light effect persists may still encounter resistance. Compare a three-second
 coast, three quick taps, reverse from rest and holding through a stop. A `stop=retry`
-crossing means only the extra window requested the stop. Omit the switch for the
-original timing. The offline bridge tests simulate the same pulls with both settings.
+crossing means only the extra window requested the stop. Offline bridge tests simulate
+the same pulls with the default, explicit retry and retry disabled.
 
-The retry trial also recognizes an alternate pair of L2 curves. Switching profiles
+Retry also recognizes an alternate pair of L2 curves. Switching profiles
 clears the previous preparation. The alternate light curve requires the same
 throttle and release checks. The stronger curve can occur during coasting, so it
 only confirms a pending pull on that profile with L2 above 5%. The hold ends

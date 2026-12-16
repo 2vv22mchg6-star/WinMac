@@ -12,7 +12,7 @@ struct wm_dualsense {
     // token from 3's motors[0] in buttons and updates L2 in motors[2]
     // on a changed title effect. Zero strength releases. With zero strength,
     // motors[0] == 1 allows a short preparation during throttle handoff.
-    // Retry trial only: 2 prepares the alternate profile, 3 can confirm
+    // With early braking and retry: 2 prepares the alternate profile, 3 can confirm
     // only a pending pull on that same profile. Both carry zero strength.
     // 6 sets one output control. buttons = slot (grip, boost, pulses,
     // split, trigger vibration, vehicle resistance, adaptive, light).
