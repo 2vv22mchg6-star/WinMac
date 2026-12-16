@@ -259,7 +259,11 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # makes the in-between frame from motion and keeps the HUD: the bridge takes it on Apple family 10 GPUs only and
   # uses MetalFX interpolation elsewhere. Edge repairs depth and motion boundaries while projection falls back to
   # MetalFX in fast motion (it needs the guard above). 0 turns each off.
-  d WINMAC_METALFX_FG_SPACING 1
+  # Spacing is on by default only on Apple family 10, where it was measured with projection. On an M4 Max (family 9,
+  # MetalFX interpolation, #250) it held pacing at 50 ms / 20 fps for a whole session with 34.9 ms frames otherwise;
+  # other GPUs keep it off unless WINMAC_METALFX_FG_SPACING=1 is set.
+  fg_family=$("$(dirname "$0")/../../target/metal/gpu-family" 2> /dev/null) || fg_family=0
+  if [ "$fg_family" = 1010 ]; then d WINMAC_METALFX_FG_SPACING 1; else d WINMAC_METALFX_FG_SPACING 0; fi
   d WINMAC_METALFX_FG_PROJECT 1
   d WINMAC_METALFX_FG_EDGE 1
   # A block of title memory is guarded and opened under the lock of its 4 MiB stripe instead of one guard lock held across
