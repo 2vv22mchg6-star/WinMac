@@ -2,9 +2,7 @@
 //! split, and critical-path thread priority boost (Lighting & RT phase 78) on
 //! byte-verified retail `1.0.2.1`.
 //!
-//! Ported from `skuza-oss/vodka` (commits `24c529a`, `2525270`, `3ab56a9`,
-//! `4d323f0`) and adapted from `larp-more-better` / `cuddlyblanket/larp-frontier`
-//! (`GPL-3.0-or-later`).
+//! Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
 //!
 //! All features in this module are **opt-in** by default (zero hooks are placed
 //! unless an explicit `WINMAC_*` environment variable enables one):
@@ -65,8 +63,8 @@ fn env_opt_in(name: &str) -> bool {
 
 // ============================================================================
 // Dynamic LPT Scheduler, 4-Way Lighting Split, P11 Split & RT P78 Boost
-// Adapted from `larp-more-better` / `cuddlyblanket/larp-frontier`
-// (GPL-3.0-or-later), strictly gated and byte-verified against retail 1.0.2.1.
+// Adapted from earlier GPL-3.0-or-later projects (see NOTICE); strictly gated
+// and byte-verified against retail 1.0.2.1.
 // ============================================================================
 
 /// Retail `1.0.2.1` executable BLAKE3 digest (`winmac_game::hooks`).
