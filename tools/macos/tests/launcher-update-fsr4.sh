@@ -17,7 +17,7 @@ plutil() {
 }
 codesign() { test -f "$3/new"; }
 mv() {
-    if [[ $UPDATE_CASE == rollback && $1 == */WinMac/target/metal-fsr4/x86_64-windows/winmac_metal.dll ]]; then
+    if [[ $UPDATE_CASE == *rollback && $1 == */WinMac/target/metal-fsr4/x86_64-windows/winmac_metal.dll ]]; then
         echo "Mock DLL install failure" >&2
         return 1
     fi
@@ -44,7 +44,12 @@ if [ "$1" = target/metal-fsr4 ]; then
 fi
 mkdir -p "$1/x86_64-unix" "$1/x86_64-windows"
 echo new-family > "$1/gpu-family"
-echo new-volume > "$1/x86_64-unix/dualsense-volume"
+case "$UPDATE_CASE/$1" in
+    metal-failure/target/metal|speaker-failure/target/metal-speaker-trial|optional-rollback/target/metal-speaker-trial) exit 1 ;;
+    guard-failure/*|optional-rollback/*) ;;
+    *) echo new-volume > "$1/x86_64-unix/dualsense-volume"
+       chmod +x "$1/x86_64-unix/dualsense-volume" ;;
+esac
 echo new-so > "$1/x86_64-unix/winmac_metal.so"
 echo new-dll > "$1/x86_64-windows/winmac_metal.dll"
 BUILD
@@ -74,7 +79,9 @@ run_case() {
     fi
 
     case "$name" in
-        both-bridges|linked-target-with-metal) seed_bridge "$live/target/metal" ;;
+        both-bridges|linked-target-with-metal|metal-failure|speaker-failure|guard-failure|optional-rollback)
+            seed_bridge "$live/target/metal"
+            seed_bridge "$live/target/metal-speaker-trial" ;;
     esac
     case "$name" in
         linked-target|linked-target-with-metal) link="$live/target" ;;
@@ -89,7 +96,10 @@ run_case() {
     fi
 
     case "$name" in
-        both-bridges) expected_builds=$'target/metal\ntarget/metal-speaker-trial\ntarget/metal-fsr4'; expected_file=new ;;
+        both-bridges|guard-failure|speaker-failure|optional-rollback)
+            expected_builds=$'target/metal\ntarget/metal-speaker-trial\ntarget/metal-fsr4'
+            if [[ $name == optional-rollback ]]; then expected_status=1; else expected_file=new; fi ;;
+        metal-failure) expected_builds=target/metal; expected_status=1 ;;
         fsr4-only|noted-root) expected_builds=target/metal-fsr4; expected_file=new ;;
         build-failure) expected_builds=target/metal-fsr4 ;;
         rollback) expected_builds=target/metal-fsr4; expected_status=1 ;;
@@ -116,7 +126,7 @@ run_case() {
     fi
     test ! -e "$live/.winmac-update"
     test "$(cat "$bridge/gpu-family")" = "$expected_file-family"
-    test "$(cat "$bridge/x86_64-unix/dualsense-volume")" = "$expected_file-volume"
+    if [[ $name != guard-failure ]]; then test "$(cat "$bridge/x86_64-unix/dualsense-volume")" = "$expected_file-volume"; fi
     test "$(cat "$bridge/x86_64-unix/winmac_metal.so")" = "$expected_file-so"
     test "$(cat "$bridge/x86_64-windows/winmac_metal.dll")" = "$expected_file-dll"
     if [[ $expected_status == 0 ]]; then
@@ -134,6 +144,23 @@ run_case() {
             test "$(cat "$live/target/metal/x86_64-windows/winmac_metal.dll")" = new-dll
             test "$(cat "$live"/.winmac-backup-*/files/target/metal-fsr4/x86_64-windows/winmac_metal.dll)" = old-dll
             ;;
+        guard-failure)
+            for variant in metal metal-speaker-trial metal-fsr4; do
+                test ! -e "$live/target/$variant/x86_64-unix/dualsense-volume"
+                test "$(cat "$live/target/$variant/x86_64-windows/winmac_metal.dll")" = new-dll
+            done ;;
+        speaker-failure)
+            grep -q 'optional DualSense speaker bridge failed' "$case_dir/output"
+            test "$(cat "$live/target/metal/x86_64-windows/winmac_metal.dll")" = new-dll
+            test ! -e "$live/target/metal-speaker-trial/x86_64-windows/winmac_metal.dll"
+            test ! -e "$live/target/metal-speaker-trial/x86_64-unix/winmac_metal.so"
+            test ! -e "$live/target/metal-speaker-trial/gpu-family" ;;
+        metal-failure|optional-rollback)
+            for variant in metal metal-speaker-trial; do
+                test "$(cat "$live/target/$variant/gpu-family")" = old-family
+                test "$(cat "$live/target/$variant/x86_64-unix/dualsense-volume")" = old-volume
+                test "$(cat "$live/target/$variant/x86_64-windows/winmac_metal.dll")" = old-dll
+            done ;;
         fsr4-only) test ! -e "$live/target/metal" ;;
         build-failure) grep -q 'The FSR 4 bridge was not rebuilt' "$case_dir/output" ;;
         rollback) grep -q 'Mock DLL install failure' "$case_dir/output" ;;
@@ -142,7 +169,8 @@ run_case() {
     echo "PASS $name"
 }
 
-for scenario in both-bridges fsr4-only noted-root build-failure rollback linked-bridge linked-unix linked-windows \
+for scenario in both-bridges guard-failure speaker-failure metal-failure optional-rollback \
+    fsr4-only noted-root build-failure rollback linked-bridge linked-unix linked-windows \
     linked-target-with-metal linked-target; do
     (run_case "$scenario")
 done

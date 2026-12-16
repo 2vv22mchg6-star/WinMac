@@ -144,9 +144,11 @@ version_out=$(tools/macos/winmac.sh --version) || {
 bridge_needs_build() {
   local dll=$1/x86_64-windows/winmac_metal.dll
   local so=$1/x86_64-unix/winmac_metal.so
+  shift
   local input
-  [[ -f $dll && -f $so && -x $1/x86_64-unix/dualsense-volume ]] || return 0
-  for input in tools/macos/metal-bridge.sh tools/metal/bridge/dualsense.m tools/metal/bridge/dualsense-volume.m tools/metal/bridge/*.h tools/metal/fg-projection/projected.h tools/metal/frame-replay/*capture.h; do
+  [[ -s $dll && -s $so ]] || return 0
+  for input in tools/macos/metal-bridge.sh tools/metal/bridge/dualsense*.m \
+               tools/metal/bridge/*.h tools/metal/fg-projection/projected.h tools/metal/frame-replay/*capture.h "$@"; do
     [[ $input -nt $so || $input -nt $dll ]] && return 0
   done
   return 1
@@ -155,10 +157,14 @@ for bridge in target/metal target/metal-speaker-trial; do
   bridge_needs_build "$bridge" || continue
   say "building $bridge"
   mingw_cc="$BREW/bin/x86_64-w64-mingw32-gcc"
-  [[ -x $mingw_cc ]] || die "no $mingw_cc: brew install mingw-w64 and run ./setup.sh again"
-  bridge_flag=""
-  [[ $bridge == target/metal-speaker-trial ]] && bridge_flag=--speaker-trial
-  sh tools/macos/metal-bridge.sh "$bridge" "$mingw_cc" "$bridge_flag" || die "$bridge failed to build"
+  if [[ $bridge == target/metal ]]; then
+    [[ -x $mingw_cc ]] || die "no $mingw_cc: brew install mingw-w64 and run ./setup.sh again"
+    sh tools/macos/metal-bridge.sh "$bridge" "$mingw_cc" || die "$bridge failed to build"
+  elif ! sh tools/macos/metal-bridge.sh "$bridge" "$mingw_cc" --speaker-trial; then
+    # Keep the launcher from picking up a partially rebuilt optional bridge.
+    rm -f "$bridge/x86_64-windows/winmac_metal.dll"
+    print -u2 "The optional DualSense speaker bridge failed to build. Continuing without controller audio."
+  fi
 done
 # The optional FSR 4 bridge (tools/macos/fsr4/install.sh), where it is installed: built again with the same rule.
 fsr_bridge=target/metal-fsr4/x86_64-windows/winmac_metal.dll

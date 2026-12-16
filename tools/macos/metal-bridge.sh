@@ -34,10 +34,15 @@ if [ "${3:-}" = --test-dualsense ]; then
     controller="$bridge/test-dualsense-wine.m"
 fi
 mkdir -p "$out/x86_64-unix" "$out/x86_64-windows"
-# Keep the opt-in volume guard beside this bridge, outside the Wine process.
-/usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -O2 -fobjc-arc -Wall -Werror -Wno-unused-function \
+# The opt-in volume guard is a separate program. Never leave an old guard
+# beside a new bridge if this SDK cannot build it.
+guard="$out/x86_64-unix/dualsense-volume"
+if ! /usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -O2 -fobjc-arc -Wall -Wno-unused-function \
     "$bridge/dualsense-volume.m" -framework Foundation -framework CoreAudio -framework QuartzCore \
-    -framework IOKit -o "$out/x86_64-unix/dualsense-volume"
+    -framework IOKit -o "$guard"; then
+    rm -f "$guard"
+    echo "Temporary DualSense volume is unavailable for $out. Continuing without it." >&2
+fi
 so="$out/x86_64-unix/winmac_metal.so"
 dll="$out/x86_64-windows/winmac_metal.dll"
 
