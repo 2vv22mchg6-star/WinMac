@@ -22,7 +22,14 @@ d WINMAC_METAL_RT_REFIT 1
 d WINMAC_METAL_RT_COPY 1
 d WINMAC_METAL_RT_COMPACT 1
 d WINMAC_METAL_RT_ORDERED 1
-d WINMAC_METAL_RT_POSITIONS_MB 256
+# The positions' pool: 512 MiB on Macs with 24 GB or more, 256 MiB below. At full crowd, traffic and draw scale a
+# city drive peaked at 276 MiB (#250, M4 Max 36 GB): 256 refused 141 copies, frames took 106-261 ms for minutes and
+# interiors went black on return; 512 refused none. The Series X profile also passes 256 (#230, ~360 MiB peak).
+if [ "$(sysctl -n hw.memsize 2> /dev/null || echo 0)" -ge 25769803776 ]; then
+  d WINMAC_METAL_RT_POSITIONS_MB 512
+else
+  d WINMAC_METAL_RT_POSITIONS_MB 256
+fi
 # The replacements taken: every program with a tracing replacement in shaders/replace (each <hash>.compute.views),
 # or, with RAYS_PLUS=1, every replacement there. WINMAC_SHADER_REPLACE=<hash>[,<hash>...] set before the launcher
 # names them yourself (needed with WINMAC_SHADER_REPLACE_DIR).
