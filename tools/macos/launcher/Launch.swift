@@ -37,8 +37,8 @@ let quick = [
     Option("RAYS", "Lighting", "0:No rays (fill)|1:Hardware rays|compute:Compute rays|hybrid:Hybrid (experimental)")
 ]
 let renderQuality = Option("UPSCALER_MODE", "Render quality",
-    "quality:Quality|" + (59...66).map { "\($0)%" }.joined(separator: "|"),
-    "Balanced (58%) is the default. Quality uses the game’s original render size.")
+    "quality:Quality|" + (50...66).reversed().filter { $0 != 58 }.map { "\($0)%" }.joined(separator: "|"),
+    "Balanced (58%) is the default. Quality uses the game’s original render size. Below 58% runs faster and looks softer.")
 // The "fsr4-" values are the launcher's own: the game gets the temporal path with WINMAC_FSR4 and WINMAC_FSR4_MODE
 // (tools/macos/fsr4). Unset is FSR 4 Lite on every Apple Silicon Mac (M1 to M4 run it on the port's slower kernels).
 // Where the optional FSR 4 bridge is not installed, or FSR 4 cannot start, MetalFX temporal upscales.
