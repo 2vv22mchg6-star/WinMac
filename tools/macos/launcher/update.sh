@@ -68,12 +68,17 @@ fi
 if [[ -d target/metal ]]; then
     [[ ! -L target && ! -L target/metal ]] || fail "Update the linked Metal bridge manually."
     mkdir "$stage/target"
-    (cd "$stage" && sh tools/macos/metal-bridge.sh target/metal "$(command -v x86_64-w64-mingw32-gcc)")
-    for arch in x86_64-unix x86_64-windows; do
-        [[ ! -L target/metal/$arch ]] || fail "Update the linked Metal bridge manually."
-        mkdir -p "$backup/target/metal/$arch" "target/metal/$arch"
+    for bridge in target/metal target/metal-speaker-trial; do
+        [[ ! -L $bridge ]] || fail "Update the linked Metal bridge manually."
+        flag=""
+        if [[ $bridge == target/metal-speaker-trial ]]; then flag=--speaker-trial; fi
+        (cd "$stage" && sh tools/macos/metal-bridge.sh "$bridge" "$(command -v x86_64-w64-mingw32-gcc)" "$flag")
+        for arch in x86_64-unix x86_64-windows; do
+            [[ ! -L $bridge/$arch ]] || fail "Update the linked Metal bridge manually."
+            mkdir -p "$backup/$bridge/$arch" "$bridge/$arch"
+        done
+        paths+=("$bridge/gpu-family" "$bridge/x86_64-unix/dualsense-volume" "$bridge/x86_64-unix/winmac_metal.so" "$bridge/x86_64-windows/winmac_metal.dll")
     done
-    paths+=(target/metal/x86_64-unix/winmac_metal.so target/metal/x86_64-windows/winmac_metal.dll)
 fi
 # The optional FSR 4 bridge, where it is installed: built again from the new sources against the same runtime
 # folder. If it cannot be built the update goes on, and the launcher offers to install FSR 4 again.
@@ -90,7 +95,7 @@ if [[ ! -L target && ! -L target/metal-fsr4 &&
     if (cd "$stage" && WINMAC_FSR4_ROOT="$fsr" WINMAC_BUILD_FSR4=1 sh tools/macos/metal-bridge.sh target/metal-fsr4 \
             "$(command -v x86_64-w64-mingw32-gcc)") >/dev/null 2>&1; then
         mkdir -p "$backup/target/metal-fsr4/x86_64-unix" "$backup/target/metal-fsr4/x86_64-windows" target/metal-fsr4/x86_64-unix
-        paths+=(target/metal-fsr4/x86_64-unix/winmac_metal.so target/metal-fsr4/x86_64-windows/winmac_metal.dll)
+        paths+=(target/metal-fsr4/gpu-family target/metal-fsr4/x86_64-unix/dualsense-volume target/metal-fsr4/x86_64-unix/winmac_metal.so target/metal-fsr4/x86_64-windows/winmac_metal.dll)
     else
         echo "The FSR 4 bridge was not rebuilt. Install FSR 4 again from System." >&2
     fi

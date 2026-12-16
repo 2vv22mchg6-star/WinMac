@@ -139,25 +139,30 @@ version_out=$(tools/macos/winmac.sh --version) || {
   die "WinMac failed to build or start under Wine. Run tools/macos/winmac.sh --version to see why"
 }
 
-# 8. The bridge to Metal for the native backend (tools/macos/repro-native.sh). Built
-# again when the bridge or its interpolation kernels change.
-bridge_stale() {
-  local src
-  for src in tools/macos/metal-bridge.sh tools/metal/bridge/*.h tools/metal/fg-projection/projected.h; do
-    [[ $src -nt $1 ]] && return 0
+# 8. The native Metal bridge includes the controller implementation.
+# Track both halves of the bridge and exclude the separate test fixtures.
+bridge_needs_build() {
+  local dll=$1/x86_64-windows/winmac_metal.dll
+  local so=$1/x86_64-unix/winmac_metal.so
+  local input
+  [[ -f $dll && -f $so && -x $1/x86_64-unix/dualsense-volume ]] || return 0
+  for input in tools/macos/metal-bridge.sh tools/metal/bridge/dualsense.m tools/metal/bridge/dualsense-volume.m tools/metal/bridge/*.h tools/metal/fg-projection/projected.h tools/metal/frame-replay/*capture.h; do
+    [[ $input -nt $so || $input -nt $dll ]] && return 0
   done
   return 1
 }
-bridge=target/metal/x86_64-windows/winmac_metal.dll
-if [[ ! -f $bridge ]] || bridge_stale "$bridge"; then
-  say "building the Metal bridge"
+for bridge in target/metal target/metal-speaker-trial; do
+  bridge_needs_build "$bridge" || continue
+  say "building $bridge"
   mingw_cc="$BREW/bin/x86_64-w64-mingw32-gcc"
   [[ -x $mingw_cc ]] || die "no $mingw_cc: brew install mingw-w64 and run ./setup.sh again"
-  sh tools/macos/metal-bridge.sh target/metal "$mingw_cc" || die "the Metal bridge failed to build"
-fi
+  bridge_flag=""
+  [[ $bridge == target/metal-speaker-trial ]] && bridge_flag=--speaker-trial
+  sh tools/macos/metal-bridge.sh "$bridge" "$mingw_cc" "$bridge_flag" || die "$bridge failed to build"
+done
 # The optional FSR 4 bridge (tools/macos/fsr4/install.sh), where it is installed: built again with the same rule.
 fsr_bridge=target/metal-fsr4/x86_64-windows/winmac_metal.dll
-if [[ -f $fsr_bridge ]] && { bridge_stale "$fsr_bridge" || [[ tools/macos/fsr4/build.sh -nt $fsr_bridge ]]; }; then
+if [[ -f $fsr_bridge && ( tools/metal/fg-projection/projected.h -nt $fsr_bridge || tools/macos/metal-bridge.sh -nt $fsr_bridge || tools/macos/fsr4/build.sh -nt $fsr_bridge ) ]]; then
   say "building the FSR 4 Metal bridge"
   sh tools/macos/fsr4/install.sh || echo "the FSR 4 bridge failed to build; MetalFX temporal upscales until sh tools/macos/fsr4/install.sh succeeds" >&2
 fi

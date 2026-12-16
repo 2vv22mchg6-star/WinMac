@@ -9,12 +9,16 @@ exe="$1"; shift
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 # WINMAC_FSR4=1 (or 412): FSR 4.1.2 INT8 Lite upscales in MetalFX temporal's place (tools/macos/fsr4/README.md). It
 # needs the optional bridge in target/metal-fsr4 and its runtime folder, which sh tools/macos/fsr4/install.sh makes.
-# WINMAC_FSR4_MODE picks the model (lite, lite-pixfix, full, full-exact, full-lossy, and lite-rg and full-rg with
-# the port's v4.7 release). An explicit BRIDGE_DIR or
-# WINMAC_METAL_DLL still wins.
+# WINMAC_FSR4_MODE picks the model (lite, lite-pixfix, full, full-exact, full-lossy,
+# plus lite-rg and full-rg with the port's v4.7 release).
+# The launcher's wired speaker bridge is the fallback for a missing or stale
+# FSR build. Other explicit bridge directories and DLL overrides still win.
 case "${WINMAC_FSR4:-0}" in
     1|412)
-        if [ -z "${BRIDGE_DIR:-}" ] && [ -z "${WINMAC_METAL_DLL:-}" ]; then
+        if [ -z "${WINMAC_METAL_DLL:-}" ] && {
+            [ -z "${BRIDGE_DIR:-}" ] ||
+            { [ "${BRIDGE_DIR:-}" = metal-speaker-trial ] && [ "${WINMAC_DUALSENSE_SPEAKER:-0}" = 1 ]; }
+        }; then
             fsr_dll="$REPO/target/metal-fsr4/x86_64-windows/winmac_metal.dll"
             fsr_stale=0
             for src in "$REPO"/tools/metal/bridge/*.h "$REPO/tools/metal/fg-projection/projected.h" \

@@ -43,12 +43,16 @@ if [ "$1" = target/metal-fsr4 ]; then
     if [ "$UPDATE_CASE" = build-failure ]; then exit 1; fi
 fi
 mkdir -p "$1/x86_64-unix" "$1/x86_64-windows"
+echo new-family > "$1/gpu-family"
+echo new-volume > "$1/x86_64-unix/dualsense-volume"
 echo new-so > "$1/x86_64-unix/winmac_metal.so"
 echo new-dll > "$1/x86_64-windows/winmac_metal.dll"
 BUILD
 
 seed_bridge() {
     mkdir -p "$1/x86_64-unix" "$1/x86_64-windows"
+    echo old-family > "$1/gpu-family"
+    echo old-volume > "$1/x86_64-unix/dualsense-volume"
     echo old-so > "$1/x86_64-unix/winmac_metal.so"
     echo old-dll > "$1/x86_64-windows/winmac_metal.dll"
 }
@@ -85,7 +89,7 @@ run_case() {
     fi
 
     case "$name" in
-        both-bridges) expected_builds=$'target/metal\ntarget/metal-fsr4'; expected_file=new ;;
+        both-bridges) expected_builds=$'target/metal\ntarget/metal-speaker-trial\ntarget/metal-fsr4'; expected_file=new ;;
         fsr4-only|noted-root) expected_builds=target/metal-fsr4; expected_file=new ;;
         build-failure) expected_builds=target/metal-fsr4 ;;
         rollback) expected_builds=target/metal-fsr4; expected_status=1 ;;
@@ -111,6 +115,8 @@ run_case() {
         return 1
     fi
     test ! -e "$live/.winmac-update"
+    test "$(cat "$bridge/gpu-family")" = "$expected_file-family"
+    test "$(cat "$bridge/x86_64-unix/dualsense-volume")" = "$expected_file-volume"
     test "$(cat "$bridge/x86_64-unix/winmac_metal.so")" = "$expected_file-so"
     test "$(cat "$bridge/x86_64-windows/winmac_metal.dll")" = "$expected_file-dll"
     if [[ $expected_status == 0 ]]; then
@@ -121,6 +127,10 @@ run_case() {
     fi
     case "$name" in
         both-bridges)
+            for name in metal metal-speaker-trial; do
+                test "$(cat "$live/target/$name/gpu-family")" = new-family
+                test "$(cat "$live/target/$name/x86_64-unix/dualsense-volume")" = new-volume
+            done
             test "$(cat "$live/target/metal/x86_64-windows/winmac_metal.dll")" = new-dll
             test "$(cat "$live"/.winmac-backup-*/files/target/metal-fsr4/x86_64-windows/winmac_metal.dll)" = old-dll
             ;;
