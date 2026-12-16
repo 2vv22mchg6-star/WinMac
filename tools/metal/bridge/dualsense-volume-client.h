@@ -2,6 +2,7 @@
 // it on pipe EOF, including TerminateProcess and crashes that skip shutdown.
 #pragma once
 #include <dlfcn.h>
+#include "dualsense-volume-record.h"
 #include <fcntl.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -40,6 +41,26 @@ static void watch_volume_guard(pid_t pid, NSString *uid)
 }
 #endif
 
+// Keep state outside the checkout in the user's Wine prefix. The helper
+// inherits an empty environment, so pass just this directory explicitly.
+static inline NSString *volume_root(void)
+{
+    const char *prefix = getenv("WINEPREFIX");
+    if (prefix && *prefix) return [NSString stringWithUTF8String:prefix];
+    return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support"];
+}
+
+static bool volume_pending(NSString *uid)
+{
+#ifdef WM_USB_MOCK
+    return false;
+#else
+    NSString *path = volume_record_path(volume_root(), uid);
+    struct stat st;
+    return path && !lstat(path.fileSystemRepresentation, &st) && S_ISREG(st.st_mode);
+#endif
+}
+
 static int start_volume_guard(AudioDeviceID device, NSString *uid)
 {
 #ifdef WM_USB_MOCK
@@ -49,10 +70,12 @@ static int start_volume_guard(AudioDeviceID device, NSString *uid)
     if (!dladdr((void *)&start_volume_guard, &info) || !info.dli_fname || info.dli_fname[0] != '/') return -1;
     NSString *dir = [NSString stringWithUTF8String:info.dli_fname].stringByDeletingLastPathComponent;
     NSString *path = [dir stringByAppendingPathComponent:@"dualsense-volume"];
-    if (!uid.length || !path.length) return -1;
+    NSString *root = volume_root();
+    if (!uid.length || !path.length || !root.isAbsolutePath) return -1;
     char number[16];
     snprintf(number, sizeof(number), "%u", device);
-    char *args[] = {(char *)path.fileSystemRepresentation, number, (char *)uid.UTF8String, NULL};
+    char *args[] = {(char *)path.fileSystemRepresentation, number, (char *)uid.UTF8String,
+                    (char *)root.fileSystemRepresentation, NULL};
     char *env[] = {NULL};
     int fds[2];
     if (pipe(fds)) return -1;

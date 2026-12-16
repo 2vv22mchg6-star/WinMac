@@ -10,6 +10,7 @@
 #include <unistd.h>
 #include "dualsense-endpoint.h"
 #include "dualsense-usb-mode.h"
+#include "dualsense-volume-record.h"
 
 static const Float32 temporary_db = -12.f;
 static volatile sig_atomic_t stop;
@@ -140,11 +141,79 @@ static AudioDeviceID resolve_output(NSString *uid, double deadline)
     return 0;
 }
 
-static int guard_volume(AudioDeviceID id, NSString *uid)
+// Open and lock before inspecting a previous run or making any change.
+// Never raise a level without a durable record, even on a read-only prefix.
+static int open_record(NSString *path)
 {
+    if (!path) return -1;
+    NSString *directory = path.stringByDeletingLastPathComponent;
+    const char *dir = directory.fileSystemRepresentation;
+    if (mkdir(dir, 0700) && errno != EEXIST) return -1;
+    struct stat st;
+    if (lstat(dir, &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077)) return -1;
+    int flags = O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_EXLOCK | O_NONBLOCK;
+    int fd = open(path.fileSystemRepresentation, flags, 0600);
+    if (fd < 0) return -1;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 ||
+        (st.st_mode & 077) || (st.st_size && st.st_size != sizeof(Float32))) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static bool save_record(int fd, Float32 db)
+{
+    return isfinite(db) && db <= -90 && db >= -160 &&
+        pwrite(fd, &db, sizeof(db), 0) == sizeof(db) && !fsync(fd);
+}
+
+// Recover a previous interrupted adjustment before the next opt-in session.
+// The UID, live endpoint, empty jack and both default outputs are rechecked.
+// A user's different level supersedes the old record without a hardware write.
+static bool prepare_volume(int fd, AudioDeviceID id, NSString *uid, Float32 *original, bool *discard)
+{
+    Float32 saved, current;
+    ssize_t size = pread(fd, &saved, sizeof(saved), 0);
+    if (size < 0 || (size && (size != sizeof(saved) || !isfinite(saved) || saved > -90 || saved < -160)))
+        return false;
+    if (!ready(id, uid) || !live_output(id, uid, &current) || !parent_active()) return false;
+    enum OutputLevel level = output_level(id, &current);
+    if (level != OutputFloor && level != OutputAudible) return false;
+    if (size && fabsf(current - temporary_db) < .1f) {
+        if (!set_db(id, saved)) return false;
+        for (int n = 0; n < 20; ++n) {
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, .01, false);
+            if (!ready(id, uid) || !live_output(id, uid, &current)) return false;
+            if (fabsf(current - temporary_db) >= .1f) break;
+        }
+        if (fabsf(current - saved) >= .1f) return false;
+        fprintf(stderr, "DualSense recovered interrupted USB output at %.2f dB\n", saved);
+    } else if (level != OutputFloor || (size && fabsf(current - saved) >= .1f)) {
+        *discard = true;
+        return false;
+    }
+    // The device is back at its original level. A failed write must not
+    // leave a marker claiming a later, user-selected -12 dB as our own.
+    *discard = true;
+    *original = current;
+    if (!size && !save_record(fd, current)) return false;
+    // Recheck after disk I/O, before raising the level.
+    return parent_active() && ready(id, uid) && output_level(id, &current) == OutputFloor &&
+        fabsf(current - *original) < .1f && set_db(id, temporary_db);
+}
+
+static int guard_volume(AudioDeviceID id, NSString *uid, NSString *root)
+{
+    NSString *path = volume_record_path(root, uid);
+    int fd = open_record(path);
     Float32 original, current;
-    if (!ready(id, uid) || output_level(id, &original) != OutputFloor ||
-        !parent_active() || !set_db(id, temporary_db)) {
+    bool discard = false;
+    if (fd < 0 || !prepare_volume(fd, id, uid, &original, &discard)) {
+        if (fd >= 0) {
+            if (discard || lseek(fd, 0, SEEK_END) == 0) unlink(path.fileSystemRepresentation);
+            close(fd);
+        }
         fprintf(stderr, "DualSense temporary USB volume skipped, safety check or level change failed\n");
         return 1;
     }
@@ -165,7 +234,10 @@ static int guard_volume(AudioDeviceID id, NSString *uid)
                 fabsf(current - temporary_db) >= .1f) break;
         }
     }
-    return restore(uid, original) && applied ? 0 : 1;
+    bool restored = restore(uid, original);
+    if (restored) unlink(path.fileSystemRepresentation);
+    close(fd);
+    return restored && applied ? 0 : 1;
 }
 
 #ifndef WM_VOLUME_TEST
@@ -173,7 +245,7 @@ int main(int argc, char **argv)
 {
     @autoreleasepool {
         struct stat st;
-        if (argc != 3 || fstat(STDIN_FILENO, &st) || !S_ISFIFO(st.st_mode)) return 1;
+        if (argc != 4 || fstat(STDIN_FILENO, &st) || !S_ISFIFO(st.st_mode)) return 1;
         signal(SIGTERM, finish);
         signal(SIGINT, finish);
         signal(SIGHUP, finish);
@@ -199,7 +271,7 @@ int main(int argc, char **argv)
         AudioDeviceID id = resolve_output(uid, deadline);
         if (!id) fprintf(stderr, "DualSense temporary USB volume skipped, no verified isolated output or clear jack\n");
         else if (id != requested) fprintf(stderr, "DualSense USB output reacquired by UID after device ID change\n");
-        int rc = id ? guard_volume(id, uid) : 1;
+        int rc = id ? guard_volume(id, uid, [NSString stringWithUTF8String:argv[3]]) : 1;
         IOHIDDeviceUnscheduleFromRunLoop(hid, CFRunLoopGetCurrent(), kCFRunLoopDefaultMode);
         IOHIDDeviceClose(hid, kIOHIDOptionsTypeNone);
         CFRelease(hid);

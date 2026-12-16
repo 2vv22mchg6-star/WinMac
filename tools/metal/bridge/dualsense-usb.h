@@ -342,15 +342,18 @@ static bool audible_output(AudioDeviceID device, double now)
     usb_quiet = quiet;
     // A missing level or UID during enumeration is not a user decision.
     // A real mute or a later manual level change must still win.
-    if (!checked_device && level == OutputFloor && usb_adjust_volume) {
+    if (!checked_device && usb_adjust_volume && (level == OutputFloor || level == OutputAudible)) {
         NSString *uid = output_uid(device);
         if (!uid.length) {
             level_check_at = now + .5;
-            return false;
+            return !quiet;
         }
-        volume_writer = start_volume_guard(device, uid);
-        if (volume_writer >= 0) guard_poll_until = now + .5;
-        if (volume_writer < 0) fprintf(stderr, "DualSense volume guard unavailable\n");
+        // An interrupted guard can leave an otherwise audible output.
+        if (level == OutputFloor || volume_pending(uid)) {
+            volume_writer = start_volume_guard(device, uid);
+            if (volume_writer >= 0) guard_poll_until = now + .5;
+            if (volume_writer < 0) fprintf(stderr, "DualSense volume guard unavailable\n");
+        }
     }
     if (level != OutputUnknown) checked_device = device;
     // Poll faster only during helper startup. Never restart it on a manual change.
