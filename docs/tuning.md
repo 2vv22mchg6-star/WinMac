@@ -551,6 +551,7 @@ A value the option does not take is reported in the log and ignored. Keys from o
 | Black window | `WINMAC_METAL_RETINA=0` |
 | Runs slow down after hours of play | App Nap or the wire limit: see [SLOW-RUNS.md](SLOW-RUNS.md) |
 | A pad is not seen | [macos.md](macos.md), game controllers |
+| Distant trees or buildings blink out for a frame | `WINMAC_WAIT_FOR_CULL=1`, or **Scenery flicker fix** in WinMac.app. It can lower the frame rate: see [Known issues and fixes](../README.md#known-issues-and-fixes) |
 
 More switches, and the problems they solve: [macos.md](macos.md).
 
