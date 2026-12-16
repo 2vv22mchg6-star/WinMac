@@ -58,7 +58,7 @@ seed_bridge() {
 }
 
 run_case() {
-    local name=$1 case_dir="$work/$1"
+    local name=$1 case_dir="$work/$1" variant
     local live="$case_dir/live" shared="$case_dir/shared" case_home="$case_dir/home"
     local status=0 expected_status=0 expected_builds= expected_file=old link=
     mkdir -p "$live/WinMac.app" "$live/target" "$shared" "$case_home/Library/Application Support/fsr4-native-macos/src"
@@ -127,9 +127,9 @@ run_case() {
     fi
     case "$name" in
         both-bridges)
-            for name in metal metal-speaker-trial; do
-                test "$(cat "$live/target/$name/gpu-family")" = new-family
-                test "$(cat "$live/target/$name/x86_64-unix/dualsense-volume")" = new-volume
+            for variant in metal metal-speaker-trial; do
+                test "$(cat "$live/target/$variant/gpu-family")" = new-family
+                test "$(cat "$live/target/$variant/x86_64-unix/dualsense-volume")" = new-volume
             done
             test "$(cat "$live/target/metal/x86_64-windows/winmac_metal.dll")" = new-dll
             test "$(cat "$live"/.winmac-backup-*/files/target/metal-fsr4/x86_64-windows/winmac_metal.dll)" = old-dll
