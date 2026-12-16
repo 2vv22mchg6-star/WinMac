@@ -6021,7 +6021,7 @@ static NTSTATUS submit(void *p)
         // dispatch of one record and no count buffer runs from the title's own arguments, with no clamp dispatch
         // ahead of it and no encoder ended for one. `1`: always. `2`: the encoder is ended first (a fence) where
         // work of this encoder may have written the arguments: after a barrier, or where the pipeline changes.
-        // 3 fences after explicit barriers only.
+        // 3 fences after explicit barriers and emits an in-encoder compute memory barrier on pipeline changes.
         // 4 relaxes mode 2 only between consecutive indirect consumers of the same indirect argument address
         // (buffer + offset), emitting an in-encoder compute memory barrier on pipeline changes.
         // This assumes the title marks writes between those consumers with a barrier.
@@ -6382,7 +6382,7 @@ static NTSTATUS submit(void *p)
                         } else if (gt_cur->last_pipe != o[8]) { gt_cur->pipes++; gt_cur->last_pipe = o[8]; }
                         gt_cur->calls += (uint32_t)records;
                     }
-                    if (compute_dirty && (serial_compute == 2 || (direct && direct_ind_c == 4)) && cur_cpipe && cur_cpipe != o[8]) {
+                    if (compute_dirty && (serial_compute == 2 || (direct && direct_ind_c >= 3)) && cur_cpipe && cur_cpipe != o[8]) {
                         [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                         if (profile_cpu) atomic_fetch_add(&bar_auto, 1);
                         compute_dirty = 0;
