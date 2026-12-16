@@ -35,7 +35,10 @@ const COLUMNS: u16 = 76;
 /// Options shown at once; the list scrolls past them.
 const VISIBLE: usize = 14;
 const LABEL_AT: u16 = 2;
-const VALUE_AT: u16 = 26;
+// DualSense has longer values (including the inherited value) and shorter labels.
+fn value_at(page: Page) -> u16 {
+    if page == Page::DualSense { 26 } else { 34 }
+}
 const WHEN_AT: u16 = 60;
 /// Rows of the selected option's description.
 const ABOUT_ROWS: usize = 2;
@@ -481,7 +484,7 @@ fn show(s: &State) {
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, opt.def.label, label_tone)];
         if inactive(opt.def.target) {
-            spans.push(span(VALUE_AT, "inactive", Tone::Dim));
+            spans.push(span(value_at(opt.def.page), "inactive", Tone::Dim));
             spans.push(span(WHEN_AT, "launcher", Tone::Later));
             rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
             continue;
@@ -490,7 +493,7 @@ fn show(s: &State) {
             Some(e) => format!("< {} >", opt.text(pick(e))),
             None => opt.text(opt.wanted),
         };
-        spans.push(span(VALUE_AT, value, Tone::Value));
+        spans.push(span(value_at(opt.def.page), value, Tone::Value));
         let (w, t) = when_text(opt.def.when);
         spans.push(span(WHEN_AT, w, t));
         rows.push(row(
@@ -664,9 +667,7 @@ mod page_tests {
         };
         for &i in &list {
             let opt = &s.opts[i];
-            assert!(opt.def.label.len() <= (VALUE_AT - LABEL_AT) as usize);
             assert!(wrap(opt.def.about, (COLUMNS - 2) as usize).len() <= ABOUT_ROWS);
-            assert!(opt.text(None).len() + 4 <= (WHEN_AT - VALUE_AT) as usize);
             for (index, c) in opt.def.choices.iter().enumerate() {
                 assert_eq!(parse(opt.def, c.text), Some(Some(index)));
             }
@@ -724,6 +725,19 @@ mod page_tests {
                     assert!(!poll(&mut s, close, native));
                 }
                 assert!(!poll(&mut s, 0, native));
+            }
+        }
+    }
+
+    #[test]
+    fn labels_and_edit_values_fit_on_every_page() {
+        for def in SETTINGS.iter().chain([&super::super::options::TEST_SPEAKER]) {
+            let at = value_at(def.page);
+            assert!(def.label.len() < (at - LABEL_AT) as usize, "{}", def.label);
+            let opt = Opt { def, wanted: None };
+            for pick in std::iter::once(None).chain((0..def.choices.len()).map(Some)) {
+                let value = opt.text(pick);
+                assert!(value.len() + 4 < (WHEN_AT - at) as usize, "{}: {value}", def.label);
             }
         }
     }
