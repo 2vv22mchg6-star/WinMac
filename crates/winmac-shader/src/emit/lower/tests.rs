@@ -2317,3 +2317,45 @@ fn wave64_halves_hoist_exec_ballots_out_of_divergent_branches() {
         );
     }
 }
+
+/// Load v1 from title memory and store v0 so the instruction under test stays live.
+fn metal_valu(body: &[u32], native_metal: bool) -> Lowered {
+    let mut words = vec![0x7E04_0280]; // v_mov_b32 v2, 0
+    words.extend(global(0x0C, 1, 2, 0, 0)); // global_load_dword v1, v2, s[0:1]
+    words.push(0xBF8C_0000); // s_waitcnt
+    words.extend_from_slice(body);
+    words.extend([0xE070_0000, 0x8002_0000]); // buffer_store_dword v0, off, s[8:11], 0
+    lower_memory_mac(&words, super::Mac { native_metal, ..Default::default() })
+}
+
+#[test]
+fn metal_class_masks_must_include_both_signs() {
+    for mask in [516, 504, 4, 512] {
+        let body = [
+            0xD488_006A, 257 | (255 << 9), mask, // v_cmp_class_f32 vcc, v1, mask
+            0xD501_0000, 128 | (129 << 9) | (106 << 18), // v_cndmask_b32 v0, 0, 1, vcc
+        ];
+        let (base, metal) = (metal_valu(&body, false), metal_valu(&body, true));
+        if matches!(mask, 516 | 504) {
+            assert!(metal.shape.instructions < base.shape.instructions);
+        } else {
+            assert!(metal.dxil == base.dxil);
+        }
+    }
+}
+
+#[test]
+fn metal_median_requires_unmodified_positive_zero_and_one() {
+    let mut args = [257, 128, 242]; // v1, +0, +1
+    for _ in 0..3 {
+        let [a, b, c] = args;
+        let body = [0xD557_0000, a | (b << 9) | (c << 18)]; // v_med3_f32
+        let (base, metal) = (metal_valu(&body, false), metal_valu(&body, true));
+        assert!(metal.shape.instructions < base.shape.instructions);
+        args.rotate_left(1);
+    }
+    for operands in [257 | (128 << 9) | (244 << 18), 257 | (128 << 9) | (242 << 18) | (2 << 29)] {
+        let body = [0xD557_0000, operands]; // upper bound 2 or lower bound -0
+        assert!(metal_valu(&body, false).dxil == metal_valu(&body, true).dxil);
+    }
+}

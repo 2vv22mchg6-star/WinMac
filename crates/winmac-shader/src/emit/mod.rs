@@ -1653,6 +1653,12 @@ fn emit_form_with(
             lds: options.halves_shared_lds,
         },
         mac: lower::Mac {
+            native_metal: options.host_wave32 && {
+                static METAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *METAL.get_or_init(|| {
+                    std::env::var("WINMAC_GPU").is_ok_and(|v| v.eq_ignore_ascii_case("metal"))
+                })
+            },
             early_depth: options.early_depth,
             lock_helpers: options.atomic_lock_helpers,
             lock_keys: options.atomic_lock_keys,
