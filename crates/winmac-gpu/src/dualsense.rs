@@ -785,7 +785,8 @@ mod tests {
         assert!(!available());
         ask(Control::Grip, Some(5));
         ask(Control::Grip, Some(8));
-        ask(Control::Trigger, None);
+        // Exercise Default against a fixed launch environment, independent of the shell.
+        ask(Control::Trigger, Some(Control::Trigger.launch_with(|_| None)));
         // A saved playback choice must stay silent on failed installation.
         ask(Control::Audio, Some(2));
         let mut changes = Vec::new();
