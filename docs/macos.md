@@ -110,7 +110,7 @@ The editor uses `target/wineprefix-play/drive_c/users/crossover/AppData/Local/wi
 
 The bindings and options (`sensitivity`, `ads_sensitivity`, `invert_y`, `wheel_invert`, `keyboard_driving`, `vehicle_auto_center`, `walk_scale`, `soft_trigger_scale`, `lmb_melee`, `wheel_radial_panels`, `stick_drag_range`, `flight_mouse`, `scroll_zoom`), are in `controls.ini` in WinMac's data folder, written on the first start. `WINMAC_WHEEL_SLOTS` reorders the number keys' slots (angles clockwise from the top). Driving, flying, the direct camera and the map require a supported game build.
 
-On-screen button prompts show the bound keys in place of the pad's pictures (on supported builds, adapted from LARP). Choose **Button prompts** or set `WINMAC_PROMPTS` to `playstation`, `nintendo` or `xbox` for controller icons. Prompts follow the selected style and show the logical game button after remapping.
+The PC layout shows bound keys by default. With native DualSense input enabled, prompts follow the last device used on supported builds. Choose **Button prompts** or set `WINMAC_PROMPTS` to `playstation`, `nintendo` or `xbox` for controller icons. Prompts follow the selected style and show the logical game button after remapping.
 
 ### Xbox layout from before PR #21 (`WINMAC_KEYMAP=xbox`)
 
@@ -155,6 +155,494 @@ Scripted key presses (`WINMAC_KEYS`) always use this table.
 | Tab | View |
 
 ### Game controllers
+
+#### Native DualSense (experimental, Metal only)
+
+See [USB and Bluetooth support](dualsense.md) for the feature comparison, first setup and audio checks.
+
+Open **Controls** in the native launcher. Below **Control layout**, choose **Configure…**
+next to **DualSense** to set input and [launch defaults](tuning.md#dualsense-launch-defaults)
+offline. A connected controller is optional. Discovery runs while the dialog is open and does not play effects.
+For local wrappers, set `WM_LAUNCHER_PRESET` to an absolute path to a trusted JSON file outside the checkout.
+Use the launcher's `Settings` fields. A minimal example is
+
+```json
+{"exe":"","folder":"","profile":"","keepLog":false,"values":{"WINMAC_DUALSENSE":"1"},"extra":{}}
+```
+
+This seeds a separate set of launch preferences keyed by the file path. Future edits in the app are saved
+separately. Reset loads the preset defaults and keeps chosen paths. Keep Wine and prefix selection in the
+wrapper's environment. Open the app executable from that wrapper each time. The session page omits the
+copyable command for these profiles because it would leave out the wrapper. Missing or unreadable presets
+stop startup. Ordinary Finder launches keep their original preferences.
+
+Run `tools/macos/tests/bench-dualsense.sh` from the repository root for five rounds of simulated input,
+feedback and audio on Apple Silicon and Rosetta, plus launcher settings timings. The optional first argument
+is a local text file of normalized peak amplitudes, one per line. All waveforms and devices are simulated.
+
+
+Build both halves of the bridge together (ABI 33). With the controller paired in macOS or attached by USB, run
+
+```bash
+sh tools/macos/metal-bridge.sh target/metal /opt/homebrew/bin/x86_64-w64-mingw32-gcc
+WINMAC_DUALSENSE=1 tools/macos/repro-native.sh "$GAME"
+```
+
+The first DualSense reported by Apple GameController takes slot zero. While it is connected all XInput
+slots are suppressed to avoid duplicate buttons from Wine. Disconnect it to return to Wine. Keyboard
+input and the one-pad setting still work. `WINMAC_HOST_PADS=0` wins. Leave the separate XInput rumble
+switch off. The touchpad click and Create both send View. Options sends Menu. The last 5% of trigger
+travel counts as a full press, following [LarpCity](https://github.com/larpcity/larp/blob/main/crates/larp-hle/src/modules/gameinput/playstation.rs).
+For optional swipes and a fixed light color see [tuning](tuning.md).
+
+With native feedback active, the [DualSense tab in F10](tuning.md#dualsense-page) sets grip strength,
+soft vibration boost, short pulses, grip routing, trigger vibration, vehicle and adaptive resistance,
+light bar, USB haptics and touchpad behavior. The native
+input poll sends changes through entry 25, operation 6. The main queue applies them on its next tick.
+An older bridge ignores the operation and the tab stays hidden. Saved choices survive reconnects.
+
+GameInput's low and high motor levels control the strength and sharpness of one continuous Core Haptics
+effect. With `WINMAC_DUALSENSE_SPLIT=1`, the low level goes to the left grip and the high level goes
+to the right. A controller without both localities, or an engine that fails to start, falls back to
+the combined effect. The other two levels drive L2 and R2 vibration independently when the title sends them.
+The optional observers below add adaptive resistance and experimental USB audio. Use
+`WINMAC_DUALSENSE_FEEDBACK=0` for input alone. The bridge drops stale output on reconnect, focus loss,
+shutdown or 350 ms without a fresh request. It does not require changes to the Wine registry.
+
+`WINMAC_DUALSENSE_PULSES=1` preserves brief grip effects. When both grips are silent at two
+consecutive 120 Hz polls, the bridge plays the last nonzero low/high pair received between
+them for one poll. Several pulses in one interval become one. A starting haptic player can
+hold a request for up to four poll intervals (about 33 ms) from the original write. The
+bridge discards any pending effect on focus loss or disconnect. This option leaves trigger
+levels and the strength of each pulse unchanged. It cannot supply effects absent from GameInput.
+
+Run `tools/metal/bridge/test-dualsense.sh` for the Mac and Rosetta synthetic tests. Add `--live` for a
+60-second interactive check outside Wine. Squeeze each trigger separately for light feedback. Options
+exits. In play, check one press per button, touchpad click, Create + Options, focus loss, disconnect and
+reconnect on both USB and Bluetooth. Check that vibration stops on exit. No performance or hardware
+compatibility claim is made from the synthetic tests.
+
+Run `tools/metal/bridge/test-dualsense.sh --wine` after setup to exercise the Windows to Mac
+controller interface without a game or controller. It builds a separate scripted bridge in
+`target/metal-dualsense-test`. The test checks vehicle changes, F10 map interruptions, light
+events, stereo haptic samples, mute, stale buffers and 64 reconnects. It runs the audio
+callback in memory without opening an audio device. The standard Wine suite skips this test
+because it needs the scripted bridge. Set `WINDOWS_CC` to override the MinGW compiler path.
+
+#### Reading USB traces
+
+With the audio observer installed, select Trace to measure the stereo mix without
+queueing samples. Choose USB to resume playback on the DualSense page.
+A nonzero active count only means a block contained at least one
+nonzero input sample. Check the effective mode, USB gain, open state and
+rendered frame count separately. Only the latter counts frames copied to
+Core Audio, including silent frames. It cannot verify vibration.
+
+Each summary gives pre-gain left/right RMS and positive-going zero
+crossings. The latter track cycles of a simple tone but cannot identify a
+sound or its frequency content in a complex mix. The maximum queue time
+measures software buffering up to the callback, excluding device latency.
+Each block expires after 45 ms, even if a newer block has arrived.
+
+For wired playback, `WINMAC_DUALSENSE_USB_DETAIL=1` (Standard) boosts quiet
+input by up to 2.5×. The default `2` (Strong) boosts by up to 6×. Both follow the
+louder channel and use the same gain above 25% peak. A full-scale peak
+passes at unity before the USB strength setting. Compare at the same
+USB strength. The log's `usb_peak` and `usb_rms` measure frames delivered
+to Core Audio after both gains, before the device volume. They do not
+measure physical vibration. The original `peak` and `rms` measure the
+game signal. This option has no effect over Bluetooth.
+
+#### Optional vehicle resistance on R2
+
+Rebuild the Metal bridge, then opt in for one launch with
+
+```bash
+WINMAC_DUALSENSE=1 WINMAC_DUALSENSE_NOTCH=1 WINMAC_DUALSENSE_TRACE=1 tools/macos/repro-native.sh "$GAME"
+```
+
+This experiment requires native pad input and feedback. At load time WinMac checks the original
+Series 1.0.2.1 hash and the expected call before wrapping one vehicle routine in the mapped image.
+The original routine still runs. WinMac reads the current vehicle state on the same thread and leaves
+the files on disk, throttle input and speed control unchanged. Other builds skip the observer.
+Look for `vehicle R2 observer installed` at startup. With tracing enabled, `vehicle R2 on` and
+`vehicle R2 off` report changes sent to GameController.
+
+The vehicle checks follow [LarpCity](https://github.com/larpcity/larp/blob/9e562c07233a6c14c3f06236d5ee84b26b6dc8f2/crates/larp-loader/src/vehicle_notch.rs)
+and [Vodka](https://github.com/skuza-oss/vodka/blob/b41937665944205050d39aca516887a53b2796c9/crates/larp-loader/src/vehicle_notch.rs).
+On macOS the bridge requests 20% strength in one of Apple's ten trigger zones (index 7, about
+70% of travel). The force you feel can vary. Resistance takes priority over R2 vibration while
+active. The bridge clears it on release, loss of focus, disconnect, shutdown or after 250 ms
+without a fresh request. L2 and grip vibration remain independent.
+
+Check that R2 moves freely on foot, then slowly squeeze it while driving a car. Check that you can
+push through to full throttle. Exit the car, switch focus and reconnect the controller. Check for
+stuck resistance after each transition. Repeat over USB and Bluetooth. The automated tests use a
+simulated trigger and cannot measure physical force or verify driving behaviour.
+
+To check just the controller, quit the game and run `tools/metal/bridge/test-dualsense.sh --live-notch`.
+This opens a temporary Mac app. Click **Start test** and keep its window in front. Switching apps
+pauses the timer and releases R2. The launcher saves the log under `target/controller-tests`.
+Pull R2 slowly, releasing it fully between trials. Try R2 alone, then with Cross held (the vehicle
+profile), then with Circle held (maximum resistance from 40% travel, only in this test).
+Hold each button for a second before squeezing R2. Release both and try R2 alone again.
+Options ends the test early. The log separates requests from the controller's reported mode,
+load status and arm position. Responses can lag. The summary ignores the first 150 ms after
+each switch. A missing load report is inconclusive. Check the physical feel separately.
+
+#### Offline driving tests
+
+Run `cargo test -p winmac --bin winmac -- vehicle_` for synthetic cases.
+To replay a local trace, set `WINMAC_TEST_DRIVE_LOG` to an absolute log
+path for this test command only and add `--nocapture` after the filter.
+The native tests decode L2 events again and compare recorded brake flags.
+For logs with road targets, run the same filter with `tools/macos/test-wine.sh`
+in place of `cargo test` and use an absolute Windows path for the log.
+The Wine fixture supplies recorded targets and synthetic pedal demands
+to a simulated controls update. It verifies handoff, update counts and
+pedal bounds. The log cannot reconstruct road geometry, actual vehicle
+speed or every pedal sample. Keep all logs outside version control.
+
+#### Optional adaptive speed limiter
+
+Add `WINMAC_DUALSENSE_SPEED_LIMITER=1` to the R2 command above to opt in for
+one launch. On the supported build, **F10 → DualSense → Adaptive speed limiter**
+toggles the feature during play. Setting it to **default** follows the launcher.
+A saved **on** cannot install it on a later launch without the switch. The
+vehicle resistance setting still controls the physical stop independently.
+
+The limiter uses the game's driving controls and road target. It can alter gas
+and braking while accelerating. The target can differ from the posted limit.
+Hold R2 against the 70% stop on a straight road. Brake or squeeze R2 to 88%
+to override. After an override, hold a partial pull and let the game's re-arm
+timer clear. Coasting with zero throttle leaves the pedals alone and does not restart
+the timer. When R2 is at rest (5% or less) and another device accelerates, the game
+keeps its normal timing and throttle control. The original lookup runs before WinMac
+checks the limiter. WinMac sets the limiter flag only if it is clear and releases its
+own request in the same update, even if there is no next controller frame. If a brake or full-throttle override is still counting down, the
+remaining delay applies when you accelerate again. Loss of focus, a disconnected
+pad or a mismatched vehicle returns control to the normal driving routine.
+
+The [Windows implementation](https://github.com/Chris346logo/dualsense-ps5-parity/blob/b6f261739eca16390b3cd9b363324d51f6c1f2c7/source-files/crates/larp-hle/src/modules/gameinput/dualsense/limiter.rs)
+provides the driving routine's layout. WinMac checks the original build hash,
+both calls and the intervening instructions before changing the mapped image.
+With tracing enabled, look for `adaptive speed limiter installed` at startup.
+During play, `DualSense speed limiter` reports transitions between `Normal`,
+`Coasting`, `Rearming` and `Held`. After a simple lift, look for `Coasting`
+followed directly by `Held` on a partial pull. A valid `target_mps` is the
+game's target in metres per second. Compare the same route and vehicle with
+the switch off and on. Check braking through a stop and reverse from rest.
+
+#### Optional brake resistance on L2
+
+Add `WINMAC_DUALSENSE_BRAKE=1` to the R2 command above. Both switches default to off.
+The brake option also checks the original controller handler before observing effect changes
+in the mapped game. A successful load prints `title effects installed` and `brakes=true`.
+
+While the vehicle observer is active, the exact ten-zone
+[heavy-brake preset](https://github.com/larpcity/larp/blob/096c1b7e79d50c9a46555b6433cdfea43e3a35c3/crates/larp-hle/src/modules/gameinput/playstation.rs#L89-L98)
+on the left trigger requests the same 20% stop at about 70% travel. The title decides when to
+send it. WinMac does not infer speed, direction or braking from trigger input. An L2 release,
+unrecognized L2 effect, change of vehicle, loss of focus, disconnect or 250 ms without a vehicle
+update clears the stop. Other effects on R2 and the grips stay independent.
+
+With tracing enabled, compare `DualSense title effect` with `target_id=2` to `vehicle L2 on` and
+`vehicle L2 off`. The first describes the game's request. The other two describe what the
+bridge sends to the controller. Look for `L2 brake load reported` to confirm that GameController
+actually reported resistance. The standalone R2 test cannot verify the game's brake signal.
+Check L2 on foot, reverse from rest, then drive forward and brake. Hold through the stop into
+reverse and check whether the resistance clears. Verify these transitions in the same car.
+
+To enable early braking, also set `WINMAC_DUALSENSE_EFFECTS=1` and
+`WINMAC_DUALSENSE_EARLY_BRAKE=1`. This prepares the same stop when the
+lighter L2 curve is active, the R2 stop is available, R2 is at least 15% down and L2 is
+at most 5% down. The initial window expires after 2.25 seconds of coasting or 500 ms
+after L2 passes 5%, whichever comes first.
+Changing the effect cancels preparation immediately. A recognized brake takes over
+without resending the stop. Holding only L2 from rest cannot start preparation.
+The game can still send its own brake effect. This test has no signed speed signal,
+so check quick changes into reverse separately. Neither trigger input is altered.
+
+Early braking includes retry by default. Set `WINMAC_DUALSENSE_BRAKE_RETRY=0` before
+launch to keep only the initial window. Setting it to `1` cannot enable early braking by itself.
+After at least half a second of continuous qualifying throttle on the same light
+curve, preparation can last up to 3.75 seconds from the last qualifying sample.
+Returning L2 to 5% or less before its 500 ms deadline lets a new pull use a fresh
+500 ms within that same coast. A held pull that times out loses this extra window.
+A brake confirmation, effect change, missing R2 stop, expired vehicle, change of
+car or loss of focus clears the extension. Neither a tap nor a release extends the coast.
+
+This opt-in does not determine direction. A quick stop followed by reverse while
+the light effect persists may still encounter resistance. Compare a three-second
+coast, three quick taps, reverse from rest and holding through a stop. A `stop=retry`
+crossing means only the extra window requested the stop. Offline bridge tests simulate
+the same pulls with the default, explicit retry and retry disabled.
+
+Retry also recognizes an alternate pair of L2 curves. Switching profiles
+clears the previous preparation. The alternate light curve requires the same
+throttle and release checks. The stronger curve can occur during coasting, so it
+only confirms a pending pull on that profile with L2 above 5%. The hold ends
+on release, a changed effect or after one second, whichever comes first.
+The trace labels these hints `AlternatePrepare` and `AlternateConfirm`.
+They do not independently request a brake stop. Check the crossing and load
+reports as well as the hints. Test a five-second acceleration, brake to a stop,
+release both triggers for five seconds, then reverse for five seconds.
+
+With `WINMAC_DUALSENSE_TRACE=1`, compare the packet numbers on `L2 preparation`,
+`L2 crossed 70%` and the title effect. The crossing reports the requested stop on
+the first sample at or beyond 70% in a pull. Check the load report separately.
+
+#### Experimental controller observers
+
+Each requires a native DualSense on Series 1.0.2.1. The switches below are optional.
+Use a matching build of the Metal bridge. The launcher can install the observers before
+the title starts, then the [DualSense page](tuning.md#dualsense-page) controls them live.
+The build check and the expected controller, mixer and camera entries protect other builds.
+Controller effects and gestures are local to the native route. Keep Wine rumble disabled
+if your setup needs the XInput workaround.
+
+```bash
+WINMAC_DUALSENSE=1 WINMAC_DUALSENSE_NOTCH=1 WINMAC_DUALSENSE_BRAKE=1 \
+WINMAC_DUALSENSE_EFFECTS=1 WINMAC_DUALSENSE_MAP=1 WINMAC_DUALSENSE_AUDIO=1 \
+WINMAC_DUALSENSE_TRACE=1 WINMAC_PROMPTS=auto tools/macos/repro-native.sh "$GAME"
+```
+
+**Effects and lights.** With the vehicle observer, `WINMAC_DUALSENSE_EFFECTS=1`
+reads effect changes for both triggers and the light bar. Each trigger can receive
+a single position, a range, a slope, a ten-zone curve or single- or multi-zone
+vibration. The bridge normalizes strengths, positions and frequency to Apple's
+[trigger modes](https://developer.apple.com/documentation/gamecontroller/gcdualsenseadaptivetrigger).
+The physical force and frequency need comparison on a controller. Each side releases
+independently. Non-vehicle effects expire after two seconds without a new request.
+A vehicle stop takes precedence over vibration on its side. The brake observer also
+recognizes the additional [recorded L2 profile](https://github.com/Chris346logo/dualsense-ps5-parity/blob/b6f261739eca16390b3cd9b363324d51f6c1f2c7/source-files/crates/larp-hle/src/modules/gameinput/dualsense/mod.rs#L661-L667).
+Its presence during braking and absence during reverse on this build need a driving test.
+A trigger stop changes the feel only. It does not control road speed.
+
+**Touchpad.** `WINMAC_DUALSENSE_MAP=1` installs a callback in the open world map.
+Lift before starting a drag. A single finger pans and changing the distance between two
+fingers zooms around the center. A click, loss of focus, entering F10 or a gap longer than
+250 ms clears pending movement. Map motion goes directly to the active camera. It cannot
+issue driving commands. Compare one and two fingers while opening and closing the map,
+then repeat in F10 and check that the menu selection stays still.
+
+**USB haptics.** `WINMAC_DUALSENSE_AUDIO=1` enables the
+[PadHaptics](https://github.com/larpcity/larp/blob/d2713d0ab1993109f5d1fb21a0a79d143f4d66c5/crates/larp-hle/src/modules/gameinput/haptics.rs#L1-L28)
+observer and defaults to USB playback. The observer is off by default.
+For a measurement without playback, select **Trace only** or set
+`WINMAC_DUALSENSE_AUDIO_MODE=1`. This mode logs activity, peak and RMS, with timestamps
+and buffer counts, without opening audio output or saving samples. A stored F10 choice
+overrides the launch mode. Choose **Default** in F10 to follow the launcher.
+
+Run `tools/metal/bridge/test-dualsense.sh --probe-usb` to check the device format without
+playing anything. With the game closed, `--probe-usb-output` also queues about 200 ms
+of silence. It checks that the output callback runs and closes the stream. Both the probe
+and the live USB path disable and verify all input streams for their own callback before
+starting. Other clients keep their current routing.
+
+The experimental `USB` mode needs one native DualSense and one matching four-channel USB
+endpoint at 48 kHz with interleaved Float32 output. USB strength defaults to 10
+with Strong detail enhancement. Only channels 3 and 4 receive samples in the ordinary build. The separate speaker trial
+below also uses channels 1 and 2. Neither build selects a system output. The queue holds at most 2,048 frames and discards queued samples after a 45 ms gap in input.
+USB playback releases the grips to ordinary vibration if the device is muted, its
+level is unavailable or the stream stalls. F10 reports the current status. Bluetooth
+uses GameController feedback. [Sony's compatibility notes](https://www.playstation.com/en-us/support/hardware/pair-dualsense-controller-bluetooth/)
+do not list native Mac support for the full haptic feature. A supported endpoint and
+rendered samples do not prove that the actuators moved.
+
+**Wired comparison with the game closed.** Run
+`tools/metal/bridge/test-dualsense-usb.sh` for offline checks or add `--inspect`
+to read the USB endpoint, gamepad and available output controls. With just one
+DualSense wired and Bluetooth disconnected, `--compare` sends short left and
+right cues. The comparison makes two nonexclusive HID output requests
+with the emulated rumble flags clear, as described in
+[SDL's PS5 driver](https://github.com/libsdl-org/SDL/blob/main/src/joystick/hidapi/SDL_hidapi_ps5.c)
+and [Vodka's mode change](https://github.com/skuza-oss/vodka/pull/1002).
+The test leaves the system output, volume, microphone, triggers and lights alone.
+
+| Cue | What to compare |
+|---|---|
+| A | USB alone before this process starts GameController feedback |
+| B | Same USB cue after the first mode request |
+| C | Ordinary Apple grip vibration on both sides |
+| D | USB with the Apple player stopped and engine open |
+| E | USB after requesting engine shutdown |
+| F | USB after another mode request |
+
+Record which letters you felt. If B or F restores a missing cue, investigate
+mode selection. If D fails but E works, investigate engine lifetime. C alone
+does not prove the USB output is usable. A successful write only means the OS
+accepted the report. Use **Trace only** for comparisons with ordinary vibration.
+
+#### USB recovery
+
+The standard bridge now includes wired recovery. The older `--usb-audio-trial`
+build flag remains compatible. When USB playback opens, the bridge requests
+audio mode from one matching wired pad. It repeats that request after trigger
+changes, including release. It waits 50 ms for paired changes to
+settle and limits that wait to 125 ms during continuous updates. Unchanged
+trigger settings do not cause new reports.
+
+USB playback reserves the grips for 250 ms at startup and after each buffer
+consumed from the game, including quiet passages. Empty callbacks cannot
+extend the reservation. A stalled stream, missing device, or failed or
+timed-out request allows Apple vibration again. Switch to Trace and back to
+USB to retry. Check the first effect after a quiet interval and after applying
+and releasing each trigger. Return to Trace for conventional vibration and
+check a Bluetooth reconnect separately.
+A successful HID request does not tell us which pulses a player felt.
+
+#### Temporary USB volume
+
+The Advanced option **Temporary USB volume** (`WINMAC_DUALSENSE_USB_VOLUME=1`) is
+off by default. The permission is saved like other launcher choices. The
+helper attempts restoration when playback ends. Choose it before launch and keep the
+controller wired with the headphone jack empty. Lower USB strength in F10 for gentler vibration.
+
+USB discovery, stream setup and speaker routing run on a serial device queue separate
+from the 120 Hz input timer. A route change silences buffered audio immediately and
+discards replies from the old route. The bridge checks the output level every half second while open. A level
+at or below −90 dB, a mute flag or an unreadable level prevents USB playback.
+Ordinary vibration remains available. With permission, only the low-level case
+can start the helper beside the bridge. It checks the device UID, USB format,
+headphone jack and both macOS default outputs before raising the pad to −12 dB.
+It never clears a mute flag or writes the Mac’s default output. A manual volume
+change takes priority. Switch to Trace and back to retry after correcting a problem.
+
+The helper restores the saved level when USB playback ends, focus is lost or
+the game exits. A pipe closes even if the process crashes. If the pad disappears,
+the helper waits up to 90 seconds for the same UID. It checks that the wired
+pad is still present and reads back the level on a live audio device after
+250 ms. On reconnect, ordinary rumble remains available while the previous
+helper finishes. The new helper allows up to two seconds for the wired gamepad
+and its audio output to become available. It matches the same controller by UID
+even if macOS assigns a different device number. If the first volume or UID
+read fails, the bridge checks again before deciding whether to adjust it.
+An interrupted helper, a long disconnect or switching the controller to a default
+output can leave the temporary level in place. Before raising it the helper saves the
+original dB value in a private file in `.winmac-dualsense` under the Wine prefix
+(Application Support outside Wine). The filename uses a SHA-256 digest of the audio UID.
+If it cannot safely save and lock the record, it skips the adjustment.
+
+On the next opted-in selection with the same UID and prefix, an isolated output and a
+clear jack, the helper restores an outstanding −12 dB adjustment before starting another.
+A different manual level wins. A manual selection of exactly −12 dB looks like the
+temporary level. Recovery cannot run while the option is off, with a different UID or
+prefix, or when macOS reports the pad as a default output. Verify the level if in doubt.
+The helper is an optional build. No system service or driver is installed.
+
+#### Wired controller speaker trial
+
+This is opt-in on Series 1.0.2.1. Setup and the launcher updater build the separate
+speaker bridge alongside the standard bridge. For a manual developer build, run
+
+```sh
+sh tools/macos/metal-bridge.sh target/metal-speaker-trial /opt/homebrew/bin/x86_64-w64-mingw32-gcc --speaker-trial
+bash "Build Launcher.command"
+```
+
+In the DualSense dialog, choosing **Controller speaker → On** enables **USB audio observer** and
+**USB speaker trial** for the next launch. The launcher selects the trial bridge.
+When FSR 4 is selected, its bridge also supports the wired speaker. If that bridge
+is missing or outdated, the trial bridge keeps speaker support with MetalFX temporal.
+The F10 speaker switch can mute or resume sound without changing the upscaler.
+This leaves the hardware volume permission and any explicit trace or mute settings alone.
+From the shell set
+`BRIDGE_DIR=metal-speaker-trial`, `WINMAC_DUALSENSE_SPEAKER=1` and the existing
+native input, feedback and audio observer switches. With one USB DualSense,
+set **USB haptics** to USB and **USB strength** above zero. In F10 switch
+**Controller speaker** on and start with **Speaker volume** 3. A saved F10
+choice wins over its launcher default. The speaker shares the [USB output level](#temporary-usb-volume) with the grips.
+
+The Series 1.0.2.1 trial can mirror voices that the title directs to its
+controller output (selector 6). It adds a mono send after the normal output
+is built. Ordinary dialogue, music and effects are never selected by name or
+taken from the main mix. A call, navigation prompt or minigame cue is only
+eligible if it uses this route. Specific scenes still need listening tests.
+
+With the wired speaker enabled, **Police scanner** defaults to **Dispatch**.
+It follows the game's front-end scanner audio as soon as the game sends it.
+There is no need to change a setting after unlocking the scanner. An explicit
+**Off** stays off and leaves other controller sounds alone. Older settings saved
+as `on` select Dispatch. **Environmental radio** copies the positional group.
+**Automatic** gives dispatch priority and resumes environmental audio after
+80 ms without a dispatch signal. Normal game output stays audible.
+When the wired speaker is ready, select **Test speaker** and press Cross or
+Enter for two rising notes. The notes briefly replace the controller copy.
+This action is never saved. An absent or ambiguous USB pad,
+missing jack status, headphones in the pad, or an unavailable bridge disables
+the copy. Switching away, disconnecting, or turning the copy off clears its
+queues. All original game sends remain intact, including when there is no
+room for another send or when the controller disconnects.
+
+The F10 volume curve keeps level 3 at its original chime amplitude. Level 5
+is 7.1 dB above 3. Level 10 is 7.6 dB above the previous maximum for the
+same chime. For radio audio, a peak follower raises quieter passages by up
+to 4.1 dB and releases over 120 ms. The test notes bypass this compression.
+Both paths use a soft limiter above 40% of digital full scale, with a 50%
+ceiling. The speaker's hardware setting and the two grip channels are unchanged.
+
+With `WINMAC_DUALSENSE_TRACE=1`, compare an idle interval with separate
+phone dialing, connected speech, a GPS turn, and a dispatch. The log records
+selector 6 visits, successful extra sends, and separate block counts and
+peaks for the controller group and each scanner source. A nonzero visit
+count by itself does not confirm that a voice reached the speaker. Speaker
+status includes the mode and volume, even when only the level changes.
+Playback summaries include input and output peak and RMS, digital gain,
+limited, dropped, stale and invalid sample counts, and chime frames and
+completion. A chime request can be accepted before any samples play.
+These counters measure digital output. Only listening confirms audibility.
+No audio recording is saved.
+
+Run `sh tools/metal/bridge/test-dualsense-speaker.sh` for offline checks on
+both architectures. `target/test-dualsense-speaker --inspect-jack` reads
+jack status only. The optional standalone `--speaker-test` needs a single
+foreground wired pad set to −12 dB with no headphones. A plays two notes,
+B adds grip pulses, C adds the vehicle stops. The program releases the stops
+and selects the jack on exit. With the same setup, `--volume-test` plays
+two rounds of identical notes at three different F10 levels with no vibration.
+Neither test sets the device volume. Keep the cable connected. The scripted
+Wine test uses synthetic samples only.
+
+#### DualSense diagnostics
+
+`WINMAC_DUALSENSE_TRACE=1` writes one summary per active second and flushes it on focus loss,
+disconnect or shutdown. All lists use GameInput order (low, high, L2, R2). `calls` counts accepted
+requests and `nonzero` counts those above zero for each motor. `replaced` counts writes superseded
+before the next controller tick. A replacement can be an identical value or a deliberate stop.
+`short_pulses` counts quiet poll intervals with a recent nonzero grip pair in between, even
+when preservation is off. `preserve=1` indicates that the option is enabled. To compare the
+two modes, the synthetic test moves a 4 ms pulse through 100 equally spaced start times.
+At a simulated 120 Hz the mock player starts 48 times by default and 100 with preservation.
+`request_peak` and `output_peak` use a 0–65535 scale. Output grip values describe the low and high
+levels passed to the player before the strength curve. Trigger values include the vibration setting.
+In combined mode the two grip numbers describe the inputs to the same player.
+For a normalized grip level `x`, boost gives `x * (1 + k * (1 - x)^2)` before grip strength scaling.
+Off, light, medium and high use `k` of 0, 0.5, 1 and 2. At full grip strength, medium raises a 10%
+request to 18.1%. The synthetic tests check all 65,536 levels for each curve and changes to held effects.
+Peaks can cross a second boundary while a player starts. These are software measurements.
+Check the physical vibration separately. The brake option also logs changes to the L2 effect
+kind and the strengths of unrecognized ten-zone curves. The trace omits button presses and
+stick and trigger positions.
+
+#### PlayStation button pictures
+
+`WINMAC_PROMPTS=playstation` redraws the button icons in memory for Series 1.0.2.1 only.
+It works separately from controller routing, including with a controller read by Wine.
+`WINMAC_PROMPTS=auto` uses native PlayStation symbols, keyboard and mouse key caps or
+the original Xbox symbols according to deliberate input before the one-pad merge.
+Small stick drift and held buttons do not change devices. The settings diagram is unchanged.
+Native DualSense input on Metal defaults to **Follow input** when game controllers are enabled.
+An explicit choice takes priority. Xbox layout and other builds keep their original pictures.
+Check for `PlayStation symbols enabled` during a load-only run and compare the pause menu
+and HUD in play. No controller, icon movie or game file is distributed with the code.
+
+The icon renderer, format readers and loader helpers are from
+[prex-xo's WinMac port](https://github.com/sahib453/WinMac/pull/21) of
+[LarpCity](https://github.com/larpcity/larp) (GPL-3.0-or-later, commit `a16f0bf` of the WinMac port).
+Automatic prompts follow the active input and use the PC key bindings.
+
+#### Wine controllers
 
 Connect the pad to macOS before play. **Controls → View and edit… → Controller** maps each physical button to a game button across all pads. For example, `pad_a = B` and `pad_b = A` swap Cross and Circle on DualSense. Analog triggers and stick axes keep their original functions. The launcher combines pads with keyboard and mouse by default. Set `WINMAC_ONE_PAD=0` for separate slots, or `WINMAC_HOST_PADS=0` for keyboard and mouse only.
 

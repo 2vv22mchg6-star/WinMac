@@ -17,7 +17,32 @@ set -e
 out="$1"
 cc="$2"
 [ -n "$out" ] && [ -n "$cc" ] || { echo "usage: $0 OUTPUT_DIR WINDOWS_CC" >&2; exit 2; }
+bridge="$(dirname "$0")/../metal/bridge"
+controller="$bridge/dualsense.m"
+usb_flags="-DWM_USB_AUDIO_TRIAL -framework IOKit"
+if [ "${3:-}" = --speaker-trial ]; then
+    [ "$out" = target/metal-speaker-trial ] || exit 2
+    usb_flags="-DWM_USB_AUDIO_TRIAL -DWM_USB_SPEAKER -framework IOKit"
+fi
+if [ "${3:-}" = --usb-audio-trial ]; then
+    [ "$out" = target/metal-usb-mode-trial ] || exit 2
+    usb_flags="-DWM_USB_AUDIO_TRIAL -framework IOKit"
+fi
+# Never build the scripted pad into a playable bridge.
+if [ "${3:-}" = --test-dualsense ]; then
+    [ "$out" = target/metal-dualsense-test ] || exit 2
+    controller="$bridge/test-dualsense-wine.m"
+fi
 mkdir -p "$out/x86_64-unix" "$out/x86_64-windows"
+# The opt-in volume guard is a separate program. Never leave an old guard
+# beside a new bridge if this SDK cannot build it.
+guard="$out/x86_64-unix/dualsense-volume"
+if ! /usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -O2 -fobjc-arc -Wall -Wno-unused-function \
+    "$bridge/dualsense-volume.m" -framework Foundation -framework CoreAudio -framework QuartzCore \
+    -framework IOKit -o "$guard"; then
+    rm -f "$guard"
+    echo "Temporary DualSense volume is unavailable for $out. Continuing without it." >&2
+fi
 so="$out/x86_64-unix/winmac_metal.so"
 dll="$out/x86_64-windows/winmac_metal.dll"
 
@@ -25,6 +50,9 @@ dll="$out/x86_64-windows/winmac_metal.dll"
 # does not require that SDK, a model or the C++ runtime.
 set -- -mmacosx-version-min=15.0
 if [ "${WINMAC_BUILD_FSR4:-0}" = 1 ]; then
+    # The optional FSR bridge replaces the whole Metal library. Include
+    # the same opt-in speaker path so changing upscalers keeps wired audio.
+    usb_flags="$usb_flags -DWM_USB_SPEAKER"
     fsr_src="$(cd "$(dirname "$0")" && pwd)/fsr4"
     fsr_dir="$out/fsr4"
     mkdir -p "$fsr_dir"
@@ -56,6 +84,7 @@ PROBE
     -iquote "$(dirname "$0")/../metal/frame-replay" \
     -iquote "$(dirname "$0")/../metal/bridge" \
     -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.so -o "$so" \
+    -I"$bridge" "$controller" $usb_flags -framework CoreAudio -framework GameController -framework CoreHaptics \
     -I"$(dirname "$0")/../.." -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit <<'OBJC'
 // The unix side of WinMac's Metal backend. Wine calls these entries from
 // winmac.exe through ntdll's __wine_unix_call with one argument pointer, on
@@ -68,6 +97,7 @@ PROBE
 // space, so the PE side's memory (command streams, argument bytes, uploads)
 // is read here in place.
 #import <AppKit/AppKit.h>
+#include "dualsense.h"
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
 #ifdef WINMAC_HAVE_FSR4
@@ -103,7 +133,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 32
+#define ABI 33
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -8999,6 +9029,7 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     structure,
     poll_mouse,
     flush_archive,
+    wm_dualsense_call,
 };
 OBJC
 codesign -s - -f "$so" 2>/dev/null

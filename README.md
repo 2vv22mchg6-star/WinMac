@@ -294,6 +294,10 @@ For the controls from before PR #21, select **Controls → Control layout → Xb
 
 Pair a DualSense, DualShock 4, Xbox or other SDL-compatible pad with macOS. Select **Controls → Button prompts** for PlayStation, Xbox or Nintendo icons. See [Game controllers](docs/macos.md#game-controllers) for setup and troubleshooting.
 
+On Metal, open **Controls** and choose **Configure…** next to **DualSense** under **Control layout**
+for [native DualSense input and feedback](docs/dualsense.md) over USB or Bluetooth.
+The experimental controller speaker and audio-based grip effects require USB.
+
 ---
 
 ## Repository layout

@@ -7,7 +7,7 @@ struct WinMacApp: App {
     var body: some Scene {
         Window("WinMac", id: "main") {
             Launcher(s: session, updater: updater)
-                .onAppear { updater.check() }
+                .onAppear { if !session.profile.isolated { updater.check() } }
                 .frame(minWidth: 870, minHeight: 640)
                 .preferredColorScheme(.dark).tint(mint)
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in session.cleanUp() }
@@ -71,7 +71,7 @@ struct Launcher: View {
                             Image(systemName: item.icon).frame(width: 22)
                             Text(item.rawValue)
                             Spacer()
-                        }.padding(12).contentShape(Rectangle())
+                        }.padding(.horizontal, 12).padding(.vertical, 9).contentShape(Rectangle())
                             .background(item == page ? mint.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 10))
                     }.buttonStyle(.plain).foregroundStyle(item == page ? mint : .white.opacity(0.78))
                 }
@@ -113,6 +113,7 @@ struct Launcher: View {
             VStack(spacing: 0) {
                 HStack {
                     Text(page.rawValue).font(.system(size: 28, weight: .bold))
+                    if s.profile.isolated { Label("Separate profile", systemImage: "person.crop.circle").foregroundStyle(mint) }
                     Spacer()
                     if page == .play {
                         Text("\(ProcessInfo.processInfo.physicalMemory >> 30) GB   /   macOS \(ProcessInfo.processInfo.operatingSystemVersion.majorVersion)")
@@ -133,7 +134,7 @@ struct Launcher: View {
                             Button("Later") { updater.available = nil }
                             Button("Update & Restart") { updater.install() }
                                 .buttonStyle(.borderedProminent)
-                                .disabled(s.running || updater.checking)
+                                .disabled(s.profile.isolated || s.running || updater.checking)
                                 .help("Finish setup or stop the game before updating.")
                         }
                     }.padding(12).background(mint.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
@@ -188,10 +189,8 @@ struct Launcher: View {
         } message: { Text(s.error ?? "") }
         .alert("Reset all launch options?", isPresented: $reset) {
             Button("Cancel", role: .cancel) {}
-            Button("Reset", role: .destructive) {
-                s.settings = Settings(exe: s.settings.exe, folder: s.settings.folder, profile: s.settings.profile)
-            }
-        } message: { Text("Your game and profile paths will stay saved. Changes apply on the next start.") }
+            Button("Reset", role: .destructive) { s.settings = s.profile.reset(s.settings) }
+        } message: { Text("Restore launch defaults on the next start. Paths and saved F10 choices stay unchanged.") }
     }
 
     func heading(_ text: String) -> some View {
@@ -221,7 +220,8 @@ struct Launcher: View {
                     )) {
                         let fsr = opt.id != upscaler.id || s.fsrInstalled
                         let grid = opt.id != upscaler.id || s.fsrReducedGrid
-                        Text(opt.id == upscaler.id ? s.settings.upscalerDefault(fsrInstalled: fsr) : opt.defaultLabel).tag(nil as String?)
+                        let label = opt.id == "WINMAC_PROMPTS" ? s.settings.padDefault(opt) : opt.defaultLabel
+                        Text(opt.id == upscaler.id ? s.settings.upscalerDefault(fsrInstalled: fsr) : label).tag(nil as String?)
                         ForEach(opt.id == upscaler.id ? s.settings.upscalerChoices : opt.choices, id: \.0) { value, label in
                             Text(s.settings.upscalerLabel(value, label, fsrInstalled: fsr, reducedGrid: grid)).tag(Optional(value))
                                 .disabled((opt.id == "WINMAC_OUTPUT" && !s.settings.supportsOutput(value))
@@ -230,6 +230,10 @@ struct Launcher: View {
                         }
                     }.labelsHidden().frame(width: 175).disabled(!active.contains(opt.id))
                 }.help(opt.id)
+                if opt.id == "WINMAC_KEYMAP" {
+                    Divider()
+                    DualSenseControls(settings: $s.settings, seed: s.profile.seed)
+                }
             }
         }
     }
@@ -319,21 +323,25 @@ struct Launcher: View {
                 Text(s.output.isEmpty ? "Waiting for output…" : String(s.output.suffix(1600)))
                     .font(.system(.caption, design: .monospaced)).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
             }
-            heading("Next launch from the WinMac folder")
-            Panel {
-                Text(s.settings.command).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
-                Button(copied ? "Copied" : "Copy command") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(s.settings.command, forType: .string)
-                    copied = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copied = false }
-                }.disabled(s.settings.exe.isEmpty)
+            if s.profile.isolated {
+                Panel { Text("Separate launch profile. Use Play here to keep the wrapper’s Wine environment and permissions.") }
+            } else {
+                heading("Next launch from the WinMac folder")
+                Panel {
+                    Text(s.settings.command).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+                    Button(copied ? "Copied" : "Copy command") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(s.settings.command, forType: .string)
+                        copied = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { copied = false }
+                    }.disabled(s.settings.exe.isEmpty)
+                }
             }
         }
     }
 
     var advanced: some View {
-        let managed = Set(allOptions.map(\.id) + ["WINMAC_GAME_DIR", "WINMAC_TITLE_PROFILE", "WINMAC_GPU", "WINMAC_GAME_EXE"])
+        let managed = PadOptions.keys.union(allOptions.map(\.id) + ["WINMAC_GAME_DIR", "WINMAC_TITLE_PROFILE", "WINMAC_GPU", "WINMAC_GAME_EXE"])
         let known = Set(Self.switches).union(s.settings.extra.keys).subtracting(managed)
         let filtered = known.filter { search.isEmpty || $0.localizedCaseInsensitiveContains(search) }.sorted()
         let custom = search.uppercased()

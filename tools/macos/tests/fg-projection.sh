@@ -58,6 +58,7 @@ int main(void)
 }
 TEST
 } | /usr/bin/clang -mmacosx-version-min=15.0 -fobjc-arc -iquote tools/metal/frame-replay -iquote tools/metal/bridge -x objective-c - \
+    tools/metal/bridge/dualsense.m -framework CoreAudio -framework GameController -framework CoreHaptics \
     -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit -o "$tmp/test"
 "$tmp/test"
 echo "Frame projection pass checks passed"

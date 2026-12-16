@@ -117,3 +117,34 @@ for rays in 0 compute 1 hybrid; do
     check 1/1/0/1 RAYS="$rays" WINMAC_METALFX_FG_PRESERVE=0
 done
 echo 'Lighting, render scale and frame generation defaults and overrides passed'
+
+# Use stand-ins for bridge discovery. The stub never loads them.
+cat >"$dir/winmac.sh" <<'STUB'
+#!/bin/sh
+bridge=${WINEDLLPATH%%:*}
+echo "${bridge##*/}/$WINMAC_FIDELITYFX_METALFX"
+STUB
+fsr="$fixture/target/metal-fsr4"
+check metal-speaker-trial/temporal BRIDGE_DIR=metal-speaker-trial WINMAC_DUALSENSE_SPEAKER=1
+check metal-speaker-trial/temporal HOME="$fixture" BRIDGE_DIR=metal-speaker-trial WINMAC_DUALSENSE_SPEAKER=1 WINMAC_FSR4=412
+mkdir -p "$fsr/x86_64-unix" "$fsr/x86_64-windows"
+echo stub >"$fsr/x86_64-unix/winmac_metal.so"
+echo stub >"$fsr/x86_64-windows/winmac_metal.dll"
+check metal-fsr4/temporal HOME="$fixture" WINMAC_FSR4=412
+check metal-fsr4/temporal HOME="$fixture" WINMAC_FSR4=412 BRIDGE_DIR=metal-speaker-trial WINMAC_DUALSENSE_SPEAKER=1
+check custom/temporal HOME="$fixture" WINMAC_FSR4=412 BRIDGE_DIR=custom WINMAC_DUALSENSE_SPEAKER=1
+check metal-speaker-trial/temporal HOME="$fixture" WINMAC_FSR4=412 BRIDGE_DIR=metal-speaker-trial \
+    WINMAC_DUALSENSE_SPEAKER=1 WINMAC_METAL_DLL=custom
+mkdir -p "$fixture/tools/metal/bridge"
+touch -t 200001010000 "$fsr/x86_64-unix/winmac_metal.so"
+touch "$fixture/tools/metal/bridge/test-dualsense.m"
+check metal-fsr4/temporal HOME="$fixture" WINMAC_FSR4=412
+for input in dualsense.m dualsense-usb.h; do
+    touch "$fixture/tools/metal/bridge/$input"
+    check metal/temporal HOME="$fixture" WINMAC_FSR4=412
+    rm "$fixture/tools/metal/bridge/$input"
+done
+touch -t 200001010000 "$fsr/x86_64-windows/winmac_metal.dll"
+touch "$dir/metal-bridge.sh"
+check metal-speaker-trial/temporal HOME="$fixture" WINMAC_FSR4=412 BRIDGE_DIR=metal-speaker-trial WINMAC_DUALSENSE_SPEAKER=1
+echo 'DualSense speaker bridge selection and FSR fallback passed'

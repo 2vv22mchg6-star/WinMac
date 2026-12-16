@@ -2,7 +2,7 @@
 
 How to set WinMac up for your Mac before the first start, and what to change while you play. Every setting has a working default; this page says what each one trades.
 
-Three places hold settings, and the higher one wins:
+For general settings, the higher source wins. [DualSense launch defaults](#dualsense-launch-defaults) have separate live overrides.
 
 1. **Environment variables** you put in front of a launcher (`WINMAC_*`, `RAYS`). They win over everything.
 2. **The F10 menu** and its file, **`settings.ini`**, beside your saves.
@@ -62,6 +62,56 @@ to the window. When frame generation is on and makes no frame, the log says why 
 | Option | Values | Notes |
 |---|---|---|
 | Mouse look speed | 0.5x to 3x | Camera speed for the mouse and trackpad |
+
+### DualSense page
+
+See [USB and Bluetooth support](dualsense.md) before enabling wired playback or the speaker trial.
+
+This page appears with a connected native DualSense and feedback enabled. Xbox and other Wine controllers
+keep their existing controls. Press **F10** or click the touchpad and Options together. Use **L1/R1** to
+change pages, **Cross** to edit, the D-pad to choose, and **Cross** again to apply. **Circle** cancels
+an edit. Disconnecting the pad hides the page and cancels any unfinished change.
+After closing the panel with a native DualSense, release any held button, stick or trigger
+before using that control again. Other controls work immediately. Wine input retains the
+usual wait for all keys and pads to return to rest. Sticks and triggers within 25% of
+neutral count as released.
+The menu drops queued button taps, trigger peaks and steering left over from before it opened.
+The first gameplay poll also discards the menu's buffered neutral input.
+
+| Option | Choices | What changes |
+|---|---|---|
+| Grip vibration | off, 1 through 10 | Overall grip strength. 10 keeps the original level. |
+| Soft vibration boost | off, light, medium, high | Raises quiet effects while keeping silence and full impacts unchanged. |
+| Short grip pulses | off, on | Keeps brief vibrations that finish between polls. |
+| Grip routing | combined, split | Split sends low tones to the left and high tones to the right when the pad supports both. |
+| Trigger vibration | off, 1 through 10 | Vibration on L2 and R2 independently of the grips. |
+| Vehicle resistance | off, 10% through 40% in steps of 5% | Strength of active vehicle stops at about 70% travel. The [vehicle observers](macos.md#optional-vehicle-resistance-on-r2) must be enabled at launch. |
+| Adaptive resistance | off, 1 through 10 | Strength of game resistance effects outside vehicles. Defaults to 5 with the effects observer enabled. |
+| Light bar | system, game, custom, off, blue, red, amber, white | Game follows the title. System restores the previous color. Custom uses the launch RGB value. |
+| USB haptics | off, trace, USB | Trace measures the stereo haptics mix without playback. USB sends it to a compatible wired controller. Requires the audio observer. |
+| USB strength | off, 1 through 10 | Linear gain for USB haptics. Defaults to 10. Off closes the shared USB output. |
+| Controller speaker | off, on | Copy supported controller sounds to the wired speaker. Off mutes both the title and scanner copies. |
+| Police scanner | off, Dispatch, Environmental radio, Automatic | Dispatch follows the game's scanner audio by default. Off mutes only the scanner. Environmental radio plays nearby chatter instead. Automatic adds nearby chatter when dispatch is quiet. |
+| Test speaker | Cross or Enter | Play two notes on a ready wired speaker at the selected volume. Works with Police scanner off. Requires Controller speaker on and USB playback. |
+| Speaker volume | off, 1 through 10 | Software gain for the speaker copy and test notes. Start at 3. Quiet radio gets a gentle boost. Peaks are limited to 50% of full scale. |
+| Touchpad | click, map, swipes, both | One-finger map drag, two-finger map zoom and optional gameplay D-pad swipes. Physical click always sends View. |
+
+Each choice is saved under `[dualsense]`. Select `default` to restore the value shown in parentheses.
+The optional [controller observers](macos.md#experimental-controller-observers) are set up at launch.
+With them installed, changes apply in play, including switching USB haptics between trace and playback.
+The two routing and pulse defaults come from `WINMAC_DUALSENSE_SPLIT` and `WINMAC_DUALSENSE_PULSES`.
+Grip and trigger vibration default to 10, boost to off and vehicle resistance to 20%.
+Turning resistance off lets trigger vibration through even during an active vehicle effect.
+
+Highlight **USB haptics** or **USB strength** to see the current output status below the list.
+A muted or unreadable controller output falls back to ordinary grip vibration.
+The output level is checked again during playback. An open output can still be silent.
+“Sending” means that Core Audio received nonzero samples for the actuator channels.
+It cannot tell you whether the motors moved.
+
+With automatic prompts, scripted startup keys do not switch the active device.
+The PC layout uses its actual button bindings. With mouse input disabled the camera
+directions show I/J/K/L and the stick click shows Z. Unbound triggers keep their pad icons.
 
 ---
 
@@ -218,7 +268,38 @@ The run checks that each place holds those instructions and compares every byte 
 | `WINMAC_MOUSE_SENS`, `WINMAC_MOUSE_DEADZONE` | | Mouse look speed and dead zone |
 | `WINMAC_STEER_RAMP` | on | A / D steering ramps to full lock in about 110 ms; `0` is instant |
 | `WINMAC_STICK_DEADZONE` | `0.15` | A pad's stick dead zone |
-| `WINMAC_PAD_RUMBLE` | `0` | `1` turns pad rumble on |
+| `WINMAC_PAD_RUMBLE` | `0` | `1` turns XInput rumble on |
+| `WINMAC_PROMPTS` | `auto` with native DualSense input on Metal unless using Xbox layout | `playstation` for fixed symbols or `auto` for live keyboard, PlayStation and Xbox prompts on build 1.0.2.1. Legacy `switch` selects Nintendo and `0` follows the keyboard fallback. Use `xbox` for original icons |
+| `WINMAC_DUALSENSE` | `0` | `1` reads one DualSense via Apple GameController while present (native Metal only) |
+| `WINMAC_DUALSENSE_FEEDBACK` | `1` | With native DualSense, `0` disables grip vibration and all trigger effects |
+| `WINMAC_DUALSENSE_SPLIT` | `0` | Send low-frequency rumble to the left grip and high-frequency rumble to the right when both are available |
+| `WINMAC_DUALSENSE_PULSES` | `0` | Preserve short grip vibrations between polls and during player startup. See [DualSense diagnostics](macos.md#dualsense-diagnostics) |
+| `WINMAC_DUALSENSE_NOTCH` | `0` | `1` enables [experimental vehicle resistance on R2](macos.md#optional-vehicle-resistance-on-r2) with native DualSense feedback on Series 1.0.2.1 |
+| `WINMAC_DUALSENSE_SPEED_LIMITER` | `0` | With the notch enabled, `1` permits the [adaptive speed limiter](macos.md#optional-adaptive-speed-limiter) and its F10 switch. Changes driving controls. |
+| `WINMAC_DUALSENSE_BRAKE` | `0` | With `WINMAC_DUALSENSE_NOTCH=1`, `1` enables the same stop on L2 for the [known heavy-brake effect](macos.md#optional-brake-resistance-on-l2) |
+| `WINMAC_DUALSENSE_EFFECTS` | `0` | With the notch observer, enable game light and both triggers. With brake support, also recognize the second brake pattern. |
+| `WINMAC_DUALSENSE_EARLY_BRAKE` | `0` | With notch, brake and effects enabled, [prepare L2 during the transition from throttle to braking](macos.md#optional-brake-resistance-on-l2). Experimental. |
+| `WINMAC_DUALSENSE_BRAKE_RETRY` | `1` with early braking | Allows repeated short L2 pulls, a longer coast after sustained throttle and a second pair of brake curves. Set `0` for the original timing. Has no effect without early braking. [Check reverse transitions](macos.md#optional-brake-resistance-on-l2). |
+| `WINMAC_DUALSENSE_USB_VOLUME` | `0` | `1` allows [temporary volume adjustment](macos.md#temporary-usb-volume) on a single compatible wired controller. |
+| `WINMAC_DUALSENSE_USB_DETAIL` | `2` | `0` leaves samples unchanged. `1` (Standard) lifts quiet USB effects by up to 2.5×. `2` (Strong) raises this to 6× and rejoins Standard at 25% peak. Both grips share a peak follower with immediate attack and 40 ms decay. USB strength applies afterward. Ordinary rumble and triggers are independent. |
+| `WINMAC_DUALSENSE_AUDIO` | `0` | Install the PadHaptics observer and default to USB playback. Muted or unavailable output falls back to ordinary vibration. |
+| `WINMAC_DUALSENSE_MAP` | `0` | Enable the map camera callback and default to map gestures. |
+| `WINMAC_DUALSENSE_TRACE` | `0` | Log per-second request counts and peak motor levels during feedback. See [DualSense diagnostics](macos.md#dualsense-diagnostics) |
+| `WINMAC_DUALSENSE_LIGHT` | unset | With native DualSense, an optional six-digit RGB color, e.g. `2864ff` |
+| `WINMAC_DUALSENSE_SWIPES` | `0` | With native DualSense, `1` sends D-pad presses for directional swipes |
+| `WINMAC_DUALSENSE_GRIP` | `10` | Grip strength from 0 to 10 |
+| `WINMAC_DUALSENSE_TRIGGER` | `10` | Trigger vibration from 0 to 10 |
+| `WINMAC_DUALSENSE_BOOST` | `0` | Soft grip boost, 0 off, 1 light, 2 medium, 3 high |
+| `WINMAC_DUALSENSE_RESISTANCE` | `20` | Vehicle stop strength, 0 off or 10 through 40 in steps of 5 percent |
+| `WINMAC_DUALSENSE_ADAPTIVE` | `5` with effects, otherwise `0` | Outside-vehicle resistance from 0 to 10 |
+| `WINMAC_DUALSENSE_LIGHT_MODE` | see below | 0 system, 1 game, 2 custom RGB, 3 off, 4 blue, 5 red, 6 amber, 7 white |
+| `WINMAC_DUALSENSE_TOUCHPAD` | see below | 0 click, 1 map, 2 D-pad swipes, 3 both. Click always works. |
+| `WINMAC_DUALSENSE_AUDIO_MODE` | `2` with audio | 0 off, 1 trace, 2 USB playback. Requires the audio observer. Invalid values select trace only. |
+| `WINMAC_DUALSENSE_GAIN` | `10` | USB strength from 0 to 10 |
+| `WINMAC_DUALSENSE_SPEAKER` | `0` | Enable the [wired trial](macos.md#wired-controller-speaker-trial) and its F10 controls. Trace reports controller sends and separate levels for the controller mix and scanner. |
+| `WINMAC_DUALSENSE_CONTROLLER_SPEAKER` | `1` in the trial | Master switch for the wired speaker copy and test notes. |
+| `WINMAC_DUALSENSE_SCANNER` | `1` in the trial | 0 disables only the scanner, 1 selects dispatch, 2 selects environmental radio and 3 selects automatic switching. |
+| `WINMAC_DUALSENSE_SPEAKER_LEVEL` | `3` | Speaker copy gain from 0 to 10. Independent of haptic enhancement. |
 
 Left click is the right trigger and right click the left trigger, each a full press.
 
@@ -349,6 +430,36 @@ In WinMac.app, choose **Graphics → Prepare recent pipelines** for the same one
 
 ---
 
+### DualSense launch defaults
+
+In WinMac.app, open **Controls**. Just below **Control layout**, choose **Configure…**
+next to **DualSense**. This works with PC, Xbox and Legacy layouts.
+**Basic** shows native input, grip vibration, driving triggers
+and the controller speaker. Selecting **Controller speaker → On** also enables the USB audio
+observer and wired speaker trial. Speaker volume appears when these options are enabled.
+An explicit **Trace only**, a zero USB strength or a saved F10 mute can still silence it.
+**Temporary USB volume** requires separate permission in Advanced.
+Expand **Advanced** in the dialog for braking, the speed limiter, prompts, touchpad, lights,
+USB setup, radio and diagnostics. Collapsing it leaves all choices in effect.
+The controller speaker requires USB. Over Bluetooth, navigation audio stays on the Mac.
+The dialog saves changes for the next start. Native input defaults to off. Enable it on Metal
+to use a connected DualSense. Wine input and its rumble switch stay separate.
+The status line reports GameController capabilities. Only the runtime verifies USB audio, the game
+build and the available observers. See [requirements and recovery](macos.md#native-dualsense-experimental-metal-only).
+
+* Explicit pickers override the launcher's inherited environment. Default inherits the variable,
+  then the script or runtime default. With the CLI, set the variables directly. Named switch sets
+  fill missing values. These controls require no changes to the title profile or `winmac.toml`.
+* Live DualSense choices in `settings.ini` override the corresponding launch defaults, including
+  CLI levels. Select **Default** on an F10 row to follow the launcher again. An F10 selection
+  cannot install a missing observer. The speed limiter requires launch permission even if saved on.
+* Touchpad defaults combine `MAP` and `SWIPES`. Light defaults to custom with a six-digit `LIGHT`
+  color, then game with `EFFECTS`, otherwise system. Numeric switches use decimal integers.
+  Invalid CLI levels fall back to defaults. Check the dialog for invalid saved values before launch.
+* **Reset DualSense** restores the dialog's launch settings, including button prompts and any old swipe override.
+  Existing Advanced entries for managed switches move to the dialog when loaded. The reset leaves
+  the selected control layout, saved F10 choices, Wine input and graphics alone.
+
 ## 7. `settings.ini`
 
 The F10 menu writes `settings.ini` beside the saves:
@@ -369,6 +480,19 @@ frame_counter = on
 
 [controls]
 mouse_speed = 1x
+
+[dualsense]
+dualsense_grip = 10
+dualsense_boost = light
+dualsense_pulses = on
+dualsense_split = combined
+dualsense_trigger = 10
+dualsense_resistance = 20%
+dualsense_adaptive = 5
+dualsense_light = game
+dualsense_audio = default
+dualsense_gain = 10
+dualsense_touchpad = map
 ```
 
 With the native Metal launcher, an explicit `WINMAC_METALFX_FG=0` or

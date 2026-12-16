@@ -3355,3 +3355,42 @@ fn every_compiled_replacement_is_read_wrapped_and_made_a_pipeline() {
     );
     assert_eq!(m.errors(), 0);
 }
+
+#[test]
+fn dualsense_reads_a_value_from_the_wine_bridge() {
+    let Some(m) = bridge("dualsense") else { return };
+    let mut poll = crate::dualsense::Sample::default();
+    poll.buttons = u64::MAX;
+    assert!(m.dualsense(&mut poll));
+    // With no controller the bridge still replaces the sentinel with zero.
+    assert_eq!(poll.buttons & !0x3fff, 0);
+    if poll.connection == 0 {
+        assert_eq!((poll.buttons, poll.triggers, poll.sticks), (0, [0.; 2], [0.; 4]));
+    }
+}
+
+#[test]
+fn dualsense_tuning_round_trips_without_a_motor_request() {
+    let Some(m) = bridge("dualsense tuning") else { return };
+    for (slot, value) in [10, 0, 0, 0, 10, 20, 0, 0, 0, 2, 0].into_iter().enumerate() {
+        let mut request = crate::dualsense::setting(slot, value);
+        assert!(m.dualsense(&mut request));
+        assert_eq!(request.op, 0, "unrecognized DualSense setting {slot}");
+    }
+    let mut invalid = crate::dualsense::setting(5, 101);
+    assert!(m.dualsense(&mut invalid));
+    assert_eq!(invalid.op, 6);
+}
+
+#[test]
+fn dualsense_vehicle_query_is_recognized_without_sending_feedback() {
+    let Some(m) = bridge("dualsense vehicle") else { return };
+    let mut query = crate::dualsense::foreground_query();
+    query.buttons = u64::MAX;
+    assert!(m.dualsense(&mut query));
+    // Even without a focused controller a bridge supporting op 3 clears the sentinel.
+    assert_eq!(query.buttons & !0x3fff, 0);
+    if query.connection == 0 {
+        assert_eq!((query.buttons, query.triggers), (0, [0.; 2]));
+    }
+}

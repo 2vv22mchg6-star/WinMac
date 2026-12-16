@@ -584,6 +584,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
     }
+    super::gameinput::stop_dualsense();
     let constrain = constrained().clone();
     let suspend = routines().clone();
     tracing::info!(

@@ -65,15 +65,38 @@ else
         paths+=("${entry##*/}")
     done
 fi
+# Back up any retired optional outputs with the rest of the update. On
+# rollback the old helper and speaker bridge must match the old sources.
+retire=()
+stage_bridge() {
+    local bridge=$1 arch helper="$1/x86_64-unix/dualsense-volume"
+    for arch in x86_64-unix x86_64-windows; do
+        mkdir -p "$backup/$bridge/$arch" "$bridge/$arch"
+    done
+    paths+=("$bridge/gpu-family" "$bridge/x86_64-unix/winmac_metal.so" "$bridge/x86_64-windows/winmac_metal.dll")
+    if [[ -x $stage/$helper ]]; then paths+=("$helper"); else retire+=("$helper"); fi
+}
 if [[ -d target/metal ]]; then
     [[ ! -L target && ! -L target/metal ]] || fail "Update the linked Metal bridge manually."
     mkdir "$stage/target"
-    (cd "$stage" && sh tools/macos/metal-bridge.sh target/metal "$(command -v x86_64-w64-mingw32-gcc)")
-    for arch in x86_64-unix x86_64-windows; do
-        [[ ! -L target/metal/$arch ]] || fail "Update the linked Metal bridge manually."
-        mkdir -p "$backup/target/metal/$arch" "target/metal/$arch"
+    for bridge in target/metal target/metal-speaker-trial; do
+        if [[ -L $bridge || -L $bridge/x86_64-unix || -L $bridge/x86_64-windows ]]; then
+            [[ $bridge != target/metal ]] || fail "Update the linked Metal bridge manually."
+            echo "Update the linked DualSense speaker bridge manually." >&2
+            continue
+        fi
+        flag=""
+        if [[ $bridge == target/metal-speaker-trial ]]; then flag=--speaker-trial; fi
+        if (cd "$stage" && sh tools/macos/metal-bridge.sh "$bridge" "$(command -v x86_64-w64-mingw32-gcc)" "$flag"); then
+            stage_bridge "$bridge"
+        elif [[ $bridge == target/metal ]]; then
+            fail "The Metal bridge failed to build."
+        else
+            echo "The optional DualSense speaker bridge failed to build. Run Setup to retry." >&2
+            retire+=("$bridge/gpu-family" "$bridge/x86_64-unix/dualsense-volume"
+                     "$bridge/x86_64-unix/winmac_metal.so" "$bridge/x86_64-windows/winmac_metal.dll")
+        fi
     done
-    paths+=(target/metal/x86_64-unix/winmac_metal.so target/metal/x86_64-windows/winmac_metal.dll)
 fi
 # The optional FSR 4 bridge, where it is installed: built again from the new sources against the same runtime
 # folder. If it cannot be built the update goes on, and the launcher offers to install FSR 4 again.
@@ -89,12 +112,18 @@ if [[ ! -L target && ! -L target/metal-fsr4 &&
     mkdir -p "$stage/target"
     if (cd "$stage" && WINMAC_FSR4_ROOT="$fsr" WINMAC_BUILD_FSR4=1 sh tools/macos/metal-bridge.sh target/metal-fsr4 \
             "$(command -v x86_64-w64-mingw32-gcc)") >/dev/null 2>&1; then
-        mkdir -p "$backup/target/metal-fsr4/x86_64-unix" "$backup/target/metal-fsr4/x86_64-windows" target/metal-fsr4/x86_64-unix
-        paths+=(target/metal-fsr4/x86_64-unix/winmac_metal.so target/metal-fsr4/x86_64-windows/winmac_metal.dll)
+        stage_bridge target/metal-fsr4
     else
         echo "The FSR 4 bridge was not rebuilt. Install FSR 4 again from System." >&2
     fi
 fi
+for path in ${retire[@]+"${retire[@]}"}; do
+    if [[ -e $path || -L $path ]]; then
+        mkdir -p "$backup/${path%/*}"
+        mv "$path" "$backup/$path"
+        moved+=("$path")
+    fi
+done
 for path in "${paths[@]}"; do
     if [[ -e $path || -L $path ]]; then
         mv "$path" "$backup/$path"

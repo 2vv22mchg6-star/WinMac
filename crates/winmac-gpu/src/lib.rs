@@ -112,6 +112,7 @@ mod hold;
 mod host;
 #[cfg(windows)]
 mod indirect;
+pub mod dualsense;
 pub mod list;
 #[cfg(all(windows, test))]
 mod list_bench;

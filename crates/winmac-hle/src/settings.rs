@@ -1,7 +1,7 @@
 //! The layer's settings: the settings file beside the saves and the menu
 //! over the game that changes it (F10, [`input`]). Every option is the
 //! layer's own ([`options`]): the native Metal backend's picture options
-//! and the mouse. None is a setting of the title's, which keeps its own.
+//! and input controls. None is a setting of the title's, which keeps its own.
 //! A change takes effect at once and is written to the file at once.
 
 mod file;
@@ -56,9 +56,15 @@ impl Opt {
     }
 
     fn text(&self, pick: Pick) -> String {
-        match pick {
-            Some(i) => self.def.choices[i].text.to_owned(),
-            None => match launcher_value(self.def) {
+        match (pick, self.def.target) {
+            (_, Target::TestSpeaker) => "Play chime".to_owned(),
+            (Some(i), _) => self.def.choices[i].text.to_owned(),
+            (None, Target::DualSense(control)) => {
+                let value = f64::from(control.launch_value());
+                let choice = self.def.choices.iter().find(|c| c.value == value).expect("launch choice");
+                format!("default ({})", choice.text)
+            }
+            _ => match launcher_value(self.def) {
                 Some(value) => format!("default ({value})"),
                 None => "default (launcher's)".to_owned(),
             },
@@ -72,6 +78,7 @@ fn launcher_value(def: &options::Setting) -> Option<String> {
     use options::Control as C;
     let env = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     let raw = match def.target {
+        Target::DualSense(_) | Target::TestSpeaker => return None,
         Target::Upscaler => env("WINMAC_FIDELITYFX_METALFX")?,
         Target::FrameGeneration => env("WINMAC_METALFX_FG")?,
         Target::FrameGenerationClean => env("WINMAC_METALFX_FG_CLEAN")?,
@@ -124,6 +131,10 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     if let Some(i) = s.choices.iter().position(|c| c.text.eq_ignore_ascii_case(value)) {
         return Some(Some(i));
     }
+    // Older profiles saved the single dispatch option as "on".
+    if s.key == "dualsense_scanner" && value.eq_ignore_ascii_case("on") {
+        return s.choices.iter().position(|c| c.value == 1.).map(Some);
+    }
     let n = value.parse::<f64>().ok()?;
     s.choices.iter().position(|c| (c.value - n).abs() < 1e-4).map(Some)
 }
@@ -161,18 +172,25 @@ fn ours(target: Target, value: Option<f64>) {
     use winmac_gpu::live::{self, Live};
     let number = value.map(|v| v as u32);
     match target {
+        Target::TestSpeaker => {}
         Target::Upscaler => UPSCALER.store(number.unwrap_or(AS_ENVIRONMENT), Ordering::Relaxed),
         Target::FrameGeneration => live::ask(Live::FrameGeneration, number),
         Target::FrameGenerationClean => live::ask(Live::FrameGenerationClean, number),
         Target::PresentFilter => live::ask(Live::PresentFilter, number),
         Target::FrameCounter => live::ask(Live::FrameCounter, number),
         Target::Control(control) => crate::modules::gameinput::controls::set(control, value),
+        Target::DualSense(control) => {
+            if std::env::var("WINMAC_DUALSENSE_FEEDBACK").as_deref() != Ok("0") {
+                winmac_gpu::dualsense::ask(control, number);
+            }
+        }
     }
 }
 
 /// How an option stands, where it can say: a line for the menu, empty
 /// with nothing to say.
 fn ours_status(target: Target) -> String {
+    use winmac_gpu::dualsense::{Control as Pad, Observer};
     use winmac_gpu::live::{self, Live};
     match target {
         Target::Upscaler => upscaler_status(),
@@ -194,6 +212,48 @@ fn ours_status(target: Target) -> String {
             None => String::new(),
         },
         Target::Control(control) => crate::modules::gameinput::controls::status(control),
+        Target::DualSense(Pad::Resistance) if !Observer::Vehicle.ready() => {
+            if std::env::var("WINMAC_DUALSENSE_NOTCH").as_deref() == Ok("1") {
+                "Adaptive triggers for driving could not start. Check the game build and session log."
+            } else {
+                "In the launcher, open Controls > DualSense, turn on Adaptive triggers for driving and relaunch."
+            }.to_owned()
+        }
+        Target::DualSense(Pad::Adaptive | Pad::Light) if !Observer::Effects.ready() => {
+            "Game effects are off for this launch. Fixed light colors still work.".to_owned()
+        }
+        Target::DualSense(Pad::Audio | Pad::Gain) if !Observer::Audio.ready() => {
+            "USB haptics are off for this launch.".to_owned()
+        }
+        Target::DualSense(Pad::Audio | Pad::Gain) => {
+            use winmac_gpu::dualsense::{UsbStatus, usb_status};
+            match usb_status() {
+                UsbStatus::Off => "USB haptics are off.",
+                UsbStatus::Trace => "Trace only. USB playback is off.",
+                UsbStatus::Muted => "USB strength is off. Using standard vibration.",
+                UsbStatus::Multiple => "Connect just one DualSense. Using standard vibration.",
+                UsbStatus::Unavailable => "No usable USB output. Using standard vibration.",
+                UsbStatus::SilentOutput => "Standard vibration available. See DualSense > Advanced, then relaunch.",
+                UsbStatus::Open => "USB output open. Waiting for haptic audio.",
+                UsbStatus::Sending => "Sending haptic audio to USB channels 3 and 4.",
+            }.to_owned()
+        }
+        Target::TestSpeaker | Target::DualSense(Pad::Speaker | Pad::Scanner | Pad::SpeakerLevel) => {
+            use winmac_gpu::dualsense::{UsbStatus, usb_status};
+            match winmac_gpu::dualsense::speaker_status() {
+                1 => "Controller speaker is off or muted. Normal game audio stays on.",
+                2 if usb_status() == UsbStatus::SilentOutput => "Game audio stays on your Mac. See DualSense > Advanced, then relaunch.",
+                2 if usb_status() == UsbStatus::Trace => "Trace only. Select USB playback under USB haptics.",
+                2 => "Use one wired pad, USB playback and USB strength above zero.",
+                3 => "Waiting for a clear headphone jack and speaker route.",
+                4 => "Wired speaker ready. Normal game audio stays on.",
+                _ => "Requires the experimental speaker bridge.",
+            }.to_owned()
+        }
+        Target::DualSense(Pad::Touchpad) if !Observer::Map.ready() => {
+            "Map navigation is off for this launch. Click and swipes still work.".to_owned()
+        }
+        Target::DualSense(_) => String::new(),
         Target::FrameCounter => String::new(),
     }
 }
@@ -287,5 +347,6 @@ pub fn load(path: PathBuf, drawn: bool) {
             format!("{} of {} options set: {}", set.len(), opts.len(), set.join(", "))
         }
     );
+    opts.push(Opt { def: &options::TEST_SPEAKER, wanted: None });
     *state() = Some(State { path, file, opts, menu: menu::Menu::default(), drawn });
 }

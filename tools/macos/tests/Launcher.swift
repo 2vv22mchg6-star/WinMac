@@ -1,8 +1,346 @@
 // swiftc tools/macos/{launcher/Launch,tests/Launcher}.swift -o target/test-launcher && target/test-launcher
 import Foundation
 
+#if !BENCH
 @main
 struct LauncherTests {
+    static func speakerGraphics() {
+        // The live F10 speaker switch can leave the trial bridge selected
+        // after a mute. Neither transition may change the chosen upscaler.
+        for choice in [""] + upscaler.choices.map(\.0) {
+            var s = Settings()
+            if !choice.isEmpty { s.values[upscaler.id] = choice }
+            s.selectPad("WINMAC_DUALSENSE", "1")
+            let baseline = s.environment
+            for enabled in ["1", "0"] {
+                s.selectPad("WINMAC_DUALSENSE_CONTROLLER_SPEAKER", enabled)
+                let env = s.environment
+                precondition(env["BRIDGE_DIR"] == "metal-speaker-trial")
+                precondition(env["WINMAC_DUALSENSE_CONTROLLER_SPEAKER"] == enabled)
+                for key in [upscaler.id, "WINMAC_FSR4", "WINMAC_FSR4_MODE", "WINMAC_METALFX_FG"] {
+                    precondition(env[key] == baseline[key], "\(choice) changed \(key)")
+                }
+                precondition(env[upscaler.id]?.hasPrefix("fsr4-") != true)
+            }
+        }
+        print("DualSense speaker and graphics independence passed")
+    }
+
+    static func controllerHints() {
+        var pad = Settings()
+        let prefix = PadOptions.prefix
+        let prompts = PadOptions.byKey["WINMAC_PROMPTS"]!
+        precondition(pad.padDefault(prompts, parent: [:]) == "Default · Keyboard")
+        pad.selectPad(prefix, "1")
+        precondition(pad.padDefault(prompts, parent: [:]) == "Default · Follow input")
+        precondition(pad.padDefault(prompts, parent: [prompts.id: "keyboard"]) == "Inherited · Keyboard")
+        precondition(pad.padDefault(prompts, parent: ["WINMAC_HOST_PADS": "0"]) == "Default · Keyboard")
+        precondition(pad.padDefault(prompts, parent: ["WINMAC_KEYMAP": "xbox"]) == "Default · Xbox")
+        precondition(pad.values[prompts.id] == nil)
+        pad.selectPad(prompts.id, "keyboard")
+        pad.selectPad(prefix, "0")
+        pad.selectPad(prefix, "1")
+        precondition(pad.environment[prompts.id] == "keyboard")
+        pad.resetPad()
+        precondition(pad.padDefault(prompts, parent: [:]) == "Default · Keyboard")
+        func reason(_ suffix: String) -> String? {
+            pad.padDisabledReason(prefix + suffix, parent: [:])
+        }
+        for key in PadOptions.keys where key != prefix && key != "WINMAC_PROMPTS" {
+            precondition(pad.padDisabledReason(key, parent: [:])?.contains("Native input under Basic") == true, key)
+        }
+        pad.values["WINMAC_KEYMAP"] = "xbox"
+        precondition(pad.padDisabledReason("WINMAC_PROMPTS", parent: [:])?.contains("PC or Legacy") == true)
+        pad.values["WINMAC_KEYMAP"] = "pc"
+        precondition(pad.padDisabledReason("WINMAC_PROMPTS", parent: [:]) == nil)
+        pad.values[prefix] = "1"
+        precondition(pad.padDisabledReason(prefix + "_GRIP", parent: ["WINMAC_HOST_PADS": "0"])?.contains("Game controllers") == true)
+        pad.values[prefix + "_FEEDBACK"] = "0"
+        precondition(reason("_FEEDBACK") == nil)
+        for key in PadOptions.keys.subtracting([prefix, prefix + "_FEEDBACK", "WINMAC_PROMPTS"]) {
+            precondition(pad.padDisabledReason(key, parent: [:])?.contains("Native feedback") == true, key)
+        }
+        pad.values[PadOptions.rgb] = "ABCDEF"
+        precondition(reason("_LIGHT") == nil && !pad.padActive(PadOptions.rgb, parent: [:]))
+        pad.values[prefix + "_FEEDBACK"] = "1"
+        for suffix in ["_BRAKE", "_EFFECTS", "_EARLY_BRAKE", "_ADAPTIVE", "_RESISTANCE", "_SPEED_LIMITER"] {
+            precondition(reason(suffix)?.contains("Adaptive triggers for driving") == true, suffix)
+        }
+        pad.values[prefix + "_NOTCH"] = "1"
+        precondition(reason("_EARLY_BRAKE")?.contains("Brake resistance and Game effects") == true)
+        precondition(reason("_ADAPTIVE")?.contains("Game effects") == true)
+        pad.values[prefix + "_EFFECTS"] = "1"
+        precondition(reason("_EARLY_BRAKE") == "Turn on Brake resistance above.")
+        pad.values[prefix + "_EFFECTS"] = "0"
+        pad.values[prefix + "_BRAKE"] = "1"
+        precondition(reason("_EARLY_BRAKE") == "Turn on Game effects above.")
+        pad.values[prefix + "_EFFECTS"] = "1"
+        for suffix in ["_AUDIO_MODE", "_USB_VOLUME", "_USB_DETAIL", "_GAIN", "_SPEAKER"] {
+            precondition(reason(suffix)?.contains("USB audio observer") == true, suffix)
+        }
+        pad.values[prefix + "_AUDIO"] = "1"
+        precondition(reason("_SCANNER") == "Turn on Controller speaker under Basic to use the police scanner.")
+        precondition(reason("_CONTROLLER_SPEAKER") == nil)
+        pad.selectPad(prefix + "_CONTROLLER_SPEAKER", "1")
+        for key in PadOptions.keys { precondition(pad.padDisabledReason(key, parent: [:]) == nil, key) }
+        pad.values[prefix + "_AUDIO"] = "0"
+        precondition(reason("_SCANNER")?.contains("USB audio observer") == true)
+        pad.values[prefix + "_AUDIO"] = "1"
+        pad.values[prefix + "_SPEAKER"] = "0"
+        precondition(reason("_SCANNER")?.contains("USB speaker trial") == true)
+        print("DualSense disabled control hints passed")
+    }
+
+    static func controller(_ base: Settings, _ repo: URL, _ temp: URL, _ stub: URL,
+                           _ run: (Process) throws -> String) throws {
+        controllerHints()
+        let nativeFSR = Settings.fsrNative
+        for supported in [true, false] {
+            Settings.fsrNative = supported
+            speakerGraphics()
+        }
+        Settings.fsrNative = nativeFSR
+        let prefix = PadOptions.prefix
+        var pad = base
+        let scoped = temp.appendingPathComponent("Controller test.json")
+        let stock = try LaunchProfile()
+        precondition(stock.key == "settings" && !stock.isolated)
+        precondition((try? LaunchProfile(path: scoped.path)) == nil)
+        precondition((try? LaunchProfile(path: "relative.json")) == nil)
+        try Data("{}".utf8).write(to: scoped)
+        precondition((try? LaunchProfile(path: scoped.path)) == nil)
+        precondition(!Settings.validCustomKey("WINMAC_") && !Settings.validCustomKey("WINMAC_A\n"))
+        precondition(!Settings.validCustomKey("WINMAC_a") && !Settings.validCustomKey("WINMAC_É"))
+        precondition(PadOptions.byKey.count == PadOptions.all.count)
+        let basic = [prefix, prefix + "_GRIP", prefix + "_NOTCH", prefix + "_CONTROLLER_SPEAKER"]
+        precondition(base.padBasics.map(\.id) == basic)
+        let advanced = PadOptions.advanced.flatMap { $0.options.map(\.id) }
+        precondition(Set(PadOptions.advanced.map(\.title)).count == PadOptions.advanced.count)
+        precondition(PadOptions.advanced.allSatisfy { !$0.options.isEmpty })
+        precondition(advanced.contains(prefix + "_SCANNER") && advanced.contains(prefix + "_TRACE"))
+        precondition((PadOptions.basics.map(\.id) + advanced).sorted() == PadOptions.all.map(\.id).sorted())
+        for opt in PadOptions.all {
+            precondition(base.environment[opt.id] == nil && base.extra[opt.id] == nil)
+            precondition(!PadOptions.valid(opt.id, "-1"))
+            precondition(!PadOptions.valid(opt.id, "999"))
+            precondition(!PadOptions.valid(opt.id, "1\n"))
+            precondition(base.padDefault(opt, parent: [:]).hasPrefix("Default · "))
+            for (value, _) in opt.choices { precondition(PadOptions.valid(opt.id, value)) }
+        }
+        for (old, expected) in [("switch", "nintendo"), (" Switch ", "nintendo"), ("0", "keyboard"),
+                                ("ps5", "playstation"), ("xbox", "xbox")] {
+            var legacy = Settings()
+            legacy.extra["WINMAC_PROMPTS"] = old
+            legacy.migratePad()
+            precondition(legacy.padProblem == nil && legacy.extra["WINMAC_PROMPTS"] == nil)
+            precondition(legacy.environment["WINMAC_PROMPTS"] == expected)
+        }
+        pad.extra = ["WINMAC_HOST_PADS": "1", "WINMAC_ONE_PAD": "1", "WINMAC_KEPT_MIPS_MB": "512",
+                     prefix: "1", prefix + "_GRIP": "6", prefix + "_FEEDBACK": "1", "WINMAC_PROMPTS": "auto"]
+        pad.values["WINMAC_PAD_RUMBLE"] = "0"
+        pad.values[prefix + "_GRIP"] = "7"
+        pad.migratePad()
+        precondition(pad.values[prefix + "_GRIP"] == "7" && pad.extra[prefix] == nil)
+        precondition(pad.padActive(prefix + "_GRIP", parent: [:]))
+        precondition(!pad.padActive(prefix + "_EARLY_BRAKE", parent: [:]))
+        precondition(pad.padActive(prefix + "_GAIN", parent: [prefix + "_AUDIO": "1"]))
+        let audioMode = PadOptions.byKey[prefix + "_AUDIO_MODE"]!
+        precondition(!pad.padActive(audioMode.id, parent: [:]))
+        precondition(pad.padDefault(audioMode, parent: [:]) == "Default · Off")
+        precondition(pad.padDefault(audioMode, parent: [prefix + "_AUDIO": "1"]) == "Default · USB playback")
+        for suffix in ["_TRACE", "_SPEAKER", "_SPEED_LIMITER", "_AUDIO"] {
+            precondition(pad.padDefault(PadOptions.byKey[prefix + suffix]!, parent: [:]) == "Default · Off")
+        }
+        precondition(pad.padDefault(PadOptions.vibration[0], parent: [prefix + "_GRIP": "3"]) == "Inherited · 3")
+        for key in ["_NOTCH", "_BRAKE", "_EFFECTS", "_EARLY_BRAKE", "_SPEED_LIMITER", "_AUDIO", "_MAP", "_TRACE"] {
+            pad.values[prefix + key] = "1"
+        }
+        let volume = PadOptions.byKey[prefix + "_USB_VOLUME"]!
+        let detail = PadOptions.byKey[prefix + "_USB_DETAIL"]!
+        precondition(pad.padDefault(audioMode, parent: [:]) == "Default · USB playback")
+        precondition(pad.padDefault(audioMode, parent: [audioMode.id: "1"]) == "Inherited · Trace only")
+        let gain = PadOptions.byKey[prefix + "_GAIN"]!
+        precondition(pad.padDefault(gain, parent: [:]) == "Default · 10")
+        precondition(pad.padDefault(gain, parent: [gain.id: "2"]) == "Inherited · 2")
+        for level in ["0", "2", "6", "10"] {
+            var selected = pad
+            selected.values[gain.id] = level
+            selected.values[detail.id] = "1"
+            var restored = stock.restore(try JSONEncoder().encode(selected))
+            precondition(restored.environment[gain.id] == level && restored.environment[detail.id] == "1")
+            restored.resetPad(to: pad)
+            precondition(restored.environment[gain.id] == nil && restored.environment[detail.id] == nil)
+            precondition(restored.padDefault(gain, parent: [:]) == "Default · 10")
+            precondition(restored.padDefault(detail, parent: [:]) == "Default · Strong")
+        }
+        precondition(pad.environment[audioMode.id] == nil)
+        for choice in ["0", "1", "2"] {
+            var selected = pad
+            selected.values[audioMode.id] = choice
+            let restored = stock.restore(try JSONEncoder().encode(selected))
+            precondition(restored.environment[audioMode.id] == choice)
+            selected.resetPad(to: pad)
+            precondition(selected.environment[audioMode.id] == nil)
+            precondition(selected.padDefault(audioMode, parent: [:]) == "Default · USB playback")
+        }
+        precondition(pad.padDefault(volume, parent: [:]) == "Default · Off")
+        precondition(pad.padDefault(detail, parent: [:]) == "Default · Strong")
+        precondition(!pad.padBasics.contains { $0.id == volume.id })
+        var silent = pad
+        silent.values[volume.id] = "1"
+        silent.values[prefix + "_AUDIO"] = "0"
+        precondition(silent.environment[volume.id] == nil)
+        silent.values[prefix + "_AUDIO"] = "1"
+        precondition(silent.environment[volume.id] == "1")
+        pad.values[prefix + "_AUDIO_MODE"] = "2"
+        pad.values[prefix + "_RESISTANCE"] = "20"
+        pad.values[prefix + "_LIGHT_MODE"] = "2"
+        for bad in ["", "abcdefg", " 00fff", "#11abb", "ＡＢＣＤＥＦ", "1a2b3z"] {
+            pad.values[PadOptions.rgb] = bad
+            precondition(pad.problem(root: repo) != nil && pad.environment[PadOptions.rgb] == nil)
+        }
+        pad.values[PadOptions.rgb] = "11aaFF"
+        precondition(pad.problem(root: repo) == nil)
+        for opt in PadOptions.all {
+            for (value, _) in opt.choices {
+                var one = pad
+                if PadOptions.speaker.contains(where: { $0.id == opt.id }) {
+                    one.values[prefix + "_SPEAKER"] = "1"
+                }
+                one.values[opt.id] = value
+                precondition(one.environment[opt.id] == value, opt.id)
+            }
+        }
+        var speaker = pad
+        let master = PadOptions.byKey[prefix + "_CONTROLLER_SPEAKER"]!
+        let scanner = PadOptions.byKey[prefix + "_SCANNER"]!
+        precondition(speaker.padDefault(master, parent: [:]) == "Default · Off")
+        precondition(speaker.padDefault(scanner, parent: [:]) == "Default · Off")
+        precondition(!speaker.padActive(master.id, parent: [:]))
+        // Basic is sufficient on a fresh native pad. It cannot grant a volume
+        // change, override a deliberate trace mode, or restore disabled hooks.
+        var wired = base
+        precondition(wired.padDisabledReason(master.id) != nil)
+        wired.selectPad(prefix, "1")
+        precondition(wired.padDisabledReason(master.id) == nil)
+        wired.selectPad(master.id, "1")
+        precondition(wired.environment["BRIDGE_DIR"] == "metal-speaker-trial")
+        precondition(wired.environment[prefix + "_AUDIO"] == "1")
+        precondition(wired.environment[volume.id] == nil)
+        precondition(wired.padDefault(audioMode) == "Default · USB playback")
+        precondition(wired.speakerHint.contains("Temporary USB volume"))
+        wired.selectPad(audioMode.id, "1")
+        wired.selectPad(master.id, "1")
+        precondition(wired.environment[audioMode.id] == "1" && wired.speakerHint.contains("Select USB playback"))
+        wired.selectPad(audioMode.id, nil)
+        wired.selectPad(prefix + "_GAIN", "0")
+        precondition(wired.speakerHint.contains("USB strength"))
+        wired.selectPad(prefix + "_GAIN", nil)
+        wired.selectPad(prefix + "_SPEAKER_LEVEL", "0")
+        precondition(wired.speakerHint.contains("Speaker volume"))
+        wired.selectPad(prefix + "_AUDIO", "0")
+        let held = stock.restore(try JSONEncoder().encode(wired))
+        precondition(held.environment["BRIDGE_DIR"] == nil && held.speakerHint.contains("disabled"))
+        wired.resetPad()
+        precondition(wired.environment["BRIDGE_DIR"] == nil && wired.environment[volume.id] == nil)
+        speaker.values[prefix + "_SCANNER"] = "1"
+        precondition(speaker.environment[prefix + "_SCANNER"] == nil)
+        speaker.values[scanner.id] = nil
+        speaker.values[prefix + "_SPEAKER"] = "1"
+        let before = speaker.environment
+        precondition(speaker.padBasics.map(\.id) == basic + [prefix + "_SPEAKER_LEVEL"])
+        precondition(speaker.environment == before)
+        precondition(speaker.environment["BRIDGE_DIR"] == "metal-speaker-trial")
+        // A fresh speaker profile inherits dispatch without a second selection.
+        precondition(speaker.environment[scanner.id] == nil)
+        precondition(speaker.padDefault(master, parent: [:]) == "Default · On")
+        precondition(speaker.padDefault(scanner, parent: [:]) == "Default · Dispatch")
+        precondition(speaker.padDefault(scanner, parent: [scanner.id: "0"]) == "Inherited · Off")
+        speaker.values[scanner.id] = "1"
+        precondition(speaker.environment[scanner.id] == "1")
+        speaker.values[master.id] = "1"
+        speaker.values[scanner.id] = "0"
+        precondition(speaker.environment[master.id] == "1" && speaker.environment[scanner.id] == "0")
+        speaker.values[master.id] = "0"
+        for mode in ["2", "3"] {
+            speaker.values[scanner.id] = mode
+            let restored = try JSONDecoder().decode(Settings.self, from: JSONEncoder().encode(speaker))
+            precondition(restored.environment[master.id] == "0" && restored.environment[scanner.id] == mode)
+        }
+        precondition(!PadOptions.valid(scanner.id, "4") && !PadOptions.valid(master.id, "2"))
+        let savedMode = speaker.values[scanner.id]
+        speaker.values[prefix + "_AUDIO"] = "0"
+        precondition(speaker.padBasics.map(\.id) == basic)
+        precondition(speaker.values[scanner.id] == savedMode)
+        precondition(speaker.environment[master.id] == nil)
+        precondition(speaker.environment["BRIDGE_DIR"] == nil && speaker.environment[prefix + "_SCANNER"] == nil)
+        var disabled = pad
+        disabled.values[prefix + "_AUDIO"] = "0"
+        disabled.values[prefix + "_EFFECTS"] = "0"
+        disabled.values[prefix + "_NOTCH"] = "0"
+        for part in ["_AUDIO_MODE", "_EARLY_BRAKE", "_SPEED_LIMITER", "_RESISTANCE"] {
+            precondition(disabled.environment[prefix + part] == nil)
+        }
+        disabled.values[prefix + "_FEEDBACK"] = "0"
+        precondition(disabled.environment[prefix + "_GRIP"] == nil)
+        disabled.values[prefix] = "0"
+        precondition(disabled.environment[prefix + "_FEEDBACK"] == nil)
+        precondition(disabled.environment["WINMAC_PAD_RUMBLE"] == "0")
+        disabled = pad
+        disabled.values["WINMAC_HOST_PADS"] = "0"
+        precondition(disabled.environment[prefix + "_GRIP"] == nil)
+        disabled.values[prefix + "_RESISTANCE"] = "21"
+        precondition(disabled.padProblem != nil)
+        try JSONEncoder().encode(disabled).write(to: scoped)
+        precondition((try? LaunchProfile(path: scoped.path)) == nil)
+        try JSONEncoder().encode(pad).write(to: scoped)
+        let profile = try LaunchProfile(path: scoped.path)
+        precondition(profile.isolated && stock.key != profile.key)
+        // The Controls dialog must leave layout selection and Wine routing alone.
+        for layout in [nil, "pc", "xbox", "legacy"] as [String?] {
+            var controls = base
+            controls.values["WINMAC_KEYMAP"] = layout
+            controls.values["WINMAC_PAD_RUMBLE"] = "1"
+            controls.selectPad(prefix, "1")
+            controls.selectPad(prefix + "_GRIP", "8")
+            var restored = profile.restore(try JSONEncoder().encode(controls))
+            precondition(restored.environment[prefix + "_GRIP"] == "8")
+            precondition(restored.values["WINMAC_KEYMAP"] == layout)
+            restored.resetPad(to: profile.seed)
+            precondition(restored.environment[prefix + "_GRIP"] == "7")
+            precondition(restored.values["WINMAC_KEYMAP"] == layout)
+            precondition(restored.environment["WINMAC_PAD_RUMBLE"] == "1")
+        }
+        var saved = profile.restore(nil)
+        saved.values[prefix + "_GRIP"] = "2"
+        saved.values["WINMAC_DRAW_SCALE"] = "0.7"
+        let stored = try JSONEncoder().encode(saved)
+        saved = profile.restore(stored)
+        precondition(saved.environment[prefix + "_GRIP"] == "2")
+        saved.resetPad(to: profile.seed)
+        precondition(saved.environment[prefix + "_GRIP"] == "7")
+        precondition(saved.environment["WINMAC_DRAW_SCALE"] == "0.7")
+        precondition(profile.reset(saved).environment == pad.environment)
+        saved.resetPad()
+        precondition(saved.environment[prefix] == nil && saved.environment["WINMAC_KEPT_MIPS_MB"] == "512")
+        precondition(saved.environment["WINMAC_PAD_RUMBLE"] == "0" && saved.exe == pad.exe)
+        let original = try Data(contentsOf: stub)
+        defer { try? original.write(to: stub) }
+        try """
+        #!/bin/bash
+        printf '%s\\n' "$WINMAC_DUALSENSE" "$WINMAC_DUALSENSE_EARLY_BRAKE" "$WINMAC_DUALSENSE_RESISTANCE" "$WINMAC_DUALSENSE_SPEED_LIMITER" "$WINMAC_DUALSENSE_AUDIO_MODE" "$WINMAC_DUALSENSE_LIGHT" "$WINMAC_PROMPTS" "$WINMAC_PAD_RUMBLE" "$WINMAC_KEPT_MIPS_MB" "$WINMAC_KEYS" "$WM_LAUNCHER_PRESET"
+        """.write(to: stub, atomically: false, encoding: .utf8)
+        let actual = try run(pad.process(root: repo))
+        precondition(actual == "1\n1\n20\n1\n2\n11aaFF\nauto\n0\n512\n\n\n", actual)
+        let copy = Process()
+        copy.executableURL = URL(fileURLWithPath: "/bin/bash")
+        copy.currentDirectoryURL = repo
+        copy.arguments = ["-c", pad.command]
+        let pasted = try run(copy)
+        precondition(pasted == actual)
+        print("DualSense launch options, migration, profile isolation, reset and mock process passed")
+    }
+
     // Build just the DOS, COFF and fixed optional headers for the launcher preflight.
     static func peHeader(machine: UInt16 = 0x8664, magic: UInt16 = 0x020b,
                          offset: UInt32 = 0x80, optionalSize: UInt16 = 112) -> Data {
@@ -155,6 +493,7 @@ struct LauncherTests {
         copy.arguments = ["-c", settings.command]
         let pasted = try run(copy)
         precondition(actual == pasted)
+        try controller(settings, repo, temp, stub, run)
         // Old preferences may still select the retired launcher backend.
         var legacy = try JSONSerialization.jsonObject(with: JSONEncoder().encode(settings)) as! [String: Any]
         legacy["metal"] = false
@@ -335,11 +674,16 @@ struct LauncherTests {
         precondition(Settings.fsrReducedGrid(root: repo))
         precondition(settings.upscalerLabel("fsr4-lite-rg", "FSR 4 Lite, reduced grid", fsrInstalled: true) == "FSR 4 Lite, reduced grid")
         // A bridge older than its source does not count.
-        let bridgeSource = scripts.appendingPathComponent("metal-bridge.sh")
-        try Data().write(to: bridgeSource)
-        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: bridgeSource.path)
-        precondition(!Settings.fsrInstalled(root: repo, runtime: runtime))
-        try fm.removeItem(at: bridgeSource)
+        for source in ["macos/metal-bridge.sh", "metal/bridge/dualsense.m", "metal/bridge/dualsense-usb.h",
+                       "metal/frame-replay/frame-capture.h", "metal/fg-projection/projected.h",
+                       "metal/bridge/test-dualsense.m"] {
+            let bridgeSource = repo.appendingPathComponent("tools/" + source)
+            try fm.createDirectory(at: bridgeSource.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: bridgeSource)
+            try fm.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: bridgeSource.path)
+            precondition(Settings.fsrInstalled(root: repo, runtime: runtime) == source.hasSuffix("test-dualsense.m"))
+            try fm.removeItem(at: bridgeSource)
+        }
         try fm.createDirectory(at: scripts.appendingPathComponent("fsr4"), withIntermediateDirectories: true)
         try """
         [ -f ./setup.sh ] || exit 1
@@ -350,3 +694,36 @@ struct LauncherTests {
         print("Launcher tests passed with \(hashes.count) hardware replacements")
     }
 }
+
+#else
+// Pure settings benchmark. No UserDefaults, application or child processes.
+
+@main
+struct LauncherBench {
+    static func main() throws {
+        var s = Settings()
+        s.values = ["WINMAC_KEYS": "", "WINMAC_METALFX_FG": "1", "WINMAC_DUALSENSE": "1",
+                    "WINMAC_DUALSENSE_AUDIO": "1", "WINMAC_DUALSENSE_FEEDBACK": "1"]
+        s.extra = ["WINMAC_LOG": "info", "WINMAC_HOST_KEYS": "1"]
+        let data = try JSONEncoder().encode(s)
+        func measure(_ name: String, _ count: Int, _ work: () throws -> Int) rethrows {
+            var sum = 0
+            let start = DispatchTime.now().uptimeNanoseconds
+            for _ in 0..<count { sum &+= try work() }
+            let elapsed = DispatchTime.now().uptimeNanoseconds - start
+            print(name, Double(elapsed) / Double(count), sum)
+        }
+        try measure("restore", 3000) {
+            var restored = try JSONDecoder().decode(Settings.self, from: data)
+            restored.migrateAspectRatio()
+            return restored.values.count
+        }
+        try measure("save", 3000) { try JSONEncoder().encode(s).count }
+        measure("active", 10000) { s.active.count }
+        measure("environment", 3000) { s.environment.count }
+        measure("command", 1000) { s.command.utf8.count }
+        let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        measure("process", 1000) { s.process(root: cwd).environment?.count ?? 0 }
+    }
+}
+#endif

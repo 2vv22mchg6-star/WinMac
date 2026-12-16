@@ -12,8 +12,10 @@ The in-game Pipelines counter tracks separate work. Metal builds pipelines as sc
 
 @MainActor
 final class Session: ObservableObject {
+    private let defaults: UserDefaults
+    let profile: LaunchProfile
     @Published var settings: Settings {
-        didSet { UserDefaults.standard.set(try? JSONEncoder().encode(settings), forKey: "settings") }
+        didSet { defaults.set(try? JSONEncoder().encode(settings), forKey: profile.key) }
     }
     @Published var running = false
     @Published var settingUp = false
@@ -26,17 +28,15 @@ final class Session: ObservableObject {
     private var temporary = false
     private var timer: Timer?
 
-    init() {
-        var saved = (try? JSONDecoder().decode(Settings.self, from: UserDefaults.standard.data(forKey: "settings") ?? Data())) ?? Settings()
-        saved.migrateAspectRatio()
-        for id in ["WINMAC_HOST_PADS", "WINMAC_ONE_PAD", "WINMAC_PROMPTS"] {
-            if let value = saved.extra.removeValue(forKey: id) {
-                saved.values[id] = ["ps4", "ps5"].contains(value) ? "playstation" : value
-            }
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        do {
+            profile = try LaunchProfile(path: ProcessInfo.processInfo.environment["WM_LAUNCHER_PRESET"])
+        } catch {
+            FileHandle.standardError.write(Data("Cannot open launcher preset. Check its path and settings.\n".utf8))
+            exit(EXIT_FAILURE)
         }
-        // Older launchers saved Balanced as an explicit menu choice.
-        if saved.values[renderQuality.id] == "balanced" { saved.values[renderQuality.id] = nil }
-        settings = saved
+        settings = profile.restore(defaults.data(forKey: profile.key))
     }
 
     var checks: [(String, Bool)] {
@@ -74,7 +74,8 @@ final class Session: ObservableObject {
         guard let end = try? file.seekToEnd() else { return }
         try? file.seek(toOffset: end > 12000 ? end - 12000 : 0)
         if let data = try? file.read(upToCount: 12000) {
-            output = String(decoding: data, as: UTF8.self)
+            let tail = String(decoding: data, as: UTF8.self)
+            if output != tail { output = tail }
         }
     }
 
