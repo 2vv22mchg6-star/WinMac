@@ -902,6 +902,7 @@ fn walk_sites() {
     let mut f = std::fs::File::create(out.join("sites.tsv")).unwrap();
     let (mut programs, mut found, mut known, mut explained) = (0, 0, 0, 0);
     let mut roles = BTreeMap::<String, usize>::new();
+    let mut taken = BTreeMap::<String, usize>::new();
     for hash in list.lines().map(|l| l.split_whitespace().next().unwrap_or("")).filter(|h| h.len() == 16) {
         let Ok(bytes) = std::fs::read(std::path::Path::new(&dir).join(format!("{hash}.cdxil"))) else {
             continue;
@@ -919,6 +920,26 @@ fn walk_sites() {
         programs += 1;
         let all = sites(&p);
         writeln!(f, "{hash}\tsites={} wave64={}", all.len(), p.wave64).unwrap();
+        // Each walk as a query, alone: whether it is taken, and whether the
+        // program without it still structures.
+        for s in &all {
+            let what = match crate::ir::sites::substitute(&p, s) {
+                Ok((q, query)) => match crate::structure::structure(&q) {
+                    Ok(_) => format!(
+                        "taken mask={:#x} cull={:?} view={} root={} results={}",
+                        query.mask,
+                        query.cull,
+                        query.view.is_some(),
+                        query.root.is_some(),
+                        query.results.len()
+                    ),
+                    Err(e) => format!("taken, then not structured: {e}"),
+                },
+                Err(why) => format!("not taken: {why}"),
+            };
+            *taken.entry(what.split(" mask=").next().unwrap().to_string()).or_default() += 1usize;
+            writeln!(f, "{hash}\tquery entry={:#x}\t{what}", p.blocks[s.entry].offset).unwrap();
+        }
         for s in &all {
             found += 1;
             known += usize::from(s.ray_known());
@@ -953,4 +974,7 @@ fn walk_sites() {
     }
     println!("programs {programs}, sites {found}, of them with a known ray {known}, with every result explained {explained}");
     println!("results by role: {roles:?}");
+    for (what, n) in &taken {
+        println!("{n:5} {what}");
+    }
 }

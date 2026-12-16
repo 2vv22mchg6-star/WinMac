@@ -679,3 +679,311 @@ fn computed(
         _ => Role::Other,
     }
 }
+
+/// Which side of a triangle a walk leaves out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cull {
+    None,
+    Back,
+    Front,
+}
+
+/// A result of a [`Query`]: the register, the value the query's instruction
+/// writes there, what it is, and the register's value on entry (a miss's).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Out {
+    pub reg: Reg,
+    pub value: Value,
+    pub role: Role,
+    pub entry: Option<Value>,
+}
+
+/// A walk as one host ray query: what [`substitute`] leaves in the walk's
+/// place, for the lowering (`emit::lower::bvh`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Query {
+    /// The instruction that stands for the query in the new program: the
+    /// walk's first node test, alone in a block, reading the ray and
+    /// writing the results.
+    pub block: usize,
+    pub inst: usize,
+    /// Extent (t max), origin xyz, direction xyz, as on entry.
+    pub ray: [Value; 7],
+    /// The instance mask the walk tests an instance's own against.
+    pub mask: u8,
+    pub cull: Cull,
+    pub results: Vec<Out>,
+    /// The scalar load whose first two dwords are the structure view's
+    /// address (the view's descriptor in a table), in the new program.
+    pub view: Option<(usize, usize)>,
+    /// The scalar load of the structure's root pointer, in the new program:
+    /// with no console structure in memory it reads nothing, and a root not
+    /// above 0 skips the walk, so the lowering makes it 1 (an empty host
+    /// structure is a miss of the query itself).
+    pub root: Option<(usize, usize)>,
+}
+
+/// `p` with the walk `site` taken out and one instruction in its place that
+/// stands for a host ray query, and that query. Only a walk this reading
+/// explains in full: why not, otherwise.
+///
+/// What is taken: a walk of 32-bit node tests whose ray is known, whose
+/// results are each the extent, a node pointer, a pass count or EXEC as it
+/// was, entered from one block, and whose ways out all go to one place.
+pub fn substitute(p: &Program, site: &Site) -> Result<(Program, Query), &'static str> {
+    if site.tests.iter().any(|t| t.wide) {
+        return Err("a walk of 64-bit node tests");
+    }
+    let Some(words) = site.ray.filter(|_| site.ray_known()) else {
+        return Err("a walk whose ray is not read");
+    };
+    let body: BTreeSet<usize> = site.blocks.iter().copied().collect();
+    let head = site.entry;
+    let flow = Flow::of(p);
+    let mut outside = p.blocks[head].preds.iter().enumerate().filter(|(_, q)| !body.contains(q));
+    let (Some((pre_at, &pre)), None) = (outside.next(), outside.next()) else {
+        return Err("a walk entered from more than one block");
+    };
+    // A register's value on entry: the head's phi, from the block before.
+    let entry_of = |reg: Reg| p.blocks[head].phis.iter().find(|phi| phi.reg == reg).map(|phi| phi.args[pre_at]);
+    let ray: [Value; 7] = std::array::from_fn(|k| match words[k] {
+        Word::Before(v) => v,
+        Word::Carried { entry } => entry,
+        Word::Inside => unreachable!(),
+    });
+    // The ways out: one block, or blocks that only jump to one place.
+    let only_jumps = |b: usize| {
+        let block = &p.blocks[b];
+        block.insts.iter().all(|i| matches!(i.fields, Fields::Sopp { .. }))
+            && block.preds.iter().all(|q| body.contains(q))
+            && matches!(block.exit, super::Exit::Jump(_))
+    };
+    let kept = *site.exits.first().ok_or("a walk with no way out")?;
+    if site.exits.len() > 1 {
+        let to = p.blocks[kept].exit;
+        if !site.exits.iter().all(|&x| only_jumps(x) && p.blocks[x].exit == to && p.blocks[x].phis.is_empty()) {
+            return Err("a walk with ways out to more than one place");
+        }
+    }
+    let dropped: BTreeSet<usize> = site.exits[1..].iter().copied().collect();
+    // EXEC as the walk finds it.
+    let lanes = 1 + u8::from(p.wave64);
+    let mut exec = Vec::new();
+    for k in 0..lanes {
+        let reg = Reg::S(super::EXEC + k);
+        let found = entry_of(reg).or_else(|| p.blocks[head].insts.iter().find_map(|i| i.read(reg)));
+        exec.push((reg, found.ok_or("a walk whose EXEC on entry is not read")?));
+    }
+    // What stands for each of the loop's values outside it.
+    let role_of: HashMap<Reg, Role> = site.results.iter().copied().collect();
+    let reg_of = |v: Value| match flow.made[&v] {
+        Made::Phi(b, k) => p.blocks[b].phis[k].reg,
+        Made::Inst(b, i) => p.blocks[b].insts[i].writes.iter().find(|w| w.1 == v).map(|w| w.0).unwrap(),
+    };
+    let mut next = flow.made.keys().map(|v| v.0).chain(p.inputs.iter().map(|i| i.1.0)).max().unwrap_or(0) + 1;
+    let mut results: Vec<Out> = Vec::new();
+    let mut why = None;
+    let mut differ = false;
+    let mut stand_in = |v: Value| -> Value {
+        if !flow.block_of(v).is_some_and(|b| body.contains(&b)) {
+            return v;
+        }
+        let reg = reg_of(v);
+        if let Some(&(_, e)) = exec.iter().find(|e| e.0 == reg) {
+            return e;
+        }
+        if let Some(out) = results.iter().find(|o| o.reg == reg) {
+            return out.value;
+        }
+        // A register nothing after the walk uses (a dead join's) is Other
+        // and not among the site's results.
+        let role = match role_of.get(&reg) {
+            Some(Role::Other) => {
+                why = Some("a walk with a result this reading does not explain");
+                Role::Other
+            }
+            Some(&role) => role,
+            None => Role::Other,
+        };
+        let entry = entry_of(reg);
+        if entry.is_none() && matches!(role, Role::Extent | Role::Pointer | Role::Count) {
+            why = Some("a walk's result with no value on entry");
+        }
+        let value = Value(next);
+        next += 1;
+        results.push(Out { reg, value, role, entry });
+        value
+    };
+    // The new program's blocks: the walk's are gone but its head, which
+    // holds the query.
+    let mut number = vec![usize::MAX; p.blocks.len()];
+    let mut blocks = Vec::new();
+    for (b, block) in p.blocks.iter().enumerate() {
+        if (body.contains(&b) && b != head) || dropped.contains(&b) {
+            continue;
+        }
+        number[b] = blocks.len();
+        blocks.push(block.clone());
+    }
+    for (b, block) in p.blocks.iter().enumerate() {
+        if number[b] == usize::MAX || b == head {
+            continue;
+        }
+        let new = &mut blocks[number[b]];
+        // The walk's blocks before this one are now the query's block; the
+        // ways out that are gone are gone from the joins after them.
+        let mut preds = Vec::new();
+        let mut keep = Vec::new();
+        let mut from_walk: Option<usize> = None;
+        for (k, &q) in block.preds.iter().enumerate() {
+            if dropped.contains(&q) {
+                continue;
+            }
+            if body.contains(&q) {
+                if from_walk.is_none() {
+                    from_walk = Some(k);
+                    preds.push(number[head]);
+                    keep.push(k);
+                }
+                continue;
+            }
+            preds.push(number[q]);
+            keep.push(k);
+        }
+        new.preds = preds;
+        for (phi, old) in new.phis.iter_mut().zip(&block.phis) {
+            // Every way into this block from the walk brings the same
+            // result, the query's.
+            let walk: BTreeSet<Value> =
+                block.preds.iter().zip(&old.args).filter(|(q, _)| body.contains(q)).map(|(_, &a)| stand_in(a)).collect();
+            if walk.len() > 1 {
+                differ = true;
+            }
+            phi.args = keep.iter().map(|&k| stand_in(old.args[k])).collect();
+        }
+        for inst in &mut new.insts {
+            for r in &mut inst.reads {
+                r.1 = stand_in(r.1);
+            }
+        }
+        new.exit = match block.exit {
+            super::Exit::Jump(t) => super::Exit::Jump(number[t]),
+            super::Exit::Branch { taken, not_taken } => {
+                super::Exit::Branch { taken: number[taken], not_taken: number[not_taken] }
+            }
+            e => e,
+        };
+        if new.exit.successors().contains(&usize::MAX) {
+            return Err("a jump into a walk past its head");
+        }
+    }
+    if differ {
+        return Err("a walk whose ways out leave different values");
+    }
+    if let Some(why) = why {
+        return Err(why);
+    }
+    // The query's instruction: the first node test, reading EXEC, the ray
+    // and each result register's value on entry, writing the results.
+    let first = site.tests[0];
+    let mut carrier = p.blocks[first.block].insts[first.inst].clone();
+    let Fields::Image { addr, .. } = &carrier.fields else {
+        return Err("a node test that is not an image instruction");
+    };
+    let mut regs = Vec::new();
+    for a in addr {
+        if let Operand::Vector { reg, dwords } = *a {
+            regs.extend((0..dwords).map(|k| reg + k));
+        }
+    }
+    let mut reads: Vec<(Reg, Value)> = exec.clone();
+    for out in &results {
+        if let Some(entry) = out.entry {
+            reads.push((out.reg, entry));
+        }
+    }
+    for (k, &v) in ray.iter().enumerate() {
+        let reg = Reg::V(regs[1 + k]);
+        if !reads.iter().any(|r| r.0 == reg) {
+            reads.push((reg, v));
+        }
+    }
+    carrier.reads = reads;
+    carrier.writes = results.iter().map(|o| (o.reg, o.value)).collect();
+    let q = &mut blocks[number[head]];
+    q.preds = vec![number[pre]];
+    q.phis.clear();
+    q.insts = vec![carrier];
+    q.exit = super::Exit::Jump(number[kept]);
+    // The loads before the walk it depends on.
+    let before = |v: Value, load: &str| -> Option<(usize, usize)> {
+        // Back through copies and shifts into place to a scalar load.
+        let mut x = v;
+        for _ in 0..32 {
+            let &Made::Inst(b, i) = flow.made.get(&x)? else {
+                // A join: the head's, from before the walk.
+                let &Made::Phi(pb, k) = flow.made.get(&x)? else { return None };
+                if pb != head {
+                    return None;
+                }
+                x = p.blocks[pb].phis[k].args[pre_at];
+                continue;
+            };
+            let inst = &p.blocks[b].insts[i];
+            if inst.name().starts_with(load) {
+                return (!body.contains(&b) && number[b] != usize::MAX).then(|| (number[b], i));
+            }
+            if !matches!(inst.name(), "s_mov_b32" | "v_mov_b32" | "s_lshr_b64" | "v_readfirstlane_b32") {
+                return None;
+            }
+            x = inst.reads.iter().find(|(r, _)| !matches!(r, Reg::S(super::EXEC) | Reg::S(127) | Reg::Scc) && inst.write(*r).is_none())?.1;
+        }
+        None
+    };
+    let test = &p.blocks[first.block].insts[first.inst];
+    let Fields::Image { rsrc: Operand::Scalar { code, .. }, .. } = &test.fields else {
+        return Err("a node test with no descriptor");
+    };
+    let view = test.read(Reg::S(*code)).and_then(|v| before(v, "s_load_dwordx"));
+    let root = test.read(Reg::V(regs[0])).and_then(|v| before(v, "s_load_dword"));
+    // The instance mask: an instance's own is tested against a literal with
+    // the mask in its top byte.
+    let mut masks = BTreeSet::new();
+    let mut culls = BTreeSet::new();
+    for &b in &body {
+        for inst in &p.blocks[b].insts {
+            let literals = |src: &[Operand]| -> Vec<u32> {
+                src.iter().filter_map(|o| if let Operand::Literal(l) = o { Some(*l) } else { None }).collect()
+            };
+            match (&inst.fields, inst.name()) {
+                (Fields::Sop { src, .. }, "s_and_b32") => masks.extend(literals(src)),
+                (Fields::Valu(v), "v_and_b32") => masks.extend(literals(&v.src)),
+                // The cull's multiplier of the triangle's facing: 1 leaves
+                // out back faces, -1 front faces.
+                (Fields::Valu(v), "v_mul_i32_i24") => {
+                    culls.extend(v.src.iter().filter_map(|o| match o {
+                        Operand::Const(129) => Some(Cull::Back as u8),
+                        Operand::Const(193) => Some(Cull::Front as u8),
+                        _ => None,
+                    }));
+                }
+                _ => {}
+            }
+        }
+    }
+    let masks: Vec<u32> = masks.into_iter().filter(|l| l & 0x00FF_FFFF == 0 && *l != 0).collect();
+    let mask = match masks[..] {
+        [] => 0xFF,
+        [one] => (one >> 24) as u8,
+        _ => return Err("a walk with more than one instance mask"),
+    };
+    let cull = match culls.into_iter().collect::<Vec<u8>>()[..] {
+        [] => Cull::None,
+        [c] if c == Cull::Back as u8 => Cull::Back,
+        [c] if c == Cull::Front as u8 => Cull::Front,
+        _ => return Err("a walk with more than one cull"),
+    };
+    let program = Program { wave64: p.wave64, blocks, inputs: p.inputs.clone(), thread_counts: p.thread_counts };
+    let query = Query { block: number[head], inst: 0, ray, mask, cull, results, view, root };
+    Ok((program, query))
+}
