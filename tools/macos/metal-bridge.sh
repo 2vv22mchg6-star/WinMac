@@ -190,6 +190,7 @@ static u64 archive_generation; // protected by archive_lock
 static _Atomic u64 archive_hits, archive_added, archive_failed, archive_saved;
 static int gpu_family;
 static id<MTLBuffer> ambient_cells, ambient_points;
+static BOOL ambient_unroll_ao;
 static id<MTLBuffer> ambient_depth;
 static id<MTLComputePipelineState> cached_gather, cached_raise;
 static MTLSize cached_raise_threads;
@@ -5299,6 +5300,9 @@ static const char *AMBIENT_SOURCE =
     "    points[at0 + 2u] = float4(blue / whole - light.z * toward, light.z);\n"
     "}\n"
     "kernel void ambient_raise(device const float4 *cells [[buffer(0)]], device const float4 *points [[buffer(1)]],\n"
+    "#if AMBIENT_UNROLL_AO\n"
+    "                          constant float2 &spiral [[buffer(4)]],\n"
+    "#endif\n"
     "#if AMBIENT_DEPTH_CACHE\n"
     "                          device const float *sample_z [[buffer(3)]],\n"
     "#endif\n"
@@ -5330,9 +5334,31 @@ static const char *AMBIENT_SOURCE =
     "            float invRadius2 = 1.0f / (s.radius * s.radius);\n"
     "#endif\n"
     "            const int N = 12;\n"
+    "#if AMBIENT_OCCLUSION_UNROLL\n"
+    // Binary32 results of sqrt((i + 0.5) / 12) in the rolled Metal loop on M2 Pro.
+    // Constant folding the expression changes some radii by one ULP, moving
+    // samples across pixel boundaries when the offset rounds to an integer.
+    "            constexpr float radii[N] = {\n"
+    "                0.20412415f, 0.35355338f, 0.45643547f, 0.5400617f,\n"
+    "                0.61237246f, 0.6770032f, 0.7359801f, 0.7905694f,\n"
+    "                0.84162545f, 0.8897566f, 0.9354143f, 0.978945f };\n"
+    "#pragma clang loop unroll(full)\n"
+    "#elif AMBIENT_UNROLL_AO\n"
+    "#pragma clang loop unroll_count(12)\n"
+    "#endif\n"
     "            for (int i = 0; i < N; i++) {\n"
+    "#if AMBIENT_OCCLUSION_UNROLL\n"
+    // Noise is nonnegative. abs keeps the phase product rounded separately
+    // even at i == 1, where the compiler can contract the other multiply.
+    "                float a = fma(float(i), 2.399963f, abs(noise * 6.2831853f));\n"
+    "                float2 o = float2(cos(a), sin(a)) * (radii[i] * px);\n"
+    "#elif AMBIENT_UNROLL_AO\n"
+    "                float a = float(i) * spiral.x + noise * 6.2831853f;\n"
+    "                float2 o = float2(cos(a), sin(a)) * (sqrt((float(i) + 0.5f) / spiral.y) * px);\n"
+    "#else\n"
     "                float a = float(i) * 2.399963f + noise * 6.2831853f;\n"
     "                float2 o = float2(cos(a), sin(a)) * (sqrt((float(i) + 0.5f) / float(N)) * px);\n"
+    "#endif\n"
     "#if AMBIENT_SHADE\n"
     "                int2 q = p + int2(round(o));\n"
     "                float raw = depth.read(uint2(clamp(q, int2(0), int2(size) - 1))).x;\n"
@@ -5453,7 +5479,10 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
         BOOL useShade = shade && !strcmp(shade, "1");
         const char *unroll = getenv("WINMAC_METAL_AMBIENT_UNROLL");
         BOOL useUnroll = unroll && !strcmp(unroll, "1");
+        const char *ao = getenv("WINMAC_METAL_AMBIENT_UNROLL_AO");
+        ambient_unroll_ao = ao && !strcmp(ao, "1");
         co.preprocessorMacros = @{@"AMBIENT_RECIP": @(useRecip ? 1 : 0), @"AMBIENT_SHADE": @(useShade ? 1 : 0),
+                                  @"AMBIENT_UNROLL_AO": @(ambient_unroll_ao),
                                   @"AMBIENT_UNROLL": @(useUnroll ? 1 : 0)};
         if (useUnroll)
             fprintf(stderr, "winmac_metal: ambient gather unroll count 6 (WINMAC_METAL_AMBIENT_UNROLL=1)\n");
@@ -5480,6 +5509,9 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
         if (reuse && !strcmp(reuse, "1") && made[3] && made[4]) {
             NSMutableDictionary *macros = [co.preprocessorMacros mutableCopy];
             macros[@"AMBIENT_DEPTH_CACHE"] = @1;
+            const char *occlusion = getenv("WINMAC_METAL_AMBIENT_OCCLUSION_UNROLL");
+            BOOL unrollOcclusion = occlusion ? !strcmp(occlusion, "1") : [device.name isEqualToString:@"Apple M2 Pro"];
+            macros[@"AMBIENT_OCCLUSION_UNROLL"] = @(useShade && unrollOcclusion && !ambient_unroll_ao);
             co.preprocessorMacros = macros;
             id<MTLLibrary> cached = [device newLibraryWithSource:[NSString stringWithUTF8String:AMBIENT_SOURCE] options:co error:&e];
             id<MTLFunction> gather = [cached newFunctionWithName:names[3]];
@@ -7938,6 +7970,10 @@ static NTSTATUS submit(void *p)
                 [compute setBuffer:ambient_cells offset:0 atIndex:0];
                 [compute setBuffer:ambient_points offset:0 atIndex:1];
                 [compute setBytes:(const void *)(uintptr_t)o[7] length:o[8] atIndex:2];
+                if (ambient_unroll_ao && o[0] == 4) {
+                    const float spiral[2] = {2.399963f, 12.0f};
+                    [compute setBytes:spiral length:sizeof spiral atIndex:4];
+                }
                 if (store_depth || use_depth) [compute setBuffer:ambient_depth offset:0 atIndex:3];
                 if (o[1]) [compute setTexture:OBJ(o[1]) atIndex:0];
                 if (o[2]) [compute setTexture:OBJ(o[2]) atIndex:1];
