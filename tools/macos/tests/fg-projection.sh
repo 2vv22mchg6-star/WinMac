@@ -1,5 +1,5 @@
 #!/bin/sh
-# Exercise the exact pass recognizer without a device or title files.
+# Exercise the exact pass recognizer and, on supported Macs, the live FG switch without title files.
 set -eu
 cd "$(dirname "$0")/../../.."
 tmp=$(mktemp -d)
@@ -54,6 +54,29 @@ int main(void)
     u64 twice[] = {OP(K_RENDER_PIPELINE, 3), 9, 0, OP(K_DRAW, 6), 3, 0, 6, 1, 0,
                    OP(K_DRAW, 6), 3, 0, 6, 1, 0, OP(K_END_PASS, 1)};
     assert(!fg_composite_pipeline(pass, twice, 0, 16));
+#if WINMAC_HAVE_MFX_FG
+    @autoreleasepool {
+        device = MTLCreateSystemDefaultDevice();
+        if (@available(macOS 26.0, *)) {
+            if ([device supportsFamily:(MTLGPUFamily)1010] &&
+                [MTLFXFrameInterpolatorDescriptor supportsDevice:device]) {
+                setenv("WINMAC_METALFX_FG", "0", 1);
+                fg_project_enabled = YES;
+                mfx_fg_init();
+                assert(!mfx_fg_enabled);
+                struct panel_args toggle = {.op = 2, .slot = 0, .value = 1};
+                panel(&toggle);
+                assert(toggle.ok && toggle.value && fg_risk_pso);
+                for (int n = 0; n < 6; ++n) fg_motion_result(NO);
+                assert(!atomic_load(&fg_motion_hold));
+                toggle.value = 2;
+                panel(&toggle);
+                assert(toggle.ok && !toggle.value);
+                puts("Live FG switch and projection guard passed");
+            }
+        }
+    }
+#endif
     return 0;
 }
 TEST

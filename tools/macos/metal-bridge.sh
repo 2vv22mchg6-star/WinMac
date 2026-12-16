@@ -1890,12 +1890,13 @@ static void mfx_fg_init_once(void)
         }
     }
 #endif
+    // F10 can enable interpolation after an FG-off launch. The motion guard
+    // needs its kernel before it can release the initial six-frame hold.
+    if (mfx_fg_ok && fg_project_enabled) fg_project_compile(device);
     const char *fg = getenv("WINMAC_METALFX_FG");
     if (fg && fg[0] && strcmp(fg, "0") != 0 && strcasecmp(fg, "false") != 0 && strcasecmp(fg, "off") != 0) {
         mfx_fg_env = 1;
         if (mfx_fg_ok) {
-            // Compile at FG setup, outside the first pair's presentation.
-            if (fg_project_enabled) fg_project_compile(device);
             mfx_fg_enabled = 1;
             const char *mvs = getenv("WINMAC_METALFX_FG_MV_SCALE");
             if (mvs && mvs[0]) {
