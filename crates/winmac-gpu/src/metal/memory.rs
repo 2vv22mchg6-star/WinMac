@@ -15,8 +15,8 @@
 //! (`super::pages`), which wraps enter as they come and go.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 use super::Handle;
 
@@ -334,24 +334,56 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
     };
     let first_end = first + w.len;
     // Fast path: this single wrap already reaches `hi_limit`, or no adjacent
-    // wrap follows it. Use its existing wrap + page-table pair directly.
+    // wrap follows it. Prefer a covering owned multi-wrap span if one exists so
+    // root views share the same canonical GPU VA (avoiding Apple Silicon cache
+    // incoherency across aliased `MTLBuffer`s over the same physical pages).
     let found = if first_end >= hi_limit || !map.contains_key(&first_end) {
-        find(&map, va_u)
+        let canon = match find_covering_owned_span_fast(va_u, first_end) {
+            Some(p) if p.id.is_some() => Some(p),
+            Some(_) => {
+                let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
+                let mut upgraded = None;
+                if let Some(key) = find_covering_owned_span_key(&spans, va_u, first_end) {
+                    let sw = spans.get_mut(&key).unwrap();
+                    let changed = sw.id.is_none();
+                    if changed {
+                        sw.id = super::pages::take_over_pages(key.0 as u64, key.1 as u64, sw.gpu, None);
+                    }
+                    sw.used();
+                    let offset = va_u - key.0;
+                    upgraded = Some(Place {
+                        handle: sw.handle,
+                        offset: (sw.base_offset + offset) as u64,
+                        wrap_offset: offset as u64,
+                        gpu: sw.gpu + offset as u64,
+                        left: sw.len - offset,
+                        id: sw.id,
+                        wrap_id: sw.wrap_id,
+                    });
+                    if changed {
+                        sync_owned_index_from_spans(&spans);
+                    }
+                }
+                upgraded
+            }
+            None => None,
+        };
+        canon.or_else(|| find(&map, va_u))
     } else {
         // Fast path for multi-wrap root views: if an existing span with a pair
         // id already covers `va` and reaches `hi_limit` (or ends at a gap),
-        // use it directly without walking hundreds of 64 KiB wraps.
-        let fast_span = {
+        // use it directly without walking hundreds of 64 KiB wraps. Prefer the
+        // largest covering owned span over any virtual span.
+        let fast_span = find_covering_owned_root_span_fast(&map, va_u, hi_limit).or_else(|| {
             let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
             let max_len = SPAN_MAX.load(Ordering::Relaxed) as usize;
             let lowest = va_u.saturating_sub(max_len);
             spans
                 .range((lowest, 0)..=(va_u, usize::MAX))
                 .rev()
-                .find(|&(&(s, l), w)| {
-                    s + l > va_u && w.id.is_some() && (s + l >= hi_limit || !map.contains_key(&(s + l)))
-                })
+                .find(|&(&(s, l), w)| s + l > va_u && w.id.is_some() && (s + l >= hi_limit || !map.contains_key(&(s + l))))
                 .map(|(&(s, _), w)| {
+                    w.used();
                     let offset = va_u - s;
                     Place {
                         handle: w.handle,
@@ -363,7 +395,7 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
                         wrap_id: w.wrap_id,
                     }
                 })
-        };
+        });
         if let Some(p) = fast_span {
             Some(p)
         } else {
@@ -399,7 +431,13 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
             wrap_id: w.wrap_id,
         }
     };
+    let canonical = canonical_spans_on();
     let find_key = |spans: &BTreeMap<(usize, usize), Wrap>, end: usize| -> Option<(usize, usize)> {
+        if canonical
+            && let Some(k) = find_covering_owned_span_key(spans, va, end)
+        {
+            return Some(k);
+        }
         let max_len = SPAN_MAX.load(Ordering::Relaxed) as usize;
         if end.saturating_sub(va) > max_len {
             return None;
@@ -413,6 +451,7 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
         if let Some(key) = find_key(&spans, run_end) {
             let w = &spans[&key];
             if w.id.is_some() {
+                w.used();
                 return Some(place_of(key.0, w));
             }
             true
@@ -423,11 +462,23 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
     if need_pair_upgrade {
         let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
         if let Some(key) = find_key(&spans, run_end) {
-            let w = spans.get_mut(&key).unwrap();
-            if w.id.is_none() {
-                w.id = super::pages::add_pair(w.gpu, w.len as u64);
+            let (p, sync_owned) = {
+                let w = spans.get_mut(&key).unwrap();
+                let changed = w.id.is_none();
+                if changed {
+                    w.id = if w.owned && canonical {
+                        super::pages::take_over_pages(key.0 as u64, key.1 as u64, w.gpu, None)
+                    } else {
+                        super::pages::add_pair(w.gpu, w.len as u64)
+                    };
+                }
+                w.used();
+                (place_of(key.0, w), changed && w.owned && canonical)
+            };
+            if sync_owned {
+                sync_owned_index_from_spans(&spans);
             }
-            return Some(place_of(key.0, w));
+            return Some(p);
         }
     }
     // Extend backward to contiguous wraps down to `lo_limit` so nearby meshes
@@ -498,21 +549,56 @@ fn span_for_root_view(map: &BTreeMap<usize, Wrap>, va: usize, first: usize, run_
     let existing = {
         let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
         if let Some(key) = find_key(&spans, cur) {
-            let w = spans.get_mut(&key).unwrap();
-            if w.id.is_none() {
-                w.id = super::pages::add_pair(w.gpu, w.len as u64);
+            let (p, sync_owned) = {
+                let w = spans.get_mut(&key).unwrap();
+                let changed = w.id.is_none();
+                if changed {
+                    w.id = if w.owned && canonical {
+                        super::pages::take_over_pages(key.0 as u64, key.1 as u64, w.gpu, None)
+                    } else {
+                        super::pages::add_pair(w.gpu, w.len as u64)
+                    };
+                }
+                w.used();
+                (place_of(key.0, w), changed && w.owned && canonical)
+            };
+            if sync_owned {
+                sync_owned_index_from_spans(&spans);
             }
-            Some(place_of(key.0, w))
+            Some(p)
         } else if let Some(w) = spans.get_mut(&(run_start, run_len)) {
-            if w.id.is_none() {
-                w.id = super::pages::add_pair(w.gpu, w.len as u64);
+            let changed = w.id.is_none();
+            if changed {
+                w.id = if w.owned && canonical {
+                    super::pages::take_over_pages(run_start as u64, run_len as u64, w.gpu, None)
+                } else {
+                    super::pages::add_pair(w.gpu, w.len as u64)
+                };
             }
-            Some(place_of(run_start, w))
+            w.used();
+            let p = place_of(run_start, w);
+            let sync_owned = changed && w.owned && canonical;
+            if sync_owned {
+                sync_owned_index_from_spans(&spans);
+            }
+            Some(p)
         } else {
-            wrap.id = super::pages::add_pair(wrap.gpu, run_len as u64);
-            SPAN_MAX.fetch_max(run_len as u64, Ordering::Relaxed);
+            let is_owned_canon = wrap.owned && canonical;
+            let w_wrap_id = wrap.wrap_id;
+            if is_owned_canon {
+                wrap.id = super::pages::take_over_pages(run_start as u64, run_len as u64, wrap.gpu, None);
+                record_subsumed_wraps(map, &spans, run_start, run_len, w_wrap_id);
+            } else {
+                wrap.id = super::pages::add_pair(wrap.gpu, run_len as u64);
+            }
             let p = place_of(run_start, &wrap);
             spans.insert((run_start, run_len), wrap);
+            SPAN_MAX.fetch_max(run_len as u64, Ordering::AcqRel);
+            if is_owned_canon {
+                sync_owned_index_from_spans(&spans);
+                OWNED_SPAN_EPOCH.fetch_add(1, Ordering::AcqRel);
+                MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
+            }
             return Some(p);
         }
     };
@@ -576,6 +662,282 @@ pub(crate) fn take_span_counts() -> [(u64, u64); 4] {
 static SPANS: RwLock<BTreeMap<(usize, usize), Wrap>> = RwLock::new(BTreeMap::new());
 /// The longest span made: one starting further below an address cannot hold it.
 static SPAN_MAX: AtomicU64 = AtomicU64::new(0);
+/// Opt-in switch (`WINMAC_METAL_CANONICAL_SPANS=1` enables; off by default in
+/// code, enabled by `tools/macos/play-main-mac.sh`): route lookups and GPU
+/// page-table entries inside owned multi-wrap spans through the canonical
+/// owned `MTLBuffer`.
+pub(crate) fn canonical_spans_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("WINMAC_METAL_CANONICAL_SPANS")
+            .ok()
+            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "on" | "yes"));
+        if on {
+            tracing::info!("WINMAC_METAL_CANONICAL_SPANS=1: canonical owned-span routing enabled");
+        }
+        on
+    })
+}
+
+#[derive(Clone, Copy)]
+struct OwnedSpanEntry {
+    start: usize,
+    len: usize,
+    handle: Handle,
+    base_offset: usize,
+    gpu: u64,
+    id: Option<u32>,
+    wrap_id: u64,
+}
+
+/// Compact read-mostly index of only `owned: true` spans in `SPANS` (typically
+/// a handful of entries vs thousands of virtual spans). Lock order: strictly
+/// after `SPANS` (`BUILDING` -> `WRAPS` -> `SPANS` -> `OWNED_SPANS`).
+static OWNED_SPANS: RwLock<Vec<OwnedSpanEntry>> = RwLock::new(Vec::new());
+static OWNED_SPAN_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Longest `owned: true` multi-wrap span in `SPANS` (0 when none exists).
+static OWNED_SPAN_MAX: AtomicU64 = AtomicU64::new(0);
+static OWNED_SPAN_LO: AtomicU64 = AtomicU64::new(u64::MAX);
+static OWNED_SPAN_HI: AtomicU64 = AtomicU64::new(0);
+/// 4096-bit 2 MiB-granularity region prefilter (`(va >> 21) & 4095`) so
+/// lookups outside owned spans skip `OWNED_SPANS.read()` completely.
+const OWNED_BITMAP_WORDS: usize = 64;
+const OWNED_BITMAP_SHIFT: usize = 21;
+const OWNED_BITMAP_MASK: usize = OWNED_BITMAP_WORDS * 64 - 1;
+static OWNED_BITMAP: [AtomicU64; OWNED_BITMAP_WORDS] = [const { AtomicU64::new(0) }; OWNED_BITMAP_WORDS];
+/// Bumped whenever a new `owned: true` span is inserted into `SPANS`, so
+/// thread-local `WRAP_CACHE` entries drop stale single-wrap mappings.
+static OWNED_SPAN_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Constituent `wrap_id`s subsumed by newly created canonical owned spans,
+/// drained outside `WRAPS`/`SPANS` around `descriptor::sync_heaps()`.
+static SUBSUMED_WRAPS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static SUBSUMED_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Rebuilds the compact `OWNED_SPANS` index and lock-free prefilter atomics
+/// from `spans`. Caller must hold `SPANS.write()`.
+fn sync_owned_index_from_spans(spans: &BTreeMap<(usize, usize), Wrap>) {
+    let mut entries: Vec<OwnedSpanEntry> = Vec::new();
+    let mut lo = u64::MAX;
+    let mut hi = 0u64;
+    let mut max_len = 0u64;
+    let mut bits = [0u64; OWNED_BITMAP_WORDS];
+    for (&(start, len), w) in spans {
+        if !w.owned || len == 0 {
+            continue;
+        }
+        entries.push(OwnedSpanEntry {
+            start,
+            len,
+            handle: w.handle,
+            base_offset: w.base_offset,
+            gpu: w.gpu,
+            id: w.id,
+            wrap_id: w.wrap_id,
+        });
+        let s = start as u64;
+        let e = s.saturating_add(len as u64);
+        lo = lo.min(s);
+        hi = hi.max(e);
+        max_len = max_len.max(len as u64);
+        let b0 = start >> OWNED_BITMAP_SHIFT;
+        let b1 = (start.saturating_add(len - 1)) >> OWNED_BITMAP_SHIFT;
+        if b1.saturating_sub(b0) >= OWNED_BITMAP_WORDS * 64 {
+            bits.fill(u64::MAX);
+        } else {
+            for b in b0..=b1 {
+                let idx = b & OWNED_BITMAP_MASK;
+                bits[idx >> 6] |= 1u64 << (idx & 63);
+            }
+        }
+    }
+    let count = entries.len();
+    {
+        let mut guard = OWNED_SPANS.write().unwrap_or_else(|e| e.into_inner());
+        *guard = entries;
+    }
+    for (slot, word) in OWNED_BITMAP.iter().zip(bits) {
+        slot.store(word, Ordering::Release);
+    }
+    OWNED_SPAN_LO.store(lo, Ordering::Release);
+    OWNED_SPAN_HI.store(hi, Ordering::Release);
+    OWNED_SPAN_MAX.store(max_len, Ordering::Release);
+    OWNED_SPAN_COUNT.store(count, Ordering::Release);
+}
+
+#[inline]
+fn may_hit_owned_span_raw(va: usize, end: usize) -> bool {
+    if OWNED_SPAN_COUNT.load(Ordering::Acquire) == 0 || end < va {
+        return false;
+    }
+    if (end - va) as u64 > OWNED_SPAN_MAX.load(Ordering::Acquire) {
+        return false;
+    }
+    if (va as u64) < OWNED_SPAN_LO.load(Ordering::Acquire) || (end as u64) > OWNED_SPAN_HI.load(Ordering::Acquire) {
+        return false;
+    }
+    let bit = (va >> OWNED_BITMAP_SHIFT) & OWNED_BITMAP_MASK;
+    (OWNED_BITMAP[bit >> 6].load(Ordering::Acquire) & (1u64 << (bit & 63))) != 0
+}
+
+#[inline]
+fn may_hit_owned_span(va: usize, end: usize) -> bool {
+    canonical_spans_on() && may_hit_owned_span_raw(va, end)
+}
+
+fn find_covering_owned_span_index(va: usize, end: usize) -> Option<Place> {
+    if !may_hit_owned_span_raw(va, end) {
+        return None;
+    }
+    let owned = OWNED_SPANS.read().unwrap_or_else(|e| e.into_inner());
+    let mut best: Option<OwnedSpanEntry> = None;
+    for &e in owned.iter() {
+        if e.start > va {
+            break;
+        }
+        if e.start + e.len >= end && best.is_none_or(|b| e.len > b.len) {
+            best = Some(e);
+        }
+    }
+    best.map(|e| {
+        let offset = va - e.start;
+        Place {
+            handle: e.handle,
+            offset: (e.base_offset + offset) as u64,
+            wrap_offset: offset as u64,
+            gpu: e.gpu + offset as u64,
+            left: e.len - offset,
+            id: e.id,
+            wrap_id: e.wrap_id,
+        }
+    })
+}
+
+fn find_covering_owned_span_fast(va: usize, end: usize) -> Option<Place> {
+    if !canonical_spans_on() {
+        return None;
+    }
+    find_covering_owned_span_index(va, end)
+}
+
+fn find_covering_owned_root_span_fast(map: &BTreeMap<usize, Wrap>, va: usize, hi_limit: usize) -> Option<Place> {
+    if !may_hit_owned_span(va, va.saturating_add(1)) {
+        return None;
+    }
+    let owned = OWNED_SPANS.read().unwrap_or_else(|e| e.into_inner());
+    let mut best: Option<OwnedSpanEntry> = None;
+    for &e in owned.iter() {
+        if e.start > va {
+            break;
+        }
+        if e.start + e.len > va
+            && e.id.is_some()
+            && (e.start + e.len >= hi_limit || !map.contains_key(&(e.start + e.len)))
+            && best.is_none_or(|b| e.len > b.len)
+        {
+            best = Some(e);
+        }
+    }
+    best.map(|e| {
+        let offset = va - e.start;
+        Place {
+            handle: e.handle,
+            offset: (e.base_offset + offset) as u64,
+            wrap_offset: offset as u64,
+            gpu: e.gpu + offset as u64,
+            left: e.len - offset,
+            id: e.id,
+            wrap_id: e.wrap_id,
+        }
+    })
+}
+
+/// Returns the key `(start, len)` of the largest `owned: true` span in `spans`
+/// covering `[va, end)`.
+fn find_covering_owned_span_key(
+    spans: &BTreeMap<(usize, usize), Wrap>,
+    va: usize,
+    end: usize,
+) -> Option<(usize, usize)> {
+    let max_len = OWNED_SPAN_MAX.load(Ordering::Acquire) as usize;
+    if max_len == 0 || end < va || end - va > max_len {
+        return None;
+    }
+    let lowest = end.saturating_sub(max_len);
+    let mut best: Option<(usize, usize)> = None;
+    for (&(s, l), w) in spans.range((lowest, 0)..=(va, usize::MAX)) {
+        if w.owned && s + l >= end && best.is_none_or(|(_, bl)| l > bl) {
+            best = Some((s, l));
+        }
+    }
+    best
+}
+
+fn best_for_page_fast(map: &BTreeMap<usize, Wrap>, lo: usize, hi: usize) -> Option<(u32, u32)> {
+    if let Some(p) = find_covering_owned_span_fast(lo, hi)
+        && let Some(id) = p.id
+    {
+        return Some((id, (hi - lo) as u32));
+    }
+    most_of(map, lo, hi)
+}
+
+fn record_subsumed_wraps(
+    map: &BTreeMap<usize, Wrap>,
+    spans: &BTreeMap<(usize, usize), Wrap>,
+    start: usize,
+    len: usize,
+    new_wrap_id: u64,
+) {
+    let end = start.saturating_add(len);
+    let mut ids = Vec::new();
+    for (_, w) in map.range(start..end) {
+        if w.wrap_id != new_wrap_id {
+            ids.push(w.wrap_id);
+        }
+    }
+    for (&(s, l), sw) in spans.range((start, 0)..(end, 0)) {
+        if s >= start && s + l <= end && sw.wrap_id != new_wrap_id {
+            ids.push(sw.wrap_id);
+        }
+    }
+    if ids.is_empty() {
+        return;
+    }
+    let added = ids.len() as u64;
+    SUBSUMED_WRAPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ids);
+    SUBSUMED_COUNT.fetch_add(added, Ordering::Release);
+}
+
+/// Forgets descriptor-heap uses and typed buffer views referencing constituent
+/// wraps subsumed by newly created canonical owned spans, so
+/// `descriptor::sync_heaps()` re-mirrors those slots onto the canonical
+/// `MTLBuffer`. Must be called outside `WRAPS` / `SPANS` / `BUILDING` locks.
+/// Returns `true` only when at least one descriptor slot was actually forgotten.
+pub(crate) fn drain_subsumed_wraps() -> bool {
+    if !canonical_spans_on() || SUBSUMED_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let ids = {
+        let mut q = SUBSUMED_WRAPS.lock().unwrap_or_else(|e| e.into_inner());
+        if q.is_empty() {
+            SUBSUMED_COUNT.store(0, Ordering::Release);
+            return false;
+        }
+        let mut taken = std::mem::take(&mut *q);
+        SUBSUMED_COUNT.store(0, Ordering::Release);
+        taken.sort_unstable();
+        taken.dedup();
+        taken
+    };
+    let (views, any_forgotten) = {
+        let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
+        crate::descriptor::metal::wrap_gone_batch(&ids)
+    };
+    for v in views {
+        bury_view(v);
+    }
+    any_forgotten
+}
 
 #[derive(Clone, Copy, Default)]
 struct CachedWrap {
@@ -591,6 +953,7 @@ struct CachedWrap {
 struct WrapCache {
     active: u32,
     next: usize,
+    owned_epoch: u64,
     entries: [CachedWrap; 8],
 }
 
@@ -599,6 +962,7 @@ impl WrapCache {
         Self {
             active: 0,
             next: 0,
+            owned_epoch: 0,
             entries: [CachedWrap {
                 start: 0,
                 end: 0,
@@ -643,6 +1007,7 @@ impl WrapCacheGuard {
             let mut c = c.borrow_mut();
             if c.active == 0 {
                 c.next = 0;
+                c.owned_epoch = OWNED_SPAN_EPOCH.load(Ordering::Acquire);
                 for e in &mut c.entries {
                     e.end = 0;
                 }
@@ -703,9 +1068,10 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
         note_miss();
         return None;
     }
+    let cur_owned = OWNED_SPAN_EPOCH.load(Ordering::Acquire);
     if let Some(hit) = WRAP_CACHE.with(|c| {
         let c = c.borrow();
-        if c.active == 0 {
+        if c.active == 0 || c.owned_epoch != cur_owned {
             return None;
         }
         let end_need = va.checked_add(len.max(1))?;
@@ -733,8 +1099,11 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
     let mut is_single = true;
     let found = match place {
         Some(p) if (p.left as u64) < len => match span(&map, va as usize, len as usize) {
-            Some(span) => {
-                is_single = false;
+            Some((span, owned)) => {
+                // Owned spans are single contiguous MTLBuffers (`base_offset == 0`)
+                // invalidated by `OWNED_SPAN_EPOCH` and `MOVE_EPOCH`, so both
+                // `WRAP_CACHE` and `Recording::wrap_cache` can safely cache them.
+                is_single = owned;
                 Some(span)
             }
             None => {
@@ -743,19 +1112,36 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
                 place
             }
         },
+        Some(p) => {
+            let need = len.max(1);
+            if let Some(end) = (va as usize).checked_add(need as usize)
+                && let Some(canon) = find_covering_owned_span_fast(va as usize, end)
+            {
+                Some(canon)
+            } else {
+                Some(p)
+            }
+        }
         None => {
             MISSES.fetch_add(1, Ordering::Relaxed);
             note_miss();
             None
         }
-        other => other,
     };
     if let Some(p) = found {
         collect(p.handle);
         if is_single && (p.left as u64) >= len && p.wrap_offset <= va && p.wrap_offset <= p.offset && p.wrap_offset <= p.gpu {
+            let now_owned = OWNED_SPAN_EPOCH.load(Ordering::Acquire);
             WRAP_CACHE.with(|c| {
                 let mut c = c.borrow_mut();
                 if c.active > 0 {
+                    if c.owned_epoch != now_owned {
+                        c.next = 0;
+                        c.owned_epoch = now_owned;
+                        for e in &mut c.entries {
+                            e.end = 0;
+                        }
+                    }
                     let start = va - p.wrap_offset;
                     let end = va.saturating_add(p.left as u64);
                     let idx = c.next;
@@ -778,26 +1164,54 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
 
 /// A span holding `[va, va + len)`: one made already, else one made now
 /// over the run of adjacent wraps from the one holding `va` (`None` where a
-/// gap breaks the run, or Metal refuses it). Under `WRAPS`' lock (`map`).
-fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
+/// gap breaks the run, or Metal refuses it). Returns `(place, is_owned)`.
+/// Under `WRAPS`' lock (`map`).
+fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<(Place, bool)> {
     let end = va.checked_add(len)?;
-    let find_span = |spans: &BTreeMap<(usize, usize), Wrap>| -> Option<Place> {
+    if let Some(canon) = find_covering_owned_span_fast(va, end) {
+        return Some((canon, true));
+    }
+    let canonical = canonical_spans_on();
+    let find_span = |spans: &BTreeMap<(usize, usize), Wrap>| -> Option<(Place, bool)> {
+        if canonical
+            && let Some(key) = find_covering_owned_span_key(spans, va, end)
+        {
+            let w = &spans[&key];
+            w.used();
+            let offset = va - key.0;
+            return Some((
+                Place {
+                    handle: w.handle,
+                    offset: (w.base_offset + offset) as u64,
+                    wrap_offset: offset as u64,
+                    gpu: w.gpu + offset as u64,
+                    left: w.len - offset,
+                    id: w.id,
+                    wrap_id: w.wrap_id,
+                },
+                true,
+            ));
+        }
         let max_len = SPAN_MAX.load(Ordering::Relaxed) as usize;
         if len > max_len {
             return None;
         }
         let lowest = end.saturating_sub(max_len);
         let (&(start, _), w) = spans.range((lowest, 0)..=(va, usize::MAX)).rev().find(|&(&(s, l), _)| s + l >= end)?;
+        w.used();
         let offset = va - start;
-        Some(Place {
-            handle: w.handle,
-            offset: (w.base_offset + offset) as u64,
-            wrap_offset: offset as u64,
-            gpu: w.gpu + offset as u64,
-            left: w.len - offset,
-            id: w.id,
-            wrap_id: w.wrap_id,
-        })
+        Some((
+            Place {
+                handle: w.handle,
+                offset: (w.base_offset + offset) as u64,
+                wrap_offset: offset as u64,
+                gpu: w.gpu + offset as u64,
+                left: w.len - offset,
+                id: w.id,
+                wrap_id: w.wrap_id,
+            },
+            w.owned,
+        ))
     };
     {
         let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
@@ -832,7 +1246,7 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
     // physical-section MTLBuffer. Record a virtual span (zero Metal wrap, zero
     // residency churn) so unmapping any constituent view still invalidates
     // slots/typed views made from it.
-    let (wrap, new_handle) = if same_section {
+    let (mut wrap, new_handle) = if same_section {
         (
             Wrap {
                 len: run_len,
@@ -868,25 +1282,42 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
             Some((m, made.handle)),
         )
     };
-    let (w_handle, w_base, w_gpu, w_len, w_wrap_id) = (wrap.handle, wrap.base_offset, wrap.gpu, wrap.len, wrap.wrap_id);
+    let (w_handle, w_base, w_gpu, w_len, w_wrap_id, w_owned) =
+        (wrap.handle, wrap.base_offset, wrap.gpu, wrap.len, wrap.wrap_id, wrap.owned);
+    let mut w_id = None;
     let existing = {
         let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = find_span(&spans) {
             Some(p)
         } else if let Some(w) = spans.get(&(first, run_len)) {
+            w.used();
             let offset = va - first;
-            Some(Place {
-                handle: w.handle,
-                offset: (w.base_offset + offset) as u64,
-                wrap_offset: offset as u64,
-                gpu: w.gpu + offset as u64,
-                left: w.len - offset,
-                id: None,
-                wrap_id: w.wrap_id,
-            })
+            Some((
+                Place {
+                    handle: w.handle,
+                    offset: (w.base_offset + offset) as u64,
+                    wrap_offset: offset as u64,
+                    gpu: w.gpu + offset as u64,
+                    left: w.len - offset,
+                    id: w.id,
+                    wrap_id: w.wrap_id,
+                },
+                w.owned,
+            ))
         } else {
-            SPAN_MAX.fetch_max(run_len as u64, Ordering::Relaxed);
+            let is_owned_canon = w_owned && canonical;
+            if is_owned_canon {
+                wrap.id = super::pages::take_over_pages(first as u64, run_len as u64, wrap.gpu, None);
+                w_id = wrap.id;
+                record_subsumed_wraps(map, &spans, first, run_len, w_wrap_id);
+            }
             spans.insert((first, run_len), wrap);
+            SPAN_MAX.fetch_max(run_len as u64, Ordering::AcqRel);
+            if is_owned_canon {
+                sync_owned_index_from_spans(&spans);
+                OWNED_SPAN_EPOCH.fetch_add(1, Ordering::AcqRel);
+                MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
+            }
             None
         }
     };
@@ -899,15 +1330,18 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
         return Some(p);
     }
     let offset = va - first;
-    Some(Place {
-        handle: w_handle,
-        offset: (w_base + offset) as u64,
-        wrap_offset: offset as u64,
-        gpu: w_gpu + offset as u64,
-        left: w_len - offset,
-        id: None,
-        wrap_id: w_wrap_id,
-    })
+    Some((
+        Place {
+            handle: w_handle,
+            offset: (w_base + offset) as u64,
+            wrap_offset: offset as u64,
+            gpu: w_gpu + offset as u64,
+            left: w_len - offset,
+            id: w_id,
+            wrap_id: w_wrap_id,
+        },
+        w_owned,
+    ))
 }
 
 /// `WINMAC_METAL_WRAP_FAST=1` (off unless set). A
@@ -1713,26 +2147,65 @@ fn remove_in(map: &mut BTreeMap<usize, Wrap>, at: usize, len: usize) -> Removed 
 /// order, the spans' lock taken once.
 fn remove_ranges_in(map: &mut BTreeMap<usize, Wrap>, ranges: &[(usize, usize)]) -> Removed {
     let mut removed = Removed::default();
-    // Spans over any of it go first (with their typed views).
-    {
-        let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
-        for &(at, len) in ranges {
+    let mut gone_wids: Vec<u64> = Vec::new();
+    // Spans over any of it go first (with their typed views). Peek under a
+    // bounded read lock first so unrelated streaming unmaps skip `SPANS.write()`.
+    let span_max = SPAN_MAX.load(Ordering::Acquire) as usize;
+    let any_span_hit = if span_max > 0 {
+        let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
+        ranges.iter().any(|&(at, len)| {
             let end = at.saturating_add(len.max(1));
-            let gone: Vec<(usize, usize)> = spans.range(..(end, 0)).filter(|&(&(s, l), _)| s + l > at).map(|(&k, _)| k).collect();
-            for key in gone {
-                if let Some(w) = spans.remove(&key) {
-                    removed.any_unmapped = true;
-                    removed.needs_wait = true;
-                    if let Some(id) = w.id
-                        && super::pages::unmap_pair(id)
-                    {
-                        removed.ids.push(id);
-                    }
-                    removed.views.extend(crate::descriptor::metal::wrap_gone(w.wrap_id));
-                    if w.owned {
-                        removed.wraps.push(w);
+            let lowest = at.saturating_sub(span_max);
+            spans.range((lowest, 0)..(end, 0)).any(|(&(s, l), _)| s + l > at)
+        })
+    } else {
+        false
+    };
+    if any_span_hit {
+        let mut removed_spans: Vec<((usize, usize), Wrap)> = Vec::new();
+        {
+            let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
+            let mut any_owned_removed = false;
+            for &(at, len) in ranges {
+                let end = at.saturating_add(len.max(1));
+                let lowest = at.saturating_sub(span_max);
+                let gone: Vec<(usize, usize)> =
+                    spans.range((lowest, 0)..(end, 0)).filter(|&(&(s, l), _)| s + l > at).map(|(&k, _)| k).collect();
+                for key in gone {
+                    if let Some(w) = spans.remove(&key) {
+                        if w.owned {
+                            any_owned_removed = true;
+                        }
+                        removed_spans.push((key, w));
                     }
                 }
+            }
+            if any_owned_removed {
+                sync_owned_index_from_spans(&spans);
+            }
+            if spans.is_empty() {
+                SPAN_MAX.store(0, Ordering::Release);
+            }
+        }
+        let canonical = canonical_spans_on();
+        for (key, w) in removed_spans {
+            removed.any_unmapped = true;
+            removed.needs_wait = true;
+            if let Some(id) = w.id {
+                if w.owned && canonical {
+                    let (live, _) = super::pages::unmap(id, key.0 as u64, key.1 as u64, |lo, hi| {
+                        best_for_page_fast(map, lo as usize, hi as usize)
+                    });
+                    if live {
+                        removed.ids.push(id);
+                    }
+                } else if super::pages::unmap_pair(id) {
+                    removed.ids.push(id);
+                }
+            }
+            gone_wids.push(w.wrap_id);
+            if w.owned {
+                removed.wraps.push(w);
             }
         }
     }
@@ -1755,12 +2228,11 @@ fn remove_ranges_in(map: &mut BTreeMap<usize, Wrap>, ranges: &[(usize, usize)]) 
                     }
                     exposed = was_exposed;
                 }
-                let views = crate::descriptor::metal::wrap_gone(w.wrap_id);
+                gone_wids.push(w.wrap_id);
                 let touched = w.touched.load(Ordering::Acquire);
-                if touched || exposed || !views.is_empty() {
+                if touched || exposed {
                     removed.needs_wait = true;
                 }
-                removed.views.extend(views);
                 let w_len = w.len;
                 if w.owned {
                     removed.wraps.push(w);
@@ -1768,6 +2240,13 @@ fn remove_ranges_in(map: &mut BTreeMap<usize, Wrap>, ranges: &[(usize, usize)]) 
                 WRAPPED.fetch_sub(w_len as u64, Ordering::Relaxed);
             }
         }
+    }
+    if !gone_wids.is_empty() {
+        let (views, any_forgotten) = crate::descriptor::metal::wrap_gone_batch(&gone_wids);
+        if !views.is_empty() || any_forgotten {
+            removed.needs_wait = true;
+        }
+        removed.views.extend(views);
     }
     if removed.needs_wait {
         MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
@@ -2099,5 +2578,79 @@ mod tests {
             VirtualFree(base as *mut _, 0, MEM_RELEASE);
             VirtualFree(dst as *mut _, 0, MEM_RELEASE);
         }
+    }
+
+    static TEST_OWNED_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn find_covering_owned_span_prefers_largest_owned_over_virtual() {
+        let _guard = TEST_OWNED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const PAGE: usize = 64 << 10;
+        let base = 0x4000_0000usize;
+        let mk = |len, handle, gpu, owned, wrap_id| Wrap {
+            len,
+            handle,
+            base_offset: 0,
+            gpu,
+            id: None,
+            wrap_id,
+            owned,
+            touched: AtomicBool::new(true),
+            lazy: AtomicBool::new(false),
+        };
+        let mut spans = BTreeMap::new();
+        spans.insert((base, 8 * PAGE), mk(8 * PAGE, 10, 0x100_0000, false, 100));
+        spans.insert((base + 2 * PAGE, 2 * PAGE), mk(2 * PAGE, 20, 0x200_0000, true, 200));
+        spans.insert((base + PAGE, 6 * PAGE), mk(6 * PAGE, 30, 0x300_0000, true, 300));
+
+        sync_owned_index_from_spans(&spans);
+        let picked = find_covering_owned_span_index(base + 2 * PAGE + 128, base + 2 * PAGE + 256)
+            .expect("largest owned span must cover inner sub-range");
+        assert_eq!(picked.handle, 30, "must prefer largest owned span over smaller owned and virtual spans");
+        assert_eq!(picked.offset, (PAGE + 128) as u64);
+        assert_eq!(picked.gpu, 0x300_0000 + (PAGE + 128) as u64);
+        assert_eq!(picked.wrap_id, 300);
+
+        assert!(find_covering_owned_span_index(base, base + 64).is_none());
+        sync_owned_index_from_spans(&BTreeMap::new());
+    }
+
+    #[test]
+    fn owned_span_index_bitmap_bounds_and_lookup() {
+        let _guard = TEST_OWNED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const MIB: usize = 1 << 20;
+        let a = 0x8000_0000usize;
+        let b = 0x8400_0000usize; // 64 MiB above `a`, leaving a 60 MiB gap between them
+        let mk = |len, handle, gpu, wrap_id| Wrap {
+            len,
+            handle,
+            base_offset: 0,
+            gpu,
+            id: Some(7),
+            wrap_id,
+            owned: true,
+            touched: AtomicBool::new(true),
+            lazy: AtomicBool::new(false),
+        };
+        let mut spans = BTreeMap::new();
+        spans.insert((a, 4 * MIB), mk(4 * MIB, 11, 0x1100_0000, 1001));
+        spans.insert((b, 2 * MIB), mk(2 * MIB, 22, 0x2200_0000, 1002));
+        sync_owned_index_from_spans(&spans);
+
+        // Inside span `a` and span `b` hit via bitmap + index.
+        assert!(may_hit_owned_span_raw(a + 4096, a + 8192));
+        assert_eq!(find_covering_owned_span_index(a + 4096, a + 8192).map(|p| p.handle), Some(11));
+        assert_eq!(find_covering_owned_span_index(b + 1024, b + 2048).map(|p| p.handle), Some(22));
+
+        // Gap between `a` and `b`, below `lo`, above `hi`, and oversized requests reject lock-free.
+        assert!(!may_hit_owned_span_raw(a + 16 * MIB, a + 16 * MIB + 64));
+        assert!(!may_hit_owned_span_raw(a - MIB, a - MIB + 64));
+        assert!(!may_hit_owned_span_raw(b + 4 * MIB, b + 4 * MIB + 64));
+        assert!(!may_hit_owned_span_raw(a, a + 8 * MIB));
+
+        // Removing all owned spans clears count/bounds/bitmap back to 0.
+        sync_owned_index_from_spans(&BTreeMap::new());
+        assert_eq!(OWNED_SPAN_COUNT.load(Ordering::Acquire), 0);
+        assert!(!may_hit_owned_span_raw(a + 4096, a + 8192));
     }
 }

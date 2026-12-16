@@ -574,7 +574,11 @@ pub(crate) fn execute(queue: This, lists: &[This]) {
     super::pages::drain_bitmap();
     // What the title wrote into its heaps as bytes, before the lists that
     // index them run (as the D3D12 path syncs before each submission).
+    let _ = super::memory::drain_subsumed_wraps();
     crate::descriptor::sync_heaps();
+    if super::memory::drain_subsumed_wraps() {
+        crate::descriptor::sync_heaps();
+    }
     crate::descriptor::metal::refresh_shadow_typed();
     upload_viewed();
     complete();
