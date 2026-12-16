@@ -5,6 +5,73 @@ use anyhow::{Context, Result};
 use crate::{Console, Unimplemented};
 
 #[cfg(any(windows, test))]
+#[path = "vehicle_notch.rs"]
+mod vehicle_notch;
+#[cfg(any(windows, test))]
+#[path = "pad_audio.rs"]
+mod pad_audio;
+#[cfg(any(windows, test))]
+#[path = "pad_map.rs"]
+mod pad_map;
+
+#[cfg(any(windows, test))]
+const SERIES_1021: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+// Resolve the default at launch so switching back to Wine also restores
+// the normal layout defaults. An explicit style always takes precedence.
+#[cfg(any(windows, test))]
+fn prompt_mode(get: impl Fn(&str) -> Option<String>) -> Option<String> {
+    if let Some(style) = get("WINMAC_PROMPTS") {
+        return Some(style.trim().to_ascii_lowercase());
+    }
+    (get("WINMAC_DUALSENSE").as_deref() == Some("1")
+        && get("WINMAC_HOST_PADS").as_deref() != Some("0")
+        && get("WINMAC_GPU").is_some_and(|v| v.eq_ignore_ascii_case("metal"))
+        && !get("WINMAC_KEYMAP").is_some_and(|v| v.trim().eq_ignore_ascii_case("xbox")))
+    .then(|| "auto".to_owned())
+}
+
+#[test]
+fn native_pad_defaults_to_follow_input_without_overriding_a_choice() {
+    let mode = |overrides: &[(&str, &str)]| {
+        let mut env = std::collections::HashMap::from([("WINMAC_DUALSENSE", "1"), ("WINMAC_GPU", "metal")]);
+        env.extend(overrides.iter().copied());
+        prompt_mode(|key| env.get(key).map(|v| (*v).to_owned()))
+    };
+    assert_eq!(mode(&[]).as_deref(), Some("auto"));
+    assert_eq!(mode(&[("WINMAC_DUALSENSE_FEEDBACK", "0")]).as_deref(), Some("auto"));
+    for key in ["WINMAC_DUALSENSE", "WINMAC_HOST_PADS", "WINMAC_GPU"] {
+        assert_eq!(mode(&[(key, "0")]), None);
+    }
+    assert_eq!(mode(&[("WINMAC_KEYMAP", "xbox")]), None);
+    for choice in ["0", "keyboard", "xbox", "playstation", "nintendo", "auto"] {
+        assert_eq!(mode(&[("WINMAC_PROMPTS", choice)]).as_deref(), Some(choice));
+    }
+}
+
+#[cfg(any(windows, test))]
+fn playstation_prompts(request: Option<&str>, build: &str) -> bool {
+    if !matches!(request, Some("playstation" | "auto")) {
+        return false;
+    }
+    if build != SERIES_1021 {
+        println!("prompts        unsupported build, keeping original symbols");
+        return false;
+    }
+    true
+}
+
+#[test]
+fn playstation_icons_require_a_supported_mode_and_the_known_build() {
+    assert!(playstation_prompts(Some("playstation"), SERIES_1021));
+    assert!(playstation_prompts(Some("auto"), SERIES_1021));
+    assert!(!playstation_prompts(Some("auto"), "unknown"));
+    assert!(!playstation_prompts(None, SERIES_1021));
+    assert!(!playstation_prompts(Some("xbox"), SERIES_1021));
+    assert!(!playstation_prompts(Some("playstation"), "unknown"));
+}
+
+#[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "WINMAC_SKIP_CPU_CHECK";
 
 #[cfg(any(windows, test))]
@@ -75,8 +142,9 @@ pub fn run(
     winmac_hle::modules::fidelityfx::use_host_dir(cfg.fidelityfx_dir.as_deref());
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = winmac_loader::prepare(&original)?;
-    // Which build this is, for what is known about one build only (the controls).
-    let build = blake3::hash(&original).to_hex();
+    let build_hash = prepared.original_hash.to_hex();
+    let prompt_mode = prompt_mode(|key| std::env::var(key).ok());
+    let prompts = playstation_prompts(prompt_mode.as_deref(), build_hash.as_str());
     // The user's title profile, checked against this executable before the
     // image is mapped and any hook placed (winmac_core::profile). Nothing
     // reads it yet.
@@ -119,7 +187,6 @@ pub fn run(
     let images = cfg.cache_subdir("images")?;
     winmac_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = winmac_loader::load(&prepared, &images)?;
-    let title_hash = prepared.original_hash.to_hex();
     // Mapped: the patched bytes (the exe's size, 114 MB) are not needed.
     drop(prepared);
     winmac_hle::runtime::set_main_image(image.base());
@@ -128,47 +195,7 @@ pub fn run(
     let xbox = winmac_hle::modules::gameinput::xbox_layout();
     if !xbox {
         // SAFETY: `image` is the mapped title.
-        unsafe { winmac_hle::modules::title_controls::install(&build, image.base()) };
-    }
-    // Only this build has known icon movie offsets. Controller styles also work with legacy keys.
-    use winmac_game::prompts::{self, Style, hook};
-    const PROMPTS_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
-    let style = match std::env::var("WINMAC_PROMPTS").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
-        "xbox" => None,
-        "ps5" | "ps4" | "playstation" => Some(Style::PlayStation),
-        "nintendo" | "switch" => Some(Style::Nintendo),
-        _ => winmac_hle::modules::gameinput::bound_keys().map(|(keys, menu)| {
-            prompts::use_bound_keys(keys, menu);
-            if let Some(spin) = winmac_hle::modules::gameinput::spin_key() {
-                prompts::use_spin_key(spin);
-            }
-            Style::KeyCaps
-        }),
-    };
-    if !xbox && build.as_str() == PROMPTS_BUILD && let Some(style) = style {
-        let offsets = prompts::HookOffsets {
-            movie_address_builder: prompts::PointerOffset(0x62f_3388),
-            string_assign: prompts::CodeOffset(0xeb_ba60),
-            class_lookup: prompts::CodeOffset(0x58f_2b90),
-            // push rsi; push rdi; push rbx; sub rsp, 0x60
-            class_lookup_entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x60],
-        };
-        let mut styles = vec![style];
-        if style == Style::KeyCaps {
-            styles.push(Style::MenuKeys);
-        }
-        let pick = move || {
-            Some(if style == Style::KeyCaps && winmac_hle::modules::gameinput::menu_prompts() {
-                Style::MenuKeys
-            } else {
-                style
-            })
-        };
-        // SAFETY: the mapped, bound title image of that build; no title thread runs yet.
-        match unsafe { hook::install(&image, offsets, styles, Box::new(pick)) } {
-            Ok(()) => println!("prompts        {style:?}: hook placed"),
-            Err(refused) => println!("prompts        {style:?}: {refused}"),
-        }
+        unsafe { winmac_hle::modules::title_controls::install(&build_hash, image.base()) };
     }
     // mac, diagnostics: every thread's stack while a frame is overdue
     // (`WINMAC_METAL_HITCH_STACKS` with `WINMAC_METAL_HITCH_MS`; off unless set).
@@ -522,6 +549,78 @@ pub fn run(
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    // SAFETY: bound, before any title thread starts. The vehicle observer
+    // checks the original build, code locations and call before installing.
+    unsafe { vehicle_notch::install(&image, build_hash.as_str()) };
+    if build_hash.as_str() == SERIES_1021 && pad_audio::requested() {
+        // SAFETY: matching build, bound image, no title threads running yet.
+        match unsafe { pad_audio::install(&image) } {
+            Ok(()) => println!("DualSense      PadHaptics observer installed"),
+            Err(e) => println!("DualSense      PadHaptics unavailable ({e})"),
+        }
+    }
+    if build_hash.as_str() == SERIES_1021
+        && std::env::var("WINMAC_DUALSENSE_MAP").as_deref() == Ok("1")
+        && std::env::var("WINMAC_DUALSENSE").as_deref() == Ok("1")
+        && std::env::var("WINMAC_HOST_PADS").as_deref() != Ok("0")
+    {
+        // SAFETY: the original build hash and installation phase are checked above.
+        match unsafe { pad_map::install(&image) } {
+            Ok(()) => println!("DualSense      map gestures installed"),
+            Err(e) => println!("DualSense      map gestures unavailable ({e})"),
+        }
+    }
+    // Install the shared renderer once. Explicit Xbox layout keeps its original icons.
+    if !xbox && build_hash.as_str() == SERIES_1021 {
+        use winmac_game::prompts::{self, Style, hook};
+        use winmac_hle::modules::gameinput as input;
+        let mode = prompt_mode.unwrap_or_default();
+        let renderer: Option<(Vec<Style>, hook::Pick)> = if prompts && mode == "auto" {
+            input::prompts::enable();
+            Some((vec![Style::PlayStation, Style::KeyCaps, Style::MenuKeys], Box::new(input::prompts::current)))
+        } else {
+            let style = match mode.as_str() {
+                "xbox" | "0" => None,
+                "ps5" | "ps4" | "playstation" => Some(Style::PlayStation),
+                "nintendo" | "switch" => Some(Style::Nintendo),
+                _ => input::bound_keys().map(|(keys, menu)| {
+                    prompts::use_bound_keys(keys, menu);
+                    if let Some(spin) = input::spin_key() {
+                        prompts::use_spin_key(spin);
+                    }
+                    Style::KeyCaps
+                }),
+            };
+            style.map(|style| {
+                let mut styles = vec![style];
+                if style == Style::KeyCaps {
+                    styles.push(Style::MenuKeys);
+                }
+                let pick = move || Some(if style == Style::KeyCaps && input::menu_prompts() {
+                    Style::MenuKeys
+                } else {
+                    style
+                });
+                (styles, Box::new(pick) as hook::Pick)
+            })
+        };
+        if let Some((styles, pick)) = renderer {
+            // Series 1.0.2.1, from prex-xo's WinMac prompt port (a16f0bf).
+            let offsets = prompts::HookOffsets {
+                movie_address_builder: prompts::PointerOffset(0x62f_3388),
+                string_assign: prompts::CodeOffset(0xeb_ba60),
+                class_lookup: prompts::CodeOffset(0x58f_2b90),
+                class_lookup_entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x60],
+            };
+            // SAFETY: exact build checked above. The image is bound before title startup.
+            match unsafe { hook::install(&image, offsets, styles, pick) } {
+                Ok(()) if mode == "auto" => println!("prompts        live keyboard / PlayStation / Xbox"),
+                Ok(()) if prompts => println!("prompts        PlayStation symbols enabled"),
+                Ok(()) => println!("prompts        hook placed"),
+                Err(why) => println!("prompts        symbols unavailable ({why})"),
+            }
+        }
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(0);
@@ -529,7 +628,7 @@ pub fn run(
     // The supported build's range allocator and rain height range races
     // (`WINMAC_RANGE_FIX`, `WINMAC_RAIN_RANGE_FIX`).
     // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { crate::title_fixes::install(title_hash.as_str(), image.base()) };
+    unsafe { crate::title_fixes::install(build_hash.as_str(), image.base()) };
     // mac (`WINMAC_METAL_RT=1`): the title's calls into its ray-tracing structure
     // builder are observed.
     if winmac_hle::bvh::wanted() {
@@ -540,7 +639,7 @@ pub fn run(
             crate::hooks::bvh_memory(image.base());
         }
     }
-    crate::hooks::render_mode(image.base(), title_hash.as_str());
+    crate::hooks::render_mode(image.base(), build_hash.as_str());
     // `WINMAC_CROWD_DENSITY`, `WINMAC_TRAFFIC_DENSITY`, `WINMAC_DRAW_SCALE`: nothing is placed with none set.
     crate::hooks::population(image.base());
     crate::hooks::draw_scale(image.base());
@@ -573,8 +672,9 @@ pub fn run(
     }
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
-    let code = main
-        .join()
+    let joined = main.join();
+    winmac_hle::modules::gameinput::stop_dualsense();
+    let code = joined
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
     Ok(code)

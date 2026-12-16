@@ -32,6 +32,7 @@ pub(super) fn section(page: Page) -> &'static str {
     match page {
         Page::Picture => "picture",
         Page::Controls => "controls",
+        Page::DualSense => "dualsense",
     }
 }
 
@@ -143,7 +144,7 @@ pub(super) fn when(when: When) -> String {
 /// default, which leaves what the launcher sets.
 pub(super) fn default_text() -> String {
     let mut out = String::from(
-        "; WinMac's settings for this title: the native Metal backend's picture options and the mouse.
+        "; WinMac picture and input settings for this title.
 ; The title's own settings stay the title's.
 ;
 ; `default` leaves what the launcher's environment variables set: with every key at default this file
@@ -152,11 +153,12 @@ pub(super) fn default_text() -> String {
 ; listed are reported in the log and ignored.
 ",
     );
-    for page in [Page::Picture, Page::Controls] {
+    for page in [Page::Picture, Page::Controls, Page::DualSense] {
         out.push('\n');
         match page {
             Page::Picture => out.push_str("; Picture: the native Metal backend's options.\n"),
             Page::Controls => out.push_str("; Controls: the mouse.\n"),
+            Page::DualSense => out.push_str("; Feedback for a native DualSense only.\n"),
         }
         out.push_str(&format!("[{}]\n", section(page)));
         for s in SETTINGS.iter().filter(|s| s.page == page) {

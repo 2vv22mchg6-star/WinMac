@@ -1,0 +1,83 @@
+// The bridge only reads volume. The helper owns the saved level and restores
+// it on pipe EOF, including TerminateProcess and crashes that skip shutdown.
+#pragma once
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static bool usb_adjust_volume;
+static int volume_writer = -1;
+// Main queue only. Closing the pipe starts restoration, which can outlive
+// the connection. Do not adopt the old temporary level as a new baseline.
+static NSMutableSet<NSString *> *volume_guards;
+
+static bool volume_restoring(AudioDeviceID device)
+{
+    if (!volume_guards.count) return false;
+    NSString *uid = output_uid(device);
+    return !uid.length || [volume_guards containsObject:uid];
+}
+
+static void release_volume(void)
+{
+    if (volume_writer >= 0) close(volume_writer);
+    volume_writer = -1;
+}
+
+#ifndef WM_USB_MOCK
+static void watch_volume_guard(pid_t pid, NSString *uid)
+{
+    if (!volume_guards) volume_guards = [NSMutableSet set];
+    [volume_guards addObject:uid];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [volume_guards removeObject:uid];
+        });
+    });
+}
+#endif
+
+static int start_volume_guard(AudioDeviceID device, NSString *uid)
+{
+#ifdef WM_USB_MOCK
+    return mock_volume_guard(device);
+#else
+    Dl_info info;
+    if (!dladdr((void *)&start_volume_guard, &info) || !info.dli_fname || info.dli_fname[0] != '/') return -1;
+    NSString *dir = [NSString stringWithUTF8String:info.dli_fname].stringByDeletingLastPathComponent;
+    NSString *path = [dir stringByAppendingPathComponent:@"dualsense-volume"];
+    if (!uid.length || !path.length) return -1;
+    char number[16];
+    snprintf(number, sizeof(number), "%u", device);
+    char *args[] = {(char *)path.fileSystemRepresentation, number, (char *)uid.UTF8String, NULL};
+    char *env[] = {NULL};
+    int fds[2];
+    if (pipe(fds)) return -1;
+    pid_t pid;
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attr;
+    if (posix_spawn_file_actions_init(&actions)) goto failed;
+    if (posix_spawnattr_init(&attr)) {
+        posix_spawn_file_actions_destroy(&actions);
+        goto failed;
+    }
+    int error = fcntl(fds[1], F_SETFD, FD_CLOEXEC) ||
+        posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT) ||
+        posix_spawn_file_actions_adddup2(&actions, fds[0], STDIN_FILENO) ||
+        posix_spawn_file_actions_addinherit_np(&actions, STDERR_FILENO) ||
+        posix_spawn(&pid, args[0], &actions, &attr, args, env);
+    posix_spawn_file_actions_destroy(&actions);
+    posix_spawnattr_destroy(&attr);
+    if (error) goto failed;
+    close(fds[0]);
+    watch_volume_guard(pid, uid);
+    return fds[1];
+failed:
+    close(fds[0]);
+    close(fds[1]);
+    return -1;
+#endif
+}

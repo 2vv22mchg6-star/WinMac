@@ -1,10 +1,12 @@
 //! The layer's own options the settings file and the menu over the game
 //! offer (`crate::settings`): the native Metal backend's picture options
-//! and the mouse. Each left at default is as its environment variable
+//! and input controls. Each left at default is as its environment variable
 //! says, which the launcher sets (`WINMAC_FIDELITYFX_METALFX`,
 //! `WINMAC_METALFX_FG`, `WINMAC_METALFX_FG_CLEAN`,
 //! `WINMAC_METAL_PRESENT_FILTER`, `WINMAC_METAL_FPS_OVERLAY`,
 //! `WINMAC_MOUSE_SENS`). None of them is a setting of the title's.
+
+use winmac_gpu::dualsense::Control as Feedback;
 
 /// What an option sets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +30,9 @@ pub enum Target {
     /// One of the mouse controls (`crate::modules::gameinput`, its
     /// `controls`; the Controls page).
     Control(Control),
+    /// Options for the native Apple GameController route.
+    DualSense(Feedback),
+    TestSpeaker,
 }
 
 /// The controls the Controls page sets (`crate::modules::gameinput`).
@@ -67,6 +72,7 @@ pub enum Page {
     Picture,
     /// The mouse.
     Controls,
+    DualSense,
 }
 
 /// One value offered: its text in the file and the menu, and the number
@@ -96,6 +102,10 @@ const fn c(text: &'static str, value: f64) -> Choice {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+const STRENGTH: &[Choice] = &[
+    c("off", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("5", 5.0),
+    c("6", 6.0), c("7", 7.0), c("8", 8.0), c("9", 9.0), c("10", 10.0),
+];
 
 /// Every option, in the file's and the menu's order.
 pub const SETTINGS: &[Setting] = &[
@@ -225,4 +235,152 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
     },
+    Setting {
+        key: "dualsense_grip",
+        page: Page::DualSense,
+        label: "Grip vibration",
+        about: "Adjust both grips from off to 10. Trigger vibration and resistance have their own settings.",
+        target: Target::DualSense(Feedback::Grip),
+        choices: STRENGTH,
+        when: When::Now,
+    },
+    Setting {
+        key: "dualsense_boost",
+        page: Page::DualSense,
+        label: "Soft vibration boost",
+        about: "Make faint grip vibrations easier to feel. Silence stays silent and full-strength impacts stay the same.",
+        target: Target::DualSense(Feedback::Boost),
+        choices: &[c("off", 0.0), c("light", 1.0), c("medium", 2.0), c("high", 3.0)],
+        when: When::Now,
+    },
+    Setting {
+        key: "dualsense_pulses",
+        page: Page::DualSense,
+        label: "Short grip pulses",
+        about: "Keep brief grip vibrations that would otherwise end between controller updates.",
+        target: Target::DualSense(Feedback::Pulses),
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "dualsense_split",
+        page: Page::DualSense,
+        label: "Grip routing",
+        about: "Split sends low tones left and high tones right. Falls back to combined when separate grips are unavailable.",
+        target: Target::DualSense(Feedback::Split),
+        choices: &[c("combined", 0.0), c("split", 1.0)],
+        when: When::Now,
+    },
+    Setting {
+        key: "dualsense_trigger",
+        page: Page::DualSense,
+        label: "Trigger vibration",
+        about: "Adjust L2 and R2 vibration from off to 10. Resistance takes priority while a vehicle stop is active.",
+        target: Target::DualSense(Feedback::Trigger),
+        choices: STRENGTH,
+        when: When::Now,
+    },
+    Setting {
+        key: "dualsense_resistance",
+        page: Page::DualSense,
+        label: "Vehicle resistance",
+        about: "Adjust the strength of the accelerator and brake stops near 70% travel.",
+        target: Target::DualSense(Feedback::Resistance),
+        choices: &[c("off", 0.0), c("10%", 10.0), c("15%", 15.0), c("20%", 20.0),
+                   c("25%", 25.0), c("30%", 30.0), c("35%", 35.0), c("40%", 40.0)],
+        when: When::Now,
+    },
+    Setting {
+        key: "dualsense_speed_limiter",
+        page: Page::DualSense,
+        label: "Adaptive speed limiter",
+        about: "Follow the road speed target while accelerating. Brake or squeeze R2 to 88% to override. Vehicle resistance is separate.",
+        target: Target::DualSense(Feedback::Limiter),
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "dualsense_adaptive",
+        page: Page::DualSense,
+        label: "Adaptive resistance",
+        about: "Strength of game trigger effects outside vehicles. Vehicle stops and trigger vibration have separate controls.",
+        target: Target::DualSense(Feedback::Adaptive),
+        choices: STRENGTH,
+        when: When::Now,
+    },
+    Setting {
+        key: "dualsense_light",
+        page: Page::DualSense,
+        label: "Light bar",
+        about: "Follow game colors, restore the system color, turn the light off or use a fixed color. Custom uses the launch RGB value.",
+        target: Target::DualSense(Feedback::Light),
+        choices: &[c("system", 0.0), c("game", 1.0), c("custom", 2.0), c("off", 3.0),
+                   c("blue", 4.0), c("red", 5.0), c("amber", 6.0), c("white", 7.0)],
+        when: When::Now,
+    },
+    Setting {
+        key: "dualsense_audio",
+        page: Page::DualSense,
+        label: "USB haptics",
+        about: "Trace measures haptic audio without playing it. USB replaces grip rumble on a supported wired pad. Experimental.",
+        target: Target::DualSense(Feedback::Audio),
+        choices: &[c("off", 0.0), c("trace", 1.0), c("USB", 2.0)],
+        when: When::Now,
+    },
+    Setting {
+        key: "dualsense_gain",
+        page: Page::DualSense,
+        label: "USB strength",
+        about: "Lower this for gentler USB vibration. Off also mutes the controller speaker.",
+        target: Target::DualSense(Feedback::Gain),
+        choices: STRENGTH,
+        when: When::Now,
+    },
+    Setting {
+        key: "dualsense_controller_speaker",
+        page: Page::DualSense,
+        label: "Controller speaker",
+        about: "Copy supported game sounds to the wired pad. Normal speakers keep game audio. Off mutes all controller speaker sounds.",
+        target: Target::DualSense(Feedback::Speaker),
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "dualsense_scanner",
+        page: Page::DualSense,
+        label: "Police scanner",
+        about: "Dispatch plays when the game sends it. Automatic adds nearby radio during quiet periods. Off mutes only the scanner.",
+        target: Target::DualSense(Feedback::Scanner),
+        choices: &[c("off", 0.0), c("Dispatch", 1.0), c("Environmental radio", 2.0), c("Automatic", 3.0)],
+        when: When::Now,
+    },
+    Setting {
+        key: "dualsense_speaker_level",
+        page: Page::DualSense,
+        label: "Speaker volume",
+        about: "Controller speaker only. Zero mutes the copy. Grip strength and the Mac volume stay unchanged.",
+        target: Target::DualSense(Feedback::SpeakerLevel),
+        choices: STRENGTH,
+        when: When::Now,
+    },
+    Setting {
+        key: "dualsense_touchpad",
+        page: Page::DualSense,
+        label: "Touchpad",
+        about: "Drag the open map with one finger, pinch with two. Swipes tap the D-pad outside the map. Clicking always sends View.",
+        target: Target::DualSense(Feedback::Touchpad),
+        choices: &[c("click", 0.0), c("map", 1.0), c("swipes", 2.0), c("both", 3.0)],
+        when: When::Now,
+    },
 ];
+
+// Menu only. Never include this action in the settings file.
+pub(super) static TEST_SPEAKER: Setting = Setting {
+    key: "",
+    page: Page::DualSense,
+    label: "Test speaker",
+    about: "Enable Controller speaker and USB playback. Leave the pad jack empty. Press Cross or Enter for two notes even with Police scanner off.",
+    target: Target::TestSpeaker,
+    choices: &[],
+    when: When::Now,
+};
