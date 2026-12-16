@@ -865,6 +865,9 @@ pub struct Options {
     /// on the midpoint of two f16s (one f16 ulp; `lower::host16` says when).
     /// The shader cache keys on it. Mac.
     pub f16_host: bool,
+    /// The backend guarantees native float-to-half RNE with gradual underflow.
+    /// Only known nearest-even sites are eligible. Takes precedence over f16_host.
+    pub native_f16_rne: bool,
     /// Quad permutations of pixel and mesh programs (DPP `quad_perm`,
     /// `ds_swizzle_b32` within the quad) as one `QuadOp` where the pattern
     /// swaps lanes across X, Y or the diagonal, one `QuadReadLaneAt` where
@@ -1662,6 +1665,7 @@ fn emit_form_with(
             across: options.halves_across,
             wide_loads: options.wide_loads,
             f16_host: options.f16_host,
+            native_f16_rne: options.native_f16_rne,
             quad_swap: options.quad_swap,
             bvh_miss: options.bvh_miss,
             bvh_branch: options.bvh_branch,

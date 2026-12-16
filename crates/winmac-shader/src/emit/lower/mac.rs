@@ -199,6 +199,9 @@ pub(crate) struct Mac {
     /// where the host rounds to nearest even and keeps f16 denormals, but
     /// for a fused multiply-add whose f32 sum lands on an f16 midpoint.
     pub f16_host: bool,
+    /// The backend guarantees native float-to-half RNE with gradual underflow.
+    /// Only known nearest-even sites are eligible. Takes precedence over f16_host.
+    pub native_f16_rne: bool,
     /// Quad permutations that are a swap, a broadcast or the identity as
     /// one quad operation or none ([`super::quad_swap`],
     /// `emit::Options::quad_swap`). Exact.

@@ -174,6 +174,8 @@ pub(crate) mod flags {
     /// before a pixel program runs (`lower::mac`). No `SFI0` feature bit.
     pub const EARLY_DEPTH_STENCIL: u64 = 1 << 3;
     pub const RAW_BUFFERS: u64 = 1 << 4;
+    /// LowPrecisionPresent and UseNativeLowPrecision must be set together.
+    pub const NATIVE16: u64 = (1 << 5) | (1 << 23);
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     /// UAVs in a vertex, geometry or mesh program.
@@ -734,6 +736,7 @@ impl Shader {
             (flags::SAMPLER_HEAP, uses.sampler_heap),
             (flags::WAVE_OPS, uses.wave),
             (flags::INT64, uses.int64),
+            (flags::NATIVE16, uses.native16),
         ] {
             self.flags = if used { self.flags | flag } else { self.flags & !flag };
         }
@@ -1072,7 +1075,7 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
-        let bitcode = self.m.write();
+        let bitcode = self.m.write_with_uses(uses);
         #[cfg(test)]
         if let Some(before) = check {
             opt::check::after(&self.m, before, &bitcode, clean_in_tests() != 0);
@@ -1087,6 +1090,9 @@ impl Shader {
         dxil.extend(&bitcode);
 
         let mut features = 0u64;
+        if uses.native16 {
+            features |= 0x4_0000; // D3D_SHADER_REQUIRES_NATIVE_16BIT_OPS
+        }
         if self.flags & flags::UAVS_EVERY_STAGE != 0 {
             features |= 0x4;
         }
