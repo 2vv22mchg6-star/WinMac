@@ -1307,6 +1307,72 @@ fn wrap_opens_write_watch_pages_for_gpu_writes() {
     unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
 }
 
+/// Time allocation and release only. Keep one live buffer and alternate
+/// which mode goes first so both sample the same warmed heap.
+#[test]
+#[ignore = "a timing"]
+fn blit_scratch_allocation_cost() {
+    let Some(m) = bridge("blit_scratch_allocation_cost") else { return };
+    for len in [65536, 4 << 20] {
+        let mut times = [Vec::new(), Vec::new()];
+        for round in 0..12 {
+            for index in [round % 2, 1 - round % 2] {
+                let start = Instant::now();
+                for _ in 0..32 {
+                    let b = m.allocate_buffer(len, [0, 3][index]).expect("buffer");
+                    m.release(b.handle);
+                }
+                if round != 0 {
+                    times[index].push(start.elapsed() / 32);
+                }
+            }
+        }
+        for samples in &mut times {
+            samples.sort();
+        }
+        eprintln!("{len} bytes, median per buffer: clear {:?}, scratch {:?}", times[0][5], times[1][5]);
+    }
+}
+
+/// A 63 x 31 BC3 surface occupies 16 x 8 whole blocks, including both partial edges.
+#[test]
+fn blit_scratch_preserves_partial_bc_blocks() {
+    let Some(m) = bridge("blit_scratch_preserves_partial_bc_blocks") else { return };
+    let texture = |format, width, height| m.texture(TextureArgs {
+        kind: texture::kind::TWO, format, width, height, usage: 1, storage: 2, ..Default::default()
+    }).expect("texture");
+    let raw = texture(format::mtl::RGBA32_UINT, 16, 8);
+    let bc = texture(format::mtl::BC3_RGBA, 63, 31);
+    let image = 256 * 8;
+    let io = m.new_buffer(65536).expect("input and output");
+    let scratch = m.blit_scratch(image).expect("scratch");
+    // SAFETY: the CPU owns this buffer until submission.
+    let input = unsafe { std::slice::from_raw_parts_mut(io.cpu as *mut u8, image) };
+    for (i, b) in input.iter_mut().enumerate() {
+        *b = (i % 251) as u8;
+    }
+    let errors = m.errors();
+    let mut s = Stream::default();
+    let bytes = image as u64;
+    s.upload(io.handle, 0, 256, bytes, raw.handle, 0, 0, [0; 3], [16, 8, 1]);
+    s.fill(scratch, 0, bytes, 0xff);
+    s.barrier();
+    s.download(raw.handle, 0, 0, [0; 3], [16, 8, 1], scratch, 0, 256, bytes);
+    s.barrier();
+    s.upload(scratch, 0, 256, bytes, bc.handle, 0, 0, [0; 3], [63, 31, 1]);
+    s.barrier();
+    s.download(bc.handle, 0, 0, [0; 3], [63, 31, 1], io.handle, bytes, 256, bytes);
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+    assert_eq!(m.errors(), errors);
+    // SAFETY: the readback follows the input in the same live buffer, after completion.
+    let output = unsafe { std::slice::from_raw_parts((io.cpu as *const u8).add(image), image) };
+    assert_eq!(output, input);
+    for handle in [raw.handle, bc.handle, io.handle, scratch] {
+        m.release(handle);
+    }
+}
+
 /// The depth plane of a combined depth-stencil texture moves to and from a
 /// buffer, as a copy between D32_FLOAT_S8X24 and D32_FLOAT bounces it
 /// (`list::metal`, `copy_region_inner`): a cleared depth comes back out of a
@@ -1341,9 +1407,13 @@ fn a_depth_stencil_textures_depth_plane_copies_into_a_depth_texture_through_a_bu
     s.pass(&[], Some((clear(ds.handle), 0.75)), Some((clear(ds.handle), 0x5a)), (w, h), 1, 1);
     s.end_pass();
     s.barrier();
-    s.download(ds.handle, 0, 0, [0; 3], [w, h, 1], wrapped.handle, 0, row, image);
+    let scratch = m.blit_scratch(image as usize).expect("depth scratch");
+    s.fill(scratch, 0, image, 0xff);
     s.barrier();
-    s.upload(wrapped.handle, 0, row, image, d.handle, 0, 0, [0; 3], [w, h, 1]);
+    s.download(ds.handle, 0, 0, [0; 3], [w, h, 1], scratch, 0, row, image);
+    s.barrier();
+    s.copy((scratch, 0), (wrapped.handle, 0), image);
+    s.upload(scratch, 0, row, image, d.handle, 0, 0, [0; 3], [w, h, 1]);
     s.barrier();
     s.download(d.handle, 0, 0, [0; 3], [w, h, 1], wrapped.handle, BACK, row, image);
     let serial = m.submit(&mut s).expect("submit");
@@ -1356,7 +1426,7 @@ fn a_depth_stencil_textures_depth_plane_copies_into_a_depth_texture_through_a_bu
     assert!(words[..texels].iter().all(|&x| x == want), "the depth plane read out of the depth-stencil texture");
     let back = (BACK / 4) as usize;
     assert!(words[back..back + texels].iter().all(|&x| x == want), "the depth texture it was copied into");
-    for handle in [ds.handle, d.handle, wrapped.handle] {
+    for handle in [ds.handle, d.handle, wrapped.handle, scratch] {
         m.release(handle);
     }
 }

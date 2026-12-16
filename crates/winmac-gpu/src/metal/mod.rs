@@ -301,14 +301,15 @@ impl Metal {
     /// Allocates a shared, untracked Metal buffer of `len` zeroed bytes,
     /// resident until released (directly or via its owning heap).
     pub(crate) fn new_buffer(&self, len: usize) -> Option<SharedBuffer> {
-        let mut a = NewBufferArgs { len: len as u64, ..Default::default() };
-        // SAFETY: the entry's struct.
-        unsafe { self.bridge.call(Call::NewBuffer, &mut a) };
-        (a.ok != 0 && a.cpu != 0).then_some(SharedBuffer {
-            handle: a.handle,
-            gpu: a.gpu,
-            cpu: a.cpu as usize,
-        })
+        self.allocate_buffer(len, 0)
+    }
+
+    /// Only expose the GPU handle. The download must write every block
+    /// the following upload reads, including partial edge blocks.
+    pub(crate) fn blit_scratch(&self, bytes: usize) -> Option<Handle> {
+        static SKIP_CLEAR: OnceLock<bool> = OnceLock::new();
+        let skip = *SKIP_CLEAR.get_or_init(|| crate::switch::on("WINMAC_METAL_BLIT_SCRATCH"));
+        self.allocate_buffer(bytes.next_multiple_of(1 << 16), if skip { 3 } else { 0 }).map(|b| b.handle)
     }
 
     /// As [`Metal::new_buffer`], but the buffer is of its own (in no heap)
@@ -316,10 +317,15 @@ impl Metal {
     /// [`Metal::make_resident`]. A page of it nothing writes does not exist
     /// until then (`WINMAC_METAL_ALIAS_LAZY`).
     pub(crate) fn new_buffer_deferred(&self, len: usize) -> Option<SharedBuffer> {
-        let mut a = NewBufferArgs { len: len as u64, ok: 2, ..Default::default() };
+        self.allocate_buffer(len, 2)
+    }
+
+    // Call 16 replaces its input mode with the success flag.
+    fn allocate_buffer(&self, len: usize, mode: u64) -> Option<SharedBuffer> {
+        let mut a = NewBufferArgs { len: len as u64, ok: mode, ..Default::default() };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::NewBuffer, &mut a) };
-        (a.ok != 0 && a.cpu != 0).then_some(SharedBuffer {
+        (a.ok == 1 && a.cpu != 0).then_some(SharedBuffer {
             handle: a.handle,
             gpu: a.gpu,
             cpu: a.cpu as usize,

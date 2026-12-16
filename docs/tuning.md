@@ -337,6 +337,7 @@ If memory is tight or textures turn to coloured noise:
 | Variable | Effect |
 |---|---|
 | `WINMAC_METAL_TEX_MIP_DROP=0..3` | Leaves out the finest levels of large textures (saves memory, less sharp). Default 0 |
+| `WINMAC_METAL_BLIT_SCRATCH=1` | Experimental, off by default. Skip the CPU clear between allocation and paired GPU copies for block-compressed formats and depth planes. Set to 0 if those copies show artifacts. |
 | `WINMAC_METAL_BUDGET_GB=<n>` | Above this the device gives empty heaps back at once |
 | `WINMAC_METAL_GOVERNOR=1` | Frees unused textures when the device nears its working set, and refuses a settings change that resets the frame with less than 1.5 GiB of room. The `16gb` set turns it on (`0` turns it off). Its line once a minute says how much of the use is outside the residency set: that part is counted, and no pass can free it |
 | `WINMAC_TRIM_DEFER=1` | Experimental, off by default. With mip handles on the card, defer the submission-time cache check if the store is busy. After three consecutive deferrals the next check waits for the lock. Releasing a texture still enforces the cache limit. |
