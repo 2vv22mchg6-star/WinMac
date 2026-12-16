@@ -71,8 +71,10 @@ This page appears with a connected native DualSense and feedback enabled. Xbox a
 keep their existing controls. Press **F10** or click the touchpad and Options together. Use **L1/R1** to
 change pages, **Cross** to edit, the D-pad to choose, and **Cross** again to apply. **Circle** cancels
 an edit. Disconnecting the pad hides the page and cancels any unfinished change.
-After closing the panel, release a button or trigger you held through the close before using
-it again. The other controls work immediately, even with a drifting stick.
+After closing the panel with a native DualSense, release any held button, stick or trigger
+before using that control again. Other controls work immediately. Wine input retains the
+usual wait for all keys and pads to return to rest. Sticks and triggers within 25% of
+neutral count as released.
 The menu drops queued button taps, trigger peaks and steering left over from before it opened.
 The first gameplay poll also discards the menu's buffered neutral input.
 

@@ -161,7 +161,15 @@ fn virtual_key(name: &str) -> Option<u8> {
     })
 }
 
-/// The panel always consumes its closing poll. After that, mask only
+// Match the existing F10 release threshold for sticks and triggers.
+const MENU_REST: f32 = 0.25;
+
+fn off_rest(pad: &PadState) -> bool {
+    pad.buttons != 0 || [pad.left_trigger, pad.right_trigger, pad.left_x,
+        pad.left_y, pad.right_x, pad.right_y].iter().any(|v| v.abs() > MENU_REST)
+}
+
+/// The panel always consumes its closing poll. On a native connection, mask only
 /// controls held through the close, per device. A missing release can
 /// never stall other keys, axes, or players. Never resume held throttle.
 #[derive(Default)]
@@ -177,21 +185,34 @@ struct MenuRelease {
 struct HeldControls {
     buttons: u32,
     triggers: [bool; 2],
+    sticks: [bool; 2],
 }
 
 impl HeldControls {
     fn filter(&mut self, taken: bool, pad: &mut PadState) {
         if taken {
             self.buttons = pad.buttons;
-            self.triggers = [pad.left_trigger > 0.05, pad.right_trigger > 0.05];
+            self.triggers = [pad.left_trigger > MENU_REST, pad.right_trigger > MENU_REST];
+            self.sticks = [
+                pad.left_x.abs() > MENU_REST || pad.left_y.abs() > MENU_REST,
+                pad.right_x.abs() > MENU_REST || pad.right_y.abs() > MENU_REST,
+            ];
             *pad = PadState::default();
             return;
+        }
+        for (held, (x, y)) in self.sticks.iter_mut().zip([
+            (&mut pad.left_x, &mut pad.left_y), (&mut pad.right_x, &mut pad.right_y),
+        ]) {
+            if *held {
+                *held = x.abs() > MENU_REST || y.abs() > MENU_REST;
+                (*x, *y) = (0., 0.);
+            }
         }
         self.buttons &= pad.buttons;
         pad.buttons &= !self.buttons;
         for (held, value) in self.triggers.iter_mut().zip([&mut pad.left_trigger, &mut pad.right_trigger]) {
             if *held {
-                *held = *value > 0.05;
+                *held = *value > MENU_REST;
                 *value = 0.0;
             }
         }
@@ -919,9 +940,15 @@ impl Hub {
         if dualsense::enabled() {
             winmac_gpu::dualsense::menu_active(taken);
         }
-        let scripted: &[KeyState] = if taken { &[] } else { &scripted };
         let events = {
             let mut state = self.state();
+            // Keep Wine's original all-controls-at-rest barrier. A device
+            // switch must never transfer that barrier to a replacement pad.
+            let release = &state.menu_release;
+            let waiting = connection == 0 && release.connection == 0 && release.taken
+                && (!keys.is_empty() || pads.iter().flatten().any(off_rest));
+            let taken = taken || waiting;
+            let scripted: &[KeyState] = if taken { &[] } else { &scripted };
             // Samples queued before F10 must not leak through a neutral poll.
             // Also discard the menu's last neutral hold on the first gameplay
             // poll, and never replay a previous controller's latched input.
@@ -2644,6 +2671,7 @@ mod tests {
     #[derive(Default)]
     struct FakeHost {
         trigger_motors: bool,
+        connection: u64,
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         scripted: Vec<KeyState>,
@@ -2653,6 +2681,9 @@ mod tests {
     struct Fake(Arc<Mutex<FakeHost>>);
 
     impl Source for Fake {
+        fn native_connection(&self) -> u64 {
+            self.0.lock().unwrap().connection
+        }
         fn trigger_motors(&self) -> bool {
             self.0.lock().unwrap().trigger_motors
         }
@@ -2668,6 +2699,48 @@ mod tests {
         fn rumble(&mut self, slot: usize, levels: [u16; 4]) {
             self.0.lock().unwrap().rumble.push((slot, levels));
         }
+    }
+
+    #[test]
+    fn f10_tolerates_drift_and_waits_for_held_sticks() {
+        for value in [0.06, 0.2, 0.25] {
+            let rest = PadState { left_trigger: value, right_x: -value, ..PadState::default() };
+            assert!(!off_rest(&rest));
+            let active = PadState { left_trigger: 0.75, right_y: -0.8, ..rest };
+            assert!(off_rest(&active));
+            let mut held = HeldControls::default();
+            let mut sample = active;
+            held.filter(true, &mut sample);
+            sample = active;
+            held.filter(false, &mut sample);
+            assert_eq!(sample, PadState::default());
+            sample = rest;
+            held.filter(false, &mut sample);
+            sample = active;
+            held.filter(false, &mut sample);
+            assert_eq!(sample, active);
+        }
+    }
+
+    #[test]
+    fn f10_wine_waits_for_neutral_before_resuming() {
+        let (hub, host) = fake_with(false);
+        let poll = |right_x, left_trigger, buttons, taken| {
+            host.lock().unwrap().pads[0] = Some(PadState {
+                right_x, left_trigger, buttons, ..PadState::default()
+            });
+            hub.poll_with_menu(|_| taken);
+            let r = current(hub, GAMEPAD_KIND, 0).unwrap();
+            let sample = pad(r);
+            release(r);
+            sample
+        };
+        poll(0.7, 0.9, B, false); // establish a connected device before opening F10
+        assert_eq!(poll(0.7, 0.9, B, true), PadState::default());
+        assert_eq!(poll(0.7, 0.1, 0, false), PadState::default());
+        assert_eq!(poll(0.1, 0.6, 0, false), PadState::default());
+        poll(0.1, 0.2, 0, false);
+        assert_eq!(poll(0.7, 0.8, A, false).buttons, A);
     }
 
     #[test]
@@ -2692,7 +2765,7 @@ mod tests {
                 assert_eq!(keys, [key(b'W')]);
                 assert_eq!(pads[1], Some(pad));
                 let p = pads[0].unwrap();
-                assert_eq!((p.left_x, p.left_trigger, p.right_trigger, p.buttons), (0.35, 0.8, 0., A));
+                assert_eq!((p.left_x, p.left_trigger, p.right_trigger, p.buttons), (0., 0.8, 0., A));
             }
             pads[0] = Some(PadState::default());
             recovery.filter(false, 0, &mut pads, &mut keys, &mut mouse);
@@ -3281,6 +3354,7 @@ mod tests {
     #[test]
     fn f10_clears_keyboard_steering_until_a_fresh_press() {
         let (hub, host) = fake_with(true);
+        host.lock().unwrap().connection = 1;
         let read = || {
             let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
             let sample = pad(r);
@@ -3312,6 +3386,7 @@ mod tests {
     fn f10_clears_unread_input_and_releases_a_latched_neutral_reading() {
         for one in [true, false] {
             let (hub, host) = fake_with(one);
+            host.lock().unwrap().connection = 1;
             let device = if one { FALLBACK } else { 0 };
             // A hand-out will be held across the next poll regardless of machine speed.
             hub.state().mac = mac::latch_for_tests(u64::MAX);
