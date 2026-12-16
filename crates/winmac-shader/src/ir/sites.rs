@@ -554,6 +554,16 @@ fn results(
             && let Some(v) = inst.read(Reg::V(*reg))
         {
             pointers.insert(v);
+            // A 64-bit test is given the node's address: the structure's,
+            // shifted into place, plus the node pointer, which is what a
+            // walk keeps of a committed node.
+            if t.wide
+                && let Some(&Made::Inst(b, i)) = flow.made.get(&v)
+                && p.blocks[b].insts[i].name() == "v_add_co_u32"
+            {
+                let add = &p.blocks[b].insts[i];
+                pointers.extend(add.reads.iter().filter(|(r, x)| matches!(r, Reg::V(_)) && flow.operands[&(b, i)].contains(x)).map(|r| r.1));
+            }
         }
         if let Operand::Vector { reg, .. } = *data {
             for k in 0..4 {
@@ -746,6 +756,29 @@ pub struct Query {
     /// above 0 skips the walk, so the lowering makes it 1 (an empty host
     /// structure is a miss of the query itself).
     pub root: Option<usize>,
+    /// The walk's values that code outside it read, each with what stands
+    /// for it now: for a query taken earlier whose ray or values on entry
+    /// were this walk's results ([`Query::renamed`]).
+    pub replaced: Vec<(Value, Value)>,
+}
+
+impl Query {
+    /// This query after `later` was taken out of the same program: a ray
+    /// word or a value on entry that was a value of that walk is what
+    /// stands for it.
+    pub fn renamed(&mut self, later: &Query) {
+        let new = |v: &mut Value| {
+            if let Some(&(_, to)) = later.replaced.iter().find(|r| r.0 == *v) {
+                *v = to;
+            }
+        };
+        self.ray.iter_mut().for_each(new);
+        for out in &mut self.results {
+            if let Some(entry) = &mut out.entry {
+                new(entry);
+            }
+        }
+    }
 }
 
 /// `p` with the walk `site` taken out and one instruction in its place that
@@ -756,9 +789,6 @@ pub struct Query {
 /// results are each the extent, a node pointer, a pass count or EXEC as it
 /// was, entered from one block, and whose ways out all go to one place.
 pub fn substitute(p: &Program, site: &Site) -> Result<(Program, Query), &'static str> {
-    if site.tests.iter().any(|t| t.wide) {
-        return Err("a walk of 64-bit node tests");
-    }
     let Some(words) = site.ray.filter(|_| site.ray_known()) else {
         return Err("a walk whose ray is not read");
     };
@@ -816,15 +846,18 @@ pub fn substitute(p: &Program, site: &Site) -> Result<(Program, Query), &'static
     let mut results: Vec<Out> = Vec::new();
     let mut why = None;
     let mut differ = false;
+    let mut replaced: Vec<(Value, Value)> = Vec::new();
     let mut stand_in = |v: Value| -> Value {
         if !flow.block_of(v).is_some_and(|b| body.contains(&b)) {
             return v;
         }
         let reg = reg_of(v);
         if let Some(&(_, e)) = exec.iter().find(|e| e.0 == reg) {
+            replaced.push((v, e));
             return e;
         }
         if let Some(out) = results.iter().find(|o| o.reg == reg) {
+            replaced.push((v, out.value));
             return out.value;
         }
         // A register nothing after the walk uses (a dead join's) is Other
@@ -844,6 +877,7 @@ pub fn substitute(p: &Program, site: &Site) -> Result<(Program, Query), &'static
         let value = Value(next);
         next += 1;
         results.push(Out { reg, value, role, entry });
+        replaced.push((v, value));
         value
     };
     // The new program's blocks: the walk's are gone but its head, which
@@ -935,7 +969,7 @@ pub fn substitute(p: &Program, site: &Site) -> Result<(Program, Query), &'static
         }
     }
     for (k, &v) in ray.iter().enumerate() {
-        let reg = Reg::V(regs[1 + k]);
+        let reg = Reg::V(regs[1 + usize::from(first.wide) + k]);
         if !reads.iter().any(|r| r.0 == reg) {
             reads.push((reg, v));
         }
@@ -991,8 +1025,62 @@ pub fn substitute(p: &Program, site: &Site) -> Result<(Program, Query), &'static
     let Fields::Image { rsrc: Operand::Scalar { code, .. }, .. } = &test.fields else {
         return Err("a node test with no descriptor");
     };
-    let view = test.read(Reg::S(*code)).and_then(|v| before(v, "s_load_dwordx"));
-    let root = test.read(Reg::V(regs[0])).and_then(|v| before(v, "s_load_dword"));
+    let (view, root) = if first.wide {
+        // A 64-bit node test is given the node's address, made in the loop
+        // from the structure's own (the view's, shifted into place before
+        // the loop) and the node pointer: the view is the one load of a
+        // descriptor before the loop that address is made of. The root
+        // pointer is loaded per lane and read only by the walk.
+        let mut loads = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut work: Vec<Value> = (0..2).filter_map(|k| test.read(Reg::V(regs[k]))).collect();
+        while let Some(x) = work.pop() {
+            if !seen.insert(x) || seen.len() > 4096 {
+                continue;
+            }
+            match flow.made.get(&x) {
+                Some(&Made::Phi(b, k)) => work.extend(p.blocks[b].phis[k].args.iter().copied()),
+                Some(&Made::Inst(b, i)) => {
+                    let inst = &p.blocks[b].insts[i];
+                    if inst.name().starts_with("s_load_dwordx") {
+                        if !body.contains(&b) {
+                            loads.insert(inst.machine.offset);
+                        }
+                        continue;
+                    }
+                    if matches!(
+                        inst.name(),
+                        "v_mov_b32" | "s_mov_b32" | "v_cndmask_b32" | "v_add_co_u32" | "v_add_co_ci_u32" | "v_lshlrev_b64" | "s_lshr_b64" | "s_and_b32"
+                    ) {
+                        // Its operands: not the old value of a register it
+                        // writes, which an earlier walk's base may be.
+                        let ops = &flow.operands[&(b, i)];
+                        work.extend(
+                            inst.reads
+                                .iter()
+                                .filter(|(r, v)| ops.contains(v) && !matches!(r, Reg::S(super::EXEC) | Reg::S(127) | Reg::Scc))
+                                .map(|r| r.1),
+                        );
+                    }
+                }
+                None => {}
+            }
+        }
+        #[cfg(test)]
+        if loads.len() != 1 {
+            eprintln!("view loads of the walk at {:#x}: {:x?}", p.blocks[head].offset, loads);
+        }
+        let mut loads = loads.into_iter();
+        match (loads.next(), loads.next()) {
+            (Some(view), None) => (Some(view), None),
+            _ => (None, None),
+        }
+    } else {
+        (
+            test.read(Reg::S(*code)).and_then(|v| before(v, "s_load_dwordx")),
+            test.read(Reg::V(regs[0])).and_then(|v| before(v, "s_load_dword")),
+        )
+    };
     // The cull's multiplier of the triangle's facing: 1 leaves out back
     // faces, -1 front faces.
     let mut culls = BTreeSet::new();
@@ -1020,7 +1108,7 @@ pub fn substitute(p: &Program, site: &Site) -> Result<(Program, Query), &'static
         _ => return Err("a walk with more than one cull"),
     };
     let program = Program { wave64: p.wave64, blocks, inputs: p.inputs.clone(), thread_counts: p.thread_counts };
-    let query = Query { at: first.offset, ray, mask, cull, results, view, root };
+    let query = Query { at: first.offset, ray, mask, cull, results, view, root, replaced };
     Ok((program, query))
 }
 
@@ -1146,6 +1234,95 @@ fn instance_masks(p: &Program, flow: &Flow, body: &BTreeSet<usize>) -> Vec<u8> {
                 ("s_cmp_lt_u32", k, true) | ("s_cmp_gt_u32", k, false) if whole && (k & k.wrapping_add(1)) == 0 => !k,
                 _ => continue,
             };
+            if bits != 0 && bits & 0x00FF_FFFF == 0 {
+                found.insert((bits >> 24) as u8);
+            }
+        }
+    }
+    // The per-lane form: the node's dwords are loaded per lane (a global
+    // load of four inside the loop) and the test is of lanes:
+    // `(x >> k) & ... != 0`, an operand that is 0 or 1 in each lane standing
+    // for `& 1`.
+    let zero_or_one = |v: Value| {
+        inst_of(v).is_some_and(|i| {
+            let Fields::Valu(valu) = &i.fields else { return false };
+            i.name() == "v_cndmask_b32"
+                && valu.src.iter().filter_map(constant).filter(|k| *k <= 1).count() == 2
+        })
+    };
+    for &b in body {
+        for cmp in &p.blocks[b].insts {
+            if !matches!(cmp.name(), "v_cmpx_ne_u32" | "v_cmp_ne_u32") {
+                continue;
+            }
+            let Fields::Valu(valu) = &cmp.fields else { continue };
+            if !valu.src.iter().any(|o| constant(o) == Some(0)) {
+                continue;
+            }
+            let Some(mut x) = valu.src.iter().find_map(|o| match o {
+                Operand::Vector { reg, .. } => cmp.read(Reg::V(*reg)),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let (mut shift, mut and) = (0u32, u32::MAX);
+            for _ in 0..8 {
+                let Some(inst) = inst_of(x) else { break };
+                let Fields::Valu(valu) = &inst.fields else { break };
+                let values: Vec<Value> = valu
+                    .src
+                    .iter()
+                    .filter_map(|o| match o {
+                        Operand::Vector { reg, .. } => inst.read(Reg::V(*reg)),
+                        _ => None,
+                    })
+                    .collect();
+                let k = valu.src.iter().find_map(constant);
+                if shift >= 32 {
+                    break;
+                }
+                let from = match (inst.name(), &values[..], k) {
+                    ("v_mov_b32", [y], None) => *y,
+                    ("v_and_b32", [y], Some(k)) => {
+                        and &= k >> shift;
+                        *y
+                    }
+                    ("v_and_b32", [y, z], None) if zero_or_one(*z) || zero_or_one(*y) => {
+                        and &= 1 >> shift;
+                        if zero_or_one(*z) { *y } else { *z }
+                    }
+                    // `v_lshrrev_b32 dst, k, y`.
+                    ("v_lshrrev_b32", [y], Some(k)) if k < 32 => {
+                        shift += k;
+                        *y
+                    }
+                    _ => break,
+                };
+                x = from;
+            }
+            // The first dword of a load of four inside the loop, as it is
+            // or joined with the register's value in the lanes that did not
+            // load (the load runs under a narrowed EXEC).
+            let mut from_node = false;
+            let mut seen = BTreeSet::new();
+            let mut work = vec![x];
+            while let Some(y) = work.pop() {
+                if !seen.insert(y) || seen.len() > 64 {
+                    continue;
+                }
+                match flow.made.get(&y) {
+                    Some(&Made::Inst(lb, li)) if body.contains(&lb) => {
+                        let load = &p.blocks[lb].insts[li];
+                        from_node |= load.name() == "global_load_dwordx4" && load.writes.first().is_some_and(|w| w.1 == y);
+                    }
+                    Some(&Made::Phi(pb, k)) if body.contains(&pb) => work.extend(p.blocks[pb].phis[k].args.iter().copied()),
+                    _ => {}
+                }
+            }
+            if !from_node || shift >= 32 {
+                continue;
+            }
+            let bits = (u32::MAX >> shift & and) << shift;
             if bits != 0 && bits & 0x00FF_FFFF == 0 {
                 found.insert((bits >> 24) as u8);
             }

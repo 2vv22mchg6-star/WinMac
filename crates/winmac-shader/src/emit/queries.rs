@@ -75,7 +75,7 @@ pub(crate) fn current() -> Option<Rc<Plan>> {
 /// With the later walk gone, nothing does.
 pub(crate) fn take_all(p: &crate::ir::Program) -> Option<(crate::ir::Program, Vec<Query>)> {
     let mut p = p.clone();
-    let mut queries = Vec::new();
+    let mut queries: Vec<Query> = Vec::new();
     loop {
         let all = sites(&p);
         if all.is_empty() {
@@ -107,6 +107,11 @@ pub(crate) fn take_all(p: &crate::ir::Program) -> Option<(crate::ir::Program, Ve
             return None;
         };
         p = next;
+        // A query taken before this one (a later walk) may read this
+        // walk's results.
+        for earlier in &mut queries {
+            earlier.renamed(&query);
+        }
         queries.push(query);
     }
     (!queries.is_empty()).then_some((p, queries))

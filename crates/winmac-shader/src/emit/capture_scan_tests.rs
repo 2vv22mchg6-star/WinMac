@@ -934,7 +934,10 @@ fn walk_sites() {
             Some((_, q)) => {
                 whole += 1;
                 whole_sites += q.len();
-                writeln!(f, "{hash}\tall {} walks taken", q.len()).unwrap();
+                let mut each: Vec<String> =
+                    q.iter().map(|q| format!("{:#x}:mask={:#x},cull={:?}", q.at, q.mask, q.cull)).collect();
+                each.sort();
+                writeln!(f, "{hash}\tall {} walks taken\t{}", q.len(), each.join(" ")).unwrap();
             }
             None => {
                 let why = crate::emit::queries::last_why().unwrap_or_default();
