@@ -7710,7 +7710,14 @@ static NTSTATUS submit(void *p)
                     da.slice = dp[1] >> 16 & 0xffff;
                     da.loadAction = loads[(dp[2] & 0xff) % 3];
                     da.storeAction = stores[(dp[2] >> 8 & 0xff) % 2];
-                    da.clearDepth = as_float(dp[3]);
+                    double cd = as_float(dp[3]);
+                    if (da.loadAction == MTLLoadActionClear
+                        && da.texture.pixelFormat == MTLPixelFormatDepth16Unorm
+                        && cd > 0.0 && cd < 1.0) {
+                        cd = (floor(cd * 65535.0 + 0.5) + 0.25) / 65535.0;
+                        if (cd > 1.0) cd = 1.0;
+                    }
+                    da.clearDepth = cd;
                 }
                 if (st[0]) {
                     __unsafe_unretained MTLRenderPassStencilAttachmentDescriptor *sa = pass.stencilAttachment;
@@ -8851,6 +8858,20 @@ static NTSTATUS placed(void *p)
 // MTLStorageMode values; `resource_id` is its gpuResourceID for heap entries.
 struct texture_args { u64 type, format, width, height, depth, layers, levels, samples, usage, storage, ok, handle, resource_id; };
 
+static int format_supports_shader_atomic(MTLPixelFormat fmt)
+{
+    switch (fmt) {
+    case MTLPixelFormatR32Uint:
+    case MTLPixelFormatR32Sint:
+        return 1;
+    case MTLPixelFormatRG32Uint:
+    case MTLPixelFormatRG32Sint:
+        return winmac_family(device) >= 1009;
+    default:
+        return 0;
+    }
+}
+
 static NTSTATUS make_texture(void *p)
 {
     struct texture_args *a = p;
@@ -8864,7 +8885,16 @@ static NTSTATUS make_texture(void *p)
         d.arrayLength = a->layers ? a->layers : 1;
         d.mipmapLevelCount = a->levels ? a->levels : 1;
         d.sampleCount = a->samples ? a->samples : 1;
-        d.usage = (MTLTextureUsage)a->usage;
+        MTLTextureUsage u = (MTLTextureUsage)a->usage;
+        const MTLTextureUsage kAtomic = (MTLTextureUsage)0x20;
+        if (u & kAtomic) {
+            int ok_atomic = 0;
+            if (@available(macOS 14.0, *)) {
+                ok_atomic = d.sampleCount == 1 && format_supports_shader_atomic(d.pixelFormat);
+            }
+            if (!ok_atomic) u &= ~kAtomic;
+        }
+        d.usage = u;
         d.storageMode = (MTLStorageMode)a->storage;
         d.cpuCacheMode = MTLCPUCacheModeDefaultCache;
         d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
@@ -8875,6 +8905,20 @@ static NTSTATUS make_texture(void *p)
             pooled = (t != nil);
         }
         if (!t) t = [device newTextureWithDescriptor:d];
+        if (!t && (d.usage & kAtomic)) {
+            static _Atomic uint32_t atomic_fb_warn = 0;
+            if (atomic_fetch_add(&atomic_fb_warn, 1) < 8) {
+                fprintf(stderr, "winmac_metal: make_texture rejected ShaderAtomic fmt=%lu type=%lu %lux%lu; retrying without\n",
+                        (unsigned long)d.pixelFormat, (unsigned long)d.textureType,
+                        (unsigned long)d.width, (unsigned long)d.height);
+            }
+            d.usage &= ~kAtomic;
+            if (a->storage == MTLStorageModePrivate) {
+                t = alloc_private_texture(d);
+                pooled = (t != nil);
+            }
+            if (!t) t = [device newTextureWithDescriptor:d];
+        }
         if (!t) return 0;
         if (!pooled) { make_resident(t); atomic_fetch_add(&mem_tex, (long long)t.allocatedSize); }
         a->resource_id = t.gpuResourceID._impl;
@@ -8886,7 +8930,7 @@ static NTSTATUS make_texture(void *p)
 
 // 10: a sampler that heaps can hold. Filters, address modes and the compare
 // function are MTLSampler* values; LOD clamps are float bits.
-struct sampler_args { u64 min, mag, mip, u, v, w, compare, anisotropy, lod_min, lod_max, border, normalized, ok, handle, resource_id; };
+struct sampler_args { u64 min, mag, mip, u, v, w, compare, reduction, anisotropy, lod_min, lod_max, border, normalized, ok, handle, resource_id; };
 static NTSTATUS make_sampler(void *p)
 {
     struct sampler_args *a = p;
@@ -8899,12 +8943,19 @@ static NTSTATUS make_sampler(void *p)
         d.tAddressMode = (MTLSamplerAddressMode)a->v;
         d.rAddressMode = (MTLSamplerAddressMode)a->w;
         d.compareFunction = (MTLCompareFunction)a->compare;
+        if (a->reduction) {
+            if (@available(macOS 26.0, *)) {
+                d.reductionMode = (MTLSamplerReductionMode)a->reduction;
+            }
+        }
         d.maxAnisotropy = a->anisotropy ? a->anisotropy : 1;
         float lod_min, lod_max;
         uint32_t bits = (uint32_t)a->lod_min;
         memcpy(&lod_min, &bits, 4);
         bits = (uint32_t)a->lod_max;
         memcpy(&lod_max, &bits, 4);
+        if (!(lod_min >= 0.0f)) lod_min = 0.0f;
+        if (!(lod_max >= lod_min)) lod_max = lod_min;
         d.lodMinClamp = lod_min;
         d.lodMaxClamp = lod_max;
         d.borderColor = (MTLSamplerBorderColor)a->border;
@@ -8975,11 +9026,21 @@ static NTSTATUS make_buffer_view(void *p)
     struct buffer_view_args *a = p;
     @autoreleasepool {
         id<MTLBuffer> b = OBJ(a->buffer);
+        MTLTextureUsage usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        const MTLTextureUsage kAtomic = (MTLTextureUsage)0x20;
+        if (@available(macOS 14.0, *)) {
+            if (format_supports_shader_atomic((MTLPixelFormat)a->format))
+                usage |= kAtomic;
+        }
         MTLTextureDescriptor *d = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:(MTLPixelFormat)a->format
                                                                                          width:a->width
                                                                                resourceOptions:b.resourceOptions
-                                                                                         usage:MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite];
+                                                                                         usage:usage];
         id<MTLTexture> t = [b newTextureWithDescriptor:d offset:a->offset bytesPerRow:a->width * a->bytes_per_texel];
+        if (!t && (usage & kAtomic)) {
+            d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+            t = [b newTextureWithDescriptor:d offset:a->offset bytesPerRow:a->width * a->bytes_per_texel];
+        }
         if (!t) return 0;
         a->resource_id = t.gpuResourceID._impl;
         a->handle = hand_out(t);

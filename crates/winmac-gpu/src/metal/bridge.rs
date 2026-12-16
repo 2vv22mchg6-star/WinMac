@@ -443,8 +443,8 @@ pub(crate) struct TextureArgs {
 }
 
 /// `MTLSamplerMinMagFilter`, `MTLSamplerMipFilter`, `MTLSamplerAddressMode`,
-/// `MTLCompareFunction` and `MTLSamplerBorderColor` values; LOD clamps as
-/// float bits.
+/// `MTLCompareFunction`, `MTLSamplerReductionMode` and `MTLSamplerBorderColor`
+/// values; LOD clamps as float bits.
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug)]
 pub(crate) struct SamplerArgs {
@@ -455,6 +455,7 @@ pub(crate) struct SamplerArgs {
     pub(crate) v: u64,
     pub(crate) w: u64,
     pub(crate) compare: u64,
+    pub(crate) reduction: u64,
     pub(crate) anisotropy: u64,
     pub(crate) lod_min: u64,
     pub(crate) lod_max: u64,
