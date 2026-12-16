@@ -2704,7 +2704,7 @@ static u64 motion_request(id<MTLTexture> depthTexture, id<MTLTexture> motionText
 }
 
 // Discord Rich Presence over Discord's local IPC Unix socket (ported from BareMetalVI).
-// Enabled by default; set WINMAC_DISCORD_RPC=0 to disable.
+// Off by default; set WINMAC_DISCORD_RPC=1 to enable.
 // Override application ID with WINMAC_DISCORD_CLIENT_ID if desired.
 static const char *DISCORD_DEFAULT_CLIENT_ID = "1582337420421111902";
 static _Atomic int discord_rpc_running = 0;
@@ -2927,7 +2927,7 @@ static void discord_rpc_stop(void)
 static void discord_rpc_start(void)
 {
     const char *v = getenv("WINMAC_DISCORD_RPC");
-    if (v && strcmp(v, "0") == 0) return;
+    if (!v || strcmp(v, "1") != 0) return;
     if (atomic_exchange(&discord_rpc_running, 1)) return;
     atomic_store(&discord_rpc_stop_flag, 0);
     if (pthread_create(&discord_rpc_tid, NULL, discord_rpc_loop, NULL) != 0) {
