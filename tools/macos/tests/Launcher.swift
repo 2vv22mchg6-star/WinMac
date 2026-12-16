@@ -578,7 +578,9 @@ struct LauncherTests {
             let mode = try run(launch)
             precondition(mode == expected + "\n")
         }
-        for override in ["quality", "60%"] {
+        let percentages = renderQuality.choices.map(\.0).filter { $0.hasSuffix("%") }
+        precondition(percentages == (50...66).reversed().filter { $0 != 58 }.map { "\($0)%" })
+        for override in ["quality", "50%", "57%", "60%", "66%"] {
             settings.values[renderQuality.id] = override
             let explicit = try run(settings.process(root: repo))
             precondition(explicit == override + "\n")
