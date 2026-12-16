@@ -23,7 +23,10 @@ fn decide(accel: f32, brake: f32, [l2, r2]: [f64; 2], timer: u32) -> Gate {
         || !(0.0..0.88).contains(&r2)
     {
         Gate::Normal
-    } else if accel == 0.0 || r2 <= 0.05 {
+    } else if accel > 0.0 && r2 <= 0.05 {
+        // Another input owns the throttle. Keep the title's timestamp write.
+        Gate::Normal
+    } else if accel == 0.0 {
         // Leave gas and brake alone. Skip the timestamp write so an existing
         // override can expire normally, and a simple lift adds no new delay.
         Gate::Coasting
@@ -374,11 +377,11 @@ mod title {
             *((d + 0x14d) as *mut u8) = 1;
             assert_eq!(run(43, r2).0, Gate::Normal);
             assert_eq!(run(43, [0., 0.]).0, Gate::Normal);
-            assert_eq!(run(42, [0., 0.]).0, Gate::Coasting);
+            assert_eq!(run(42, [0., 0.]).0, Gate::Normal);
             assert_eq!(run(42, [1., 0.]).0, Gate::Normal);
             assert_eq!(run(42, [0., 1.]).0, Gate::Normal);
             *((s + 0x114) as *mut u32) = 500;
-            assert_eq!(run(42, [0., 0.]).0, Gate::Coasting);
+            assert_eq!(run(42, [0., 0.]).0, Gate::Normal);
             assert_eq!(*((s + 0x114) as *const u32), 500);
             assert_eq!(run(42, r2).0, Gate::Rearming);
             assert_eq!(throttle, 0.7);
@@ -413,7 +416,7 @@ mod title {
                 *((c + 8) as *mut f32) = target;
                 *((c + 12) as *mut f32) = demand;
                 let before = (throttle, brake, out);
-                assert_eq!(run(42, [0., 0.]).0, Gate::Coasting);
+                assert_eq!(run(42, [0., 0.]).0, Gate::Normal);
                 assert_eq!(run(42, [0., 0.88]).0, Gate::Normal);
                 assert_eq!(run(42, [0.6, 0.]).0, Gate::Normal);
                 assert_eq!(run(43, r2).0, Gate::Normal);
@@ -455,7 +458,10 @@ mod tests {
     #[test]
     fn vehicle_limiter_coast_skips_stamp_without_cancelling_an_override() {
         for timer in [0, 1234] {
-            for (gas, r2) in [(0., 0.), (0.7, 0.), (0., 0.7), (0.02, 0.05)] {
+            for (gas, r2) in [(0.7, 0.), (0.02, 0.05)] {
+                assert_eq!(decide(gas, 0., [0., r2], timer), Gate::Normal);
+            }
+            for (gas, r2) in [(0., 0.), (0., 0.7)] {
                 assert_eq!(decide(gas, 0., [0., r2], timer), Gate::Coasting);
             }
             assert_eq!(decide(0., 0., [0., 0.88], timer), Gate::Normal);
