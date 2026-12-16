@@ -219,6 +219,13 @@ includes the number of encoder splits caused solely by a pipeline switch.
 A split after an explicit barrier counts toward the total only, even if
 the pipeline also changed.
 
+### Single-record indirect arguments
+
+Set `WINMAC_METAL_SINGLE_CLAMP=1` to let one lane clamp a single indirect record without
+the shared cost array and two threadgroup barriers. The default is off. Counted jobs
+with a zero count still write an empty record. Jobs with multiple records keep the
+original path. Only commands that go through the clamp kernel benefit.
+
 ### Output size (`WINMAC_OUTPUT`)
 
 The bridge keeps the temporal scaler the upscale last had made (sizes, formats and flags) beside
