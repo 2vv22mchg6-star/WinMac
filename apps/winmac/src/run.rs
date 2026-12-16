@@ -210,7 +210,7 @@ pub fn run(
     // off unless `WINMAC_SUBRENDER_WORKERS` asks). Before any other
     // patch of the title's code: it aims the title's instructions at moved
     // arrays, and a patch's or a detour's copy of one would not follow.
-    crate::subrender::recording_threads(image.base());
+    crate::subrender::recording_threads(&build_hash, image.base());
     println!(
         "mapped at      {:#x} (preferred {:#x})",
         image.base(),

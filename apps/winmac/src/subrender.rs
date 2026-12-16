@@ -57,6 +57,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use winmac_game::subrender::{Act, By, Fill, Subrender, Table};
 
+#[path = "subrender_lpt.rs"]
+mod lpt;
+
 /// The build's recording threads, and the elements it has by slot.
 const BUILT: usize = 5;
 
@@ -524,7 +527,10 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     });
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
-    original(list, b, c, d)
+    lpt::begin_frame_splits(list);
+    let result = original(list, b, c, d);
+    lpt::end_frame_splits();
+    result
 }
 
 /// The function of `reset` as it was.
@@ -730,7 +736,7 @@ fn asked(most: usize) -> Option<usize> {
 /// image's code. Call before any other hook is placed (a detour's moved
 /// instructions would keep an address this aims elsewhere) and before the
 /// title runs.
-pub fn recording_threads(base: usize) {
+pub fn recording_threads(blake3_hex: &str, base: usize) {
     let (s, origin) = match crate::tables::subrender(None) {
         Ok(found) => found,
         Err(e) => {
@@ -749,7 +755,10 @@ pub fn recording_threads(base: usize) {
         return;
     }
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(winmac_loader::MAX_ADDED)).min(8)) else { return };
+    let Some(threads) = asked((BUILT + s.added.len().min(winmac_loader::MAX_ADDED)).min(8)) else {
+        lpt::install_lpt_scheduler(blake3_hex, s, base, BUILT, run_phases as *const () as usize, &RUN_PHASES);
+        return;
+    };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = winmac_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
@@ -783,9 +792,12 @@ pub fn recording_threads(base: usize) {
     }
 
     match place(s, base, tls, threads) {
-        Ok(replayed) => tracing::info!(
-            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off ({origin})"
-        ),
+        Ok(replayed) => {
+            lpt::install_lpt_scheduler(blake3_hex, s, base, threads, run_phases as *const () as usize, &RUN_PHASES);
+            tracing::info!(
+                "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off ({origin})"
+            );
+        }
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }
 }
