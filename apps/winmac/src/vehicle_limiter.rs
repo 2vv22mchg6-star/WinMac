@@ -62,7 +62,6 @@ mod title {
     const RESUME: u32 = 0x381_ff77;
     const STAMP: [u8; 9] = [0x48, 0x89, 0xf9, 0x89, 0xae, 0x14, 0x01, 0, 0];
 
-    type Original = extern "system" fn() -> u8;
     type Component = extern "system" fn(u32) -> usize;
     type Flag = extern "system" fn(usize, u32, u8);
     type Update = extern "system" fn(usize);
@@ -70,7 +69,6 @@ mod title {
     type Vehicle = extern "system" fn(u32, u8) -> u8;
 
     struct Hooks {
-        original: Original,
         component: Component,
         flag: Flag,
         update: Update,
@@ -80,6 +78,7 @@ mod title {
     }
 
     static HOOKS: OnceLock<Hooks> = OnceLock::new();
+    static LOOKUP_AT: AtomicUsize = AtomicUsize::new(0);
     static RESUME_AT: AtomicUsize = AtomicUsize::new(0);
     static PAST_STAMP_AT: AtomicUsize = AtomicUsize::new(0);
 
@@ -117,7 +116,6 @@ mod title {
         // SAFETY: fixed ABI for this exact image, all destinations checked as code.
         let hooks = unsafe {
             Hooks {
-                original: std::mem::transmute::<usize, Original>(image.code_address(LOOKUP)?),
                 component: std::mem::transmute::<usize, Component>(image.code_address(0x505_72a0)?),
                 flag: std::mem::transmute::<usize, Flag>(image.code_address(0x1a7_b4d0)?),
                 update: std::mem::transmute::<usize, Update>(image.code_address(UPDATE)?),
@@ -126,7 +124,9 @@ mod title {
                 trace,
             }
         };
+        let lookup = image.code_address(LOOKUP)?;
         anyhow::ensure!(HOOKS.set(hooks).is_ok(), "limiter already installed");
+        LOOKUP_AT.store(lookup, Ordering::Release);
         RESUME_AT.store(resume, Ordering::Release);
         PAST_STAMP_AT.store(after, Ordering::Release);
         // SAFETY: the original call and both continuations are verified above.
@@ -145,7 +145,11 @@ mod title {
     #[unsafe(naked)]
     extern "system" fn stub() {
         core::arch::naked_asm!(
+            // Call the original first, with all incoming argument registers
+            // untouched and 32 bytes of Windows shadow space. The next title
+            // instruction overwrites rcx and never consumes the result.
             "sub rsp, 0x48",
+            "call qword ptr [rip + {lookup}]",
             "mov [rsp + 0x20], r15",
             "mov [rsp + 0x28], r14",
             "mov [rsp + 0x30], rbx",
@@ -167,6 +171,7 @@ mod title {
             "add rsp, 8",
             "mov rcx, rdi",
             "jmp qword ptr [rip + {past_stamp}]",
+            lookup = sym LOOKUP_AT,
             gate = sym gate,
             resume = sym RESUME_AT,
             past_stamp = sym PAST_STAMP_AT,
@@ -192,7 +197,6 @@ mod title {
         let Some(hooks) = HOOKS.get() else {
             return Gate::Normal as u8;
         };
-        (hooks.original)();
         let mut result = (Gate::Normal, 0.);
         if dualsense::limiter_enabled()
             && state != 0
@@ -268,10 +272,28 @@ mod title {
     }
 
     #[test]
-    fn vehicle_limiter_updates_only_the_matching_eligible_car_once() {
-        extern "system" fn original() -> u8 {
+    fn vehicle_limiter_forwards_the_original_registers_even_when_inactive() {
+        static SEEN: AtomicUsize = AtomicUsize::new(0);
+        extern "system" fn probe(a: usize, b: usize, c: usize, d: usize) -> u8 {
+            SEEN.fetch_add(if [a, b, c, d] == [11, 22, 33, 44] { 1 } else { 2 }, Ordering::Relaxed);
             0
         }
+        // SAFETY: the same Windows x64 call as the verified site, with a
+        // simulated lookup. Without an installation gate returns Normal.
+        LOOKUP_AT.store(probe as *const () as usize, Ordering::Release);
+        unsafe {
+            core::arch::asm!(
+                "call {entry}",
+                entry = sym stub,
+                in("rcx") 11usize, in("rdx") 22usize, in("r8") 33usize, in("r9") 44usize,
+                clobber_abi("system"),
+            );
+        }
+        assert_eq!(SEEN.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn vehicle_limiter_updates_only_the_matching_eligible_car_once() {
         extern "system" fn component(_: u32) -> usize {
             0
         }
@@ -298,7 +320,6 @@ mod title {
             }
         }
         let hooks = Hooks {
-            original,
             component,
             flag,
             update,
