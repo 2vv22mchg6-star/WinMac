@@ -351,14 +351,14 @@ If memory is tight or textures turn to coloured noise:
 | `WINMAC_FSR4` | off; WinMac.app: on once installed (M1 to M4 too, where it costs more GPU time) | `1`: AMD's FSR 4 upscales in MetalFX temporal's place, which keeps thin things such as wires whole in motion. Optional: WinMac.app's **System → FSR 4 upscaler → Install FSR 4**, or `sh tools/macos/fsr4/install.sh`, sets it up once ([tools/macos/fsr4/README.md](../tools/macos/fsr4/README.md)). Frame generation works with it as with MetalFX temporal. Needs 1920×1080 output |
 | `WINMAC_FSR4_MODE` | `lite` | The FSR 4 model: `lite` (4.1.2 INT8 Lite), `lite-pixfix` (Lite with the port's pixelization fix), `full` (the 4.1.1 model), `full-exact` (the same with exact math), `full-lossy` (the 4.1.1 model on fewer frames), and with the port's v4.7 release `lite-rg` and `full-rg` (Lite and the 4.1.1 model on the port's reduced grid, which is lossy and not yet played here). The full models cost more GPU time |
 | `WINMAC_METALFX_FG` | `1` | MetalFX frame generation; `0` off |
-| `WINMAC_METALFX_FG_SPACING` | off | Set to `1` to target half the smoothed render interval, with feedback from actual drawable presentation times. Feedback starts at 46 ms per rendered frame and stops below 42 ms. Requests stay within 4–35 ms. A longer delay may increase latency or expose interpolation artifacts. |
+| `WINMAC_METALFX_FG_SPACING` | `1` | Targets half the smoothed render interval, with feedback from actual drawable presentation times. Feedback starts at 46 ms per rendered frame and stops below 42 ms. Requests stay within 4–35 ms. A longer delay may increase latency or expose interpolation artifacts. `0` goes back to the fixed delay. |
 | `WINMAC_METALFX_FG_FALLBACK` | off | Set `1` to use the first drawable for the rendered frame when the second request fails during frame generation. This skips interpolation for that pair and lets the normal single-frame path refresh history. It does not shorten the wait for the second drawable. |
-| `WINMAC_METALFX_FG_PROJECT` | `0` | [Experimental motion projection](#projected-frames) for the frame between two rendered pictures on Apple family 10. Requires frame generation. |
+| `WINMAC_METALFX_FG_PROJECT` | `1` | [Motion projection](#projected-frames) for the frame between two rendered pictures. Apple family 10 GPUs only: other GPUs keep MetalFX interpolation whatever this is set to. Requires frame generation. `0` goes back to MetalFX interpolation. |
 | `WINMAC_METALFX_FG_CLEAN` | `1` | Motion-vector clean-up for frame generation |
 | `WINMAC_METALFX_FG_TILED` | off | Set to `1` to share depth and motion validity across each 16×16 frame generation group. Helps when many vectors need repair. Can cost more when all are valid. Compare both paths with `swift tools/macos/tests/FrameMotion.swift --benchmark`. |
 | `WINMAC_METALFX_FG_SAFE_MATH` | off | `1` preserves non-finite checks in the frame generation depth and motion snapshot shaders. Motion cleanup still follows `WINMAC_METALFX_FG_CLEAN`. |
 | `WINMAC_METALFX_FG_PRESERVE` | `1` | With motion clean-up on, keep valid motion at vehicle edges and repair invalid vectors. Set `0` to widen foreground motion by one pixel. |
-| `WINMAC_METALFX_FG_EDGE` | off | With projection and the colour guard enabled, set to `1` to repair the slow side of a depth and motion boundary during fast-motion MetalFX fallback. Checks that the two motion-adjusted samples agree before replacing a generated pixel. |
+| `WINMAC_METALFX_FG_EDGE` | `1` | With projection and the colour guard enabled, repairs the slow side of a depth and motion boundary during fast-motion MetalFX fallback. Checks that the two motion-adjusted samples agree before replacing a generated pixel. |
 | `WINMAC_METALFX_FG_GUARD` | `1` | Reduce seams and duplicate outlines in generated frames when both rendered frames agree. Set `0` to disable this correction if fast-moving detail looks soft. |
 | `WINMAC_METALFX_FG_HITCH_SKIP` | off | `1` bails out of real-frame pacing hold on moderate hitches (`>1.35×` EMA and `>50 ms`) and skips interpolation on severe hitches (`>2×` EMA and `>80 ms`) so slow frames do not compound into multi-frame stalls |
 | `WINMAC_METAL_AMBIENT_RECIP` | on for estimated lighting | `1` computes the estimated lighting weights with reciprocals. Keeps all samples, with small rounding changes. Applies only to `WINMAC_AMBIENT=estimate`. |
@@ -414,14 +414,11 @@ If memory is tight or textures turn to coloured noise:
 
 ### Switching frame generation during play
 
-To reproduce the M5 Pro launcher test, choose Hardware rays, FSR 4 Lite, 1920×1080 output and Balanced render quality. Start with Frame generation off. Leave the frame clock at the title's requested interval and display sync on. In WinMac.app, add these custom switches for the test.
+To reproduce the M5 Pro launcher test, choose Hardware rays, FSR 4 Lite, 1920×1080 output and Balanced render quality. Start with Frame generation off. Leave the frame clock at the title's requested interval and display sync on. Projection, spacing and the edge repair are on by default. In WinMac.app, add these custom switches for the test.
 
 ```text
 WINMAC_METAL_F16_RNE=1
 WINMAC_METAL_SINGLE_CLAMP=1
-WINMAC_METALFX_FG_PROJECT=1
-WINMAC_METALFX_FG_SPACING=1
-WINMAC_METALFX_FG_EDGE=1
 WINMAC_METAL_DISPLAY_SYNC=1
 ```
 
@@ -429,13 +426,13 @@ Enable log retention and add `WINMAC_PACE_32=1` for per-frame diagnostics. Toggl
 
 ### Projected frames
 
-On an Apple family 10 GPU with MetalFX frame generation available, run the launcher with both switches enabled.
+On an Apple family 10 GPU with MetalFX frame generation available, the launchers turn projection on with frame generation (`WINMAC_METALFX_FG_PROJECT=1`, with `WINMAC_METALFX_FG_SPACING=1` and `WINMAC_METALFX_FG_EDGE=1`). Other GPUs keep MetalFX interpolation.
+
+Look for `projected interpolation active` in the terminal. The switch leaves the render size, temporal upscaler, lighting and presentation timing alone. To go back to MetalFX interpolation, set `WINMAC_METALFX_FG_PROJECT=0`:
 
 ```bash
-WINMAC_METALFX_FG=1 WINMAC_METALFX_FG_PROJECT=1 tools/macos/repro-native.sh "/path/to/<title executable>.exe"
+WINMAC_METALFX_FG_PROJECT=0 tools/macos/repro-native.sh "/path/to/<title executable>.exe"
 ```
-
-Look for `projected interpolation active` in the terminal. The switch leaves the render size, temporal upscaler, lighting and presentation timing alone. To go back to MetalFX interpolation, leave out `WINMAC_METALFX_FG_PROJECT` or set it to `0`.
 
 The motion guard samples the repaired motion vectors on the GPU. During quick turns or fast local movement, MetalFX takes over until six quiet snapshots have completed. The guard reads completed work asynchronously, so the first frame of a sudden movement can still use projection. The log reports the first 24 changes of state. During sustained fast movement expect the usual MetalFX cost.
 

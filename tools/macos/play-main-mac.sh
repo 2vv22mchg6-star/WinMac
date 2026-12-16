@@ -245,6 +245,15 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_METALFX_FG_CLEAN 1
   d WINMAC_METALFX_FG_PRESERVE 1
   d WINMAC_METALFX_FG_GUARD 1
+  # The frame generation set measured on a 24 GB M5 Pro (16 Dec 2026: hardware rays, FSR 4 Lite, 1920x1080, Balanced;
+  # 27.5 fps rendered, three live switches of frame generation, no GPU error and no one-second stall). Spacing aims the
+  # real frame at half the smoothed render interval from actual presentation times (it acts from 46 ms a frame). Project
+  # makes the in-between frame from motion and keeps the HUD: the bridge takes it on Apple family 10 GPUs only and
+  # uses MetalFX interpolation elsewhere. Edge repairs depth and motion boundaries while projection falls back to
+  # MetalFX in fast motion (it needs the guard above). 0 turns each off.
+  d WINMAC_METALFX_FG_SPACING 1
+  d WINMAC_METALFX_FG_PROJECT 1
+  d WINMAC_METALFX_FG_EDGE 1
   # A block of title memory is guarded and opened under the lock of its 4 MiB stripe instead of one guard lock held across
   # calls into Wine (guard-lock waits 43.4 -> 10.7 ms a frame, 20.6 -> 22.0 fps). It changes every path that protects
   # title memory: a stale texture, a freeze or a crash in a write would be this, 0 to rule out.
