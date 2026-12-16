@@ -22,7 +22,11 @@ const SERIES_1021: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f7
 #[cfg(any(windows, test))]
 fn prompt_mode(get: impl Fn(&str) -> Option<String>) -> Option<String> {
     if let Some(style) = get("WINMAC_PROMPTS") {
-        return Some(style.trim().to_ascii_lowercase());
+        return Some(match style.trim().to_ascii_lowercase().as_str() {
+            "0" => "keyboard".to_owned(), // explicit legacy fallback, even with native input
+            "switch" => "nintendo".to_owned(),
+            other => other.to_owned(),
+        });
     }
     (get("WINMAC_DUALSENSE").as_deref() == Some("1")
         && get("WINMAC_HOST_PADS").as_deref() != Some("0")
@@ -44,7 +48,9 @@ fn native_pad_defaults_to_follow_input_without_overriding_a_choice() {
         assert_eq!(mode(&[(key, "0")]), None);
     }
     assert_eq!(mode(&[("WINMAC_KEYMAP", "xbox")]), None);
-    for choice in ["0", "keyboard", "xbox", "playstation", "nintendo", "auto"] {
+    assert_eq!(mode(&[("WINMAC_PROMPTS", "0")]).as_deref(), Some("keyboard"));
+    assert_eq!(mode(&[("WINMAC_PROMPTS", " Switch ")]).as_deref(), Some("nintendo"));
+    for choice in ["keyboard", "xbox", "playstation", "nintendo", "auto"] {
         assert_eq!(mode(&[("WINMAC_PROMPTS", choice)]).as_deref(), Some(choice));
     }
 }
@@ -580,9 +586,9 @@ pub fn run(
             Some((vec![Style::PlayStation, Style::KeyCaps, Style::MenuKeys], Box::new(input::prompts::current)))
         } else {
             let style = match mode.as_str() {
-                "xbox" | "0" => None,
+                "xbox" => None,
                 "ps5" | "ps4" | "playstation" => Some(Style::PlayStation),
-                "nintendo" | "switch" => Some(Style::Nintendo),
+                "nintendo" => Some(Style::Nintendo),
                 _ => input::bound_keys().map(|(keys, menu)| {
                     prompts::use_bound_keys(keys, menu);
                     if let Some(spin) = input::spin_key() {

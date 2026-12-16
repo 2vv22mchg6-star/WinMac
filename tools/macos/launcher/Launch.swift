@@ -85,7 +85,7 @@ let inputOptions = [
     Option("KEYMAP", "Control layout", "pc:PC|xbox:Xbox (pre-PR #21)|legacy:Legacy",
            "Xbox restores the original controls and icons. Change layouts before launching."),
     Option("KEYS", "Press Enter on startup", ":Off", "By default, presses Enter after 20, 30 and 40 seconds."),
-    Option("PROMPTS", "Button prompts", "auto:Follow input|keyboard:Keyboard|xbox:Xbox|playstation:PlayStation|nintendo:Nintendo|0:Original",
+    Option("PROMPTS", "Button prompts", "auto:Follow input|keyboard:Keyboard|xbox:Xbox|playstation:PlayStation|nintendo:Nintendo",
            "Native DualSense input follows the last device used by default. Xbox layout keeps Xbox icons. Custom icons require a supported game build."),
     Option("HOST_PADS", "Game controllers", "1:On|0:Off", "Pair a DualSense, Xbox or other SDL-compatible controller with macOS before play."),
     Option("ONE_PAD", "Combine keyboard and controllers", "1:On|0:Off", "On by default. Turn off to expose separate controllers."),
@@ -118,7 +118,7 @@ enum PadOptions {
     static let route = [
         Option("DUALSENSE", "Native input", "1:On|0:Off", "Use your DualSense over USB or Bluetooth with Metal."),
         Option("DUALSENSE_FEEDBACK", "Native feedback", "1:On|0:Input only", "Required for the DualSense page in F10."),
-        Option("PROMPTS", "Button prompts", "auto:Follow input|keyboard:Keyboard|xbox:Xbox|playstation:PlayStation|nintendo:Nintendo|0:Original", "Independent of routing. The controller diagram stays unchanged.")
+        Option("PROMPTS", "Button prompts", "auto:Follow input|keyboard:Keyboard|xbox:Xbox|playstation:PlayStation|nintendo:Nintendo", "Independent of routing. The controller diagram stays unchanged.")
     ]
     static let vibration = [
         Option("DUALSENSE_GRIP", "Grip vibration", steps),
@@ -193,8 +193,10 @@ extension Settings {
             let old = extra.removeValue(forKey: key)
             if values[key] == nil { values[key] = old }
         }
-        if let prompt = values["WINMAC_PROMPTS"], ["ps4", "ps5"].contains(prompt) {
-            values["WINMAC_PROMPTS"] = "playstation"
+        if let prompt = values["WINMAC_PROMPTS"] {
+            let key = prompt.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let aliases = ["switch": "nintendo", "0": "keyboard", "ps4": "playstation", "ps5": "playstation"]
+            values["WINMAC_PROMPTS"] = aliases[key] ?? key
         }
     }
 

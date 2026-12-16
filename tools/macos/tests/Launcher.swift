@@ -127,6 +127,14 @@ struct LauncherTests {
             precondition(base.padDefault(opt, parent: [:]).hasPrefix("Default · "))
             for (value, _) in opt.choices { precondition(PadOptions.valid(opt.id, value)) }
         }
+        for (old, expected) in [("switch", "nintendo"), (" Switch ", "nintendo"), ("0", "keyboard"),
+                                ("ps5", "playstation"), ("xbox", "xbox")] {
+            var legacy = Settings()
+            legacy.extra["WINMAC_PROMPTS"] = old
+            legacy.migratePad()
+            precondition(legacy.padProblem == nil && legacy.extra["WINMAC_PROMPTS"] == nil)
+            precondition(legacy.environment["WINMAC_PROMPTS"] == expected)
+        }
         pad.extra = ["WINMAC_HOST_PADS": "1", "WINMAC_ONE_PAD": "1", "WINMAC_KEPT_MIPS_MB": "512",
                      prefix: "1", prefix + "_GRIP": "6", prefix + "_FEEDBACK": "1", "WINMAC_PROMPTS": "auto"]
         pad.values["WINMAC_PAD_RUMBLE"] = "0"
