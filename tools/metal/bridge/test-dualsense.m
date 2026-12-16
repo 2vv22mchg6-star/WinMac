@@ -1378,6 +1378,39 @@ static void test_concurrent_mailbox(void)
     assert(!accepting && !request.connection);
 }
 
+// Keep discovery disabled (trace only). Simulate a driver that is blocked
+// for an entire release/reconnect cycle while the main timer keeps posting.
+static void test_usb_worker(void)
+{
+    UsbRequest r = {.connection = 1, .audio = 1, .gain = 8, .pads = 1};
+    post_usb(r);
+    dispatch_sync(usb_queue, ^{});
+    assert(read_usb(CACurrentMediaTime()).status == 1 && !usb_io);
+    dispatch_semaphore_t resume = dispatch_semaphore_create(0);
+    dispatch_async(usb_queue, ^{
+        assert(!NSThread.isMainThread);
+        assert(!dispatch_semaphore_wait(resume, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)));
+    });
+    post_usb((UsbRequest){0});
+    assert(!read_usb(CACurrentMediaTime()).status && usb_paused);
+    r.triggers = true;
+    post_usb(r);
+    r.triggers = false;
+    for (int i = 0; i < 1000; ++i) post_usb(r);
+    assert(usb_pending && usb_request.triggers && usb_request.route >= 3);
+    PadAudio a = {.sample = {.op = 8, .buttons = sizeof(PadAudio), .connection = 1}};
+    assert(!wm_dualsense_call(&a) && !stream.stats.blocks);
+    dispatch_semaphore_signal(resume);
+    dispatch_sync(usb_queue, ^{});
+    assert(!usb_paused && !usb_pending && !usb_request.triggers && !usb_io);
+    assert(read_usb(CACurrentMediaTime()).status == 1);
+    assert(!read_usb(CACurrentMediaTime() + 1).status);
+    assert(!wm_dualsense_call(&a) && stream.stats.blocks == 1);
+    post_usb((UsbRequest){0});
+    dispatch_sync(usb_queue, ^{});
+    assert(!stream.connection && usb_paused);
+}
+
 static void tests(void)
 {
     Sample unknown = {.op = UINT64_MAX};
@@ -1402,6 +1435,7 @@ static void tests(void)
     test_engine_recovery();
     test_suspend_and_switch();
     test_concurrent_mailbox();
+    test_usb_worker();
     struct observations seen = {0};
     assert(!observe(&seen, (Sample){.connection = 1}));
     assert(!observe(&seen, (Sample){.buttons = 1})); // Options only exits

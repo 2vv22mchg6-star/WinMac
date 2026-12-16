@@ -341,7 +341,7 @@ static void submit(Sample *a, double now)
     os_unfair_lock_unlock(&lock);
 }
 
-// Everything below runs on the main queue. A handle engine can be absent,
+// Controller state stays on the main queue. A handle engine can be absent,
 // even when the pad has adaptive triggers. Keep input and L2/R2 independent.
 static GCController *controller;
 static uint64_t generation;
@@ -609,6 +609,14 @@ static void handles(uint64_t low, uint64_t high, double now)
     }
 }
 
+// Consumed by the next USB request, after both trigger writes.
+static bool trigger_dirty;
+static void trigger_changed(void)
+{
+    if (usb_queue) trigger_dirty = true;
+    else usb_trigger_changed(); // standalone checks drive USB synchronously
+}
+
 static void trigger(GCDualSenseAdaptiveTrigger *button, uint64_t level, float *last)
 {
     // The game supplies an amplitude per trigger, not the position of a stop.
@@ -616,7 +624,7 @@ static void trigger(GCDualSenseAdaptiveTrigger *button, uint64_t level, float *l
     if (amount == *last) return;
     if (amount == 0) [button setModeOff];
     else [button setModeVibrationWithStartPosition:0.05f amplitude:amount frequency:0.35f];
-    usb_trigger_changed();
+    trigger_changed();
     *last = amount;
 }
 
@@ -636,7 +644,7 @@ static void vehicle_trigger(GCDualSenseAdaptiveTrigger *button, uint64_t level, 
         } else {
             [button setModeOff];
         }
-        usb_trigger_changed();
+        trigger_changed();
     }
     if (!notch) trigger(button, level, vibration);
 }
@@ -668,9 +676,20 @@ static void left_trigger(GCDualSenseAdaptiveTrigger *button, uint64_t level, uin
 
 #include "dualsense-effects.h"
 
+// The main timer owns GameController. The serial queue owns Core Audio
+// discovery, start/stop, HID callbacks and speaker routing. Coalesce ticks
+// while macOS is busy, keeping trigger changes and disconnects as edges.
+// Only the mailbox and rings need stream_lock. Never call a driver under it.
+typedef struct {
+    uint64_t connection, route, revision;
+    unsigned audio, gain, pads, level, scanner;
+    bool triggers, standard;
+} UsbRequest;
+static void post_usb(UsbRequest next);
+
 static void release_pad(void)
 {
-    usb_update(0, 0, 0, CACurrentMediaTime());
+    post_usb((UsbRequest){0});
     report_feedback(CACurrentMediaTime(), true);
     GCDualSenseGamepad *p = (id)controller.extendedGamepad;
     if (applied[0].kind) [p.leftTrigger setModeOff];
@@ -678,6 +697,7 @@ static void release_pad(void)
     memset(applied, 0, sizeof(applied));
     left_trigger(p.leftTrigger, 0, 0);
     right_trigger(p.rightTrigger, 0, 0);
+    trigger_dirty = false;
     stop_handles();
     if (colored && old_color) controller.light.color = old_color;
     colored = false;
@@ -724,12 +744,12 @@ static void suspend_pad(void)
 }
 
 #if defined(WM_USB_SPEAKER) && !defined(WM_SPEAKER_FIXTURE)
-// Only on the main queue. Leave ordinary output untouched if the HID
+// Only on the device queue. Leave ordinary output untouched if the HID
 // interface is unavailable. Retry failed discovery at most every 2 s.
-static unsigned update_speaker(uint64_t connection, unsigned level, double now)
+static unsigned update_speaker(uint64_t connection, unsigned level, unsigned scanner, double now)
 {
     static double retry_after;
-    if (!level || !connection || !usb_io || native_count != 1 || usb_blocked) {
+    if (!level || !connection || !usb_io || usb_blocked) {
         if (speaker_pad) speaker_close();
         retry_after = 0;
         return level ? 2 : 1;
@@ -737,7 +757,7 @@ static unsigned update_speaker(uint64_t connection, unsigned level, double now)
     if (!speaker_pad) {
         if (now < retry_after) return 3;
         retry_after = now + 2;
-        if (usb_find(false) != usb_device || !speaker_open()) return 3;
+        if (usb_find(false) != usb_device || atomic_load(&usb_retired) || !speaker_open()) return 3;
         return 3;
     }
     if (speaker_removed || !jack_clear || now - jack_time > .25) {
@@ -754,7 +774,7 @@ static unsigned update_speaker(uint64_t connection, unsigned level, double now)
     // Flush the old level's counters before a live change. Never print
     // from the callback or while holding the stream lock.
     unsigned previous = speaker.level, mode = speaker.mode;
-    bool changed = previous != level || mode != active_tuning.scanner || connection != speaker.connection;
+    bool changed = previous != level || mode != scanner || connection != speaker.connection;
     bool interrupted = changed && speaker.cue_left;
     bool log = trace && (changed || now >= next_report || speaker.stats.completed || speaker.stats.expired);
     SpeakerStats stats = {0};
@@ -763,7 +783,7 @@ static unsigned update_speaker(uint64_t connection, unsigned level, double now)
         stats = speaker.stats;
         speaker.stats = (SpeakerStats){0};
     }
-    configure_speaker(&speaker, connection, level, active_tuning.scanner);
+    configure_speaker(&speaker, connection, level, scanner);
     os_unfair_lock_unlock(&stream_lock);
     if (log && (stats.rendered || stats.stale || stats.dropped || stats.expired || stats.invalid || interrupted)) {
         double frames = stats.rendered ? stats.rendered : 1;
@@ -780,6 +800,112 @@ static unsigned update_speaker(uint64_t connection, unsigned level, double now)
     return 4;
 }
 #endif
+
+typedef struct {
+    unsigned status, speaker;
+    bool owns;
+    double time;
+} UsbReply;
+static UsbRequest usb_request;
+static UsbReply usb_reply;
+static bool usb_pending;
+
+static void run_usb(void)
+{
+    static uint64_t route;
+    os_unfair_lock_lock(&stream_lock);
+    UsbRequest r = usb_request;
+    atomic_store(&usb_retired, false);
+    usb_request.triggers = usb_request.standard = false;
+    usb_pending = false;
+    os_unfair_lock_unlock(&stream_lock);
+
+    // A release followed by a reconnect can collapse into one request,
+    // even with the same pad and mode (for example a rapid focus change).
+    if (route != r.route) {
+        if (route) usb_update(0, 0, 0, CACurrentMediaTime());
+        route = r.route;
+    }
+    double now = CACurrentMediaTime();
+    usb_update(r.connection, usb_mode(r.audio, r.gain, r.pads), r.gain, now);
+    os_unfair_lock_lock(&stream_lock);
+    bool retired = r.revision != usb_request.revision;
+    os_unfair_lock_unlock(&stream_lock);
+    if (r.triggers) usb_trigger_changed();
+    if (retired) return;
+#ifdef WM_USB_AUDIO_TRIAL
+    handoff(r.standard, CACurrentMediaTime());
+#endif
+    UsbReply reply = {
+        .status = usb_status(r.audio, r.gain, r.pads, usb_io != NULL, usb_sending),
+        .owns = usb_io && usb_owns_grips,
+        .time = CACurrentMediaTime(),
+    };
+#if defined(WM_USB_SPEAKER) && !defined(WM_SPEAKER_FIXTURE)
+    unsigned state = update_speaker(r.connection, r.level, r.scanner, reply.time);
+    static unsigned last_state, last_mode, last_level;
+    if (trace && (state != last_state || last_mode != r.scanner || last_level != r.level))
+        fprintf(stderr, "DualSense speaker status=%u volume=%u mode=%u gain=%.3f\n",
+                state, r.level, r.scanner, speaker_gain(r.level));
+    last_level = r.level;
+    last_mode = r.scanner;
+    last_state = state;
+    reply.speaker = state;
+#endif
+    os_unfair_lock_lock(&stream_lock);
+    if (r.revision == usb_request.revision) {
+        usb_reply = r.connection ? reply : (UsbReply){0};
+        usb_paused = !r.connection;
+    }
+    os_unfair_lock_unlock(&stream_lock);
+}
+
+// Send an immutable snapshot to the device queue. A stale reply cannot
+// suppress ordinary vibration, advertise a speaker or re-enable delivery.
+static void post_usb(UsbRequest next)
+{
+    if (!usb_queue) {
+        if (!next.audio) return;
+        usb_queue = dispatch_queue_create("winmac.dualsense.usb", DISPATCH_QUEUE_SERIAL);
+    }
+    os_unfair_lock_lock(&stream_lock);
+    UsbRequest old = usb_request;
+    bool route = old.connection != next.connection ||
+        usb_mode(old.audio, old.gain, old.pads) != usb_mode(next.audio, next.gain, next.pads);
+    bool changed = route || old.gain != next.gain || old.audio != next.audio || old.pads != next.pads ||
+        old.level != next.level || old.scanner != next.scanner;
+    if (changed) {
+        usb_reply = (UsbReply){0};
+        usb_paused = true;
+        if (route) atomic_store(&usb_retired, true);
+        audio_flush(&stream);
+#ifdef WM_USB_SPEAKER
+        speaker_flush(&speaker);
+#endif
+#ifdef WM_USB_AUDIO_TRIAL
+        if (route) atomic_fetch_add(&usb_generation, 1);
+#endif
+    }
+    next.revision = old.revision + changed;
+    next.route = old.route + route;
+    if (!route) {
+        next.triggers |= old.triggers;
+        next.standard |= old.standard;
+    }
+    usb_request = next;
+    bool schedule = !usb_pending;
+    usb_pending = true;
+    os_unfair_lock_unlock(&stream_lock);
+    if (schedule) dispatch_async(usb_queue, ^{ @autoreleasepool { run_usb(); } });
+}
+
+static UsbReply read_usb(double now)
+{
+    os_unfair_lock_lock(&stream_lock);
+    UsbReply reply = usb_reply;
+    os_unfair_lock_unlock(&stream_lock);
+    return now - reply.time < .25 ? reply : (UsbReply){0};
+}
 
 static void tick(void)
 {
@@ -809,29 +935,19 @@ static void tick(void)
         gesture = (struct swipe){0};
     }
     s.connection = controller ? generation : 0;
-    if (focused) {
-        s.motors[1] = usb_status(active_tuning.audio, active_tuning.gain, native_count,
-                                 usb_io != NULL, usb_sending);
-    }
+    UsbReply usb = focused && active_tuning.audio ? read_usb(now) : (UsbReply){0};
+    s.motors[1] = usb.status;
 #if defined(WM_USB_SPEAKER) && !defined(WM_SPEAKER_FIXTURE)
-    static unsigned speaker_state;
-    // A ready status belongs to this focused session and this pad only.
-    if (!focused || (speaker_state == 4 && (!speaker_routed || !jack_clear))) speaker_state = 0;
-    s.motors[2] = speaker_state;
+    if (focused) s.motors[2] = active_tuning.audio ? usb.speaker :
+        (active_tuning.speaker_enabled && active_tuning.speaker_level ? 2 : 1);
 #endif
     s.packet = ++packet;
     Sample out = exchange(s, now, focused);
     if (!focused) return;
     light();
-    static bool audio_active;
-    if (active_tuning.audio || audio_active) {
-        audio_active = active_tuning.audio != 0;
-        unsigned mode = usb_mode(active_tuning.audio, active_tuning.gain, native_count);
-        usb_update(s.connection, mode, active_tuning.gain, now);
-    }
     // The experimental actuator stream owns the grips while playing.
     // Keep GameController vibration available when the endpoint is absent.
-    if (usb_io && usb_owns_grips) {
+    if (usb.owns && usb_mode(active_tuning.audio, active_tuning.gain, native_count) == 2) {
         // A Core Haptics player may finish starting during this USB block.
         // Discard its deferred pulse so it cannot double the same impact.
         grips[0].starting = grips[1].starting = (GripPulse){0};
@@ -843,21 +959,20 @@ static void tick(void)
         left_trigger(p.leftTrigger, out.motors[2], brake_level);
     if (!game_trigger(p.rightTrigger, 1, notch_level))
         right_trigger(p.rightTrigger, out.motors[3], notch_level);
-#ifdef WM_USB_AUDIO_TRIAL
-    bool standard = grips[0].low || grips[0].high || grips[1].low || grips[1].high;
-    handoff(standard, now);
-#if defined(WM_USB_SPEAKER) && !defined(WM_SPEAKER_FIXTURE)
-    unsigned level = active_tuning.speaker_enabled ? active_tuning.speaker_level : 0;
-    unsigned state = update_speaker(s.connection, level, now);
-    static unsigned last_mode, last_level;
-    if (trace && (state != speaker_state || last_mode != active_tuning.scanner || last_level != level))
-        fprintf(stderr, "DualSense speaker status=%u volume=%u mode=%u gain=%.3f\n",
-                state, level, active_tuning.scanner, speaker_gain(level));
-    last_level = level;
-    last_mode = active_tuning.scanner;
-    speaker_state = state;
+    static bool audio_active;
+    if (active_tuning.audio || audio_active) {
+        audio_active = active_tuning.audio != 0;
+        post_usb((UsbRequest){
+            .connection = s.connection, .audio = active_tuning.audio,
+            .gain = active_tuning.gain, .pads = native_count, .triggers = trigger_dirty,
+            .standard = grips[0].low || grips[0].high || grips[1].low || grips[1].high,
+#ifdef WM_USB_SPEAKER
+            .level = active_tuning.speaker_enabled ? active_tuning.speaker_level : 0,
+            .scanner = active_tuning.scanner,
 #endif
-#endif
+        });
+    }
+    trigger_dirty = false;
     report_feedback(now, false);
 }
 
@@ -876,7 +991,14 @@ static void shutdown_pad(void)
     exchange((Sample){0}, 0, false);
     // Only process exit waits. Focus changes and reconnects stay asynchronous.
     // Stay within the Wine suspension thread's 100 ms deadline.
-    if (pending_stops && dispatch_group_wait(pending_stops, dispatch_time(DISPATCH_TIME_NOW, 75 * NSEC_PER_MSEC)))
+    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 75 * NSEC_PER_MSEC);
+    if (usb_queue) {
+        dispatch_semaphore_t drained = dispatch_semaphore_create(0);
+        dispatch_async(usb_queue, ^{ dispatch_semaphore_signal(drained); });
+        if (dispatch_semaphore_wait(drained, deadline))
+            fprintf(stderr, "winmac_metal: DualSense USB stop timed out\n");
+    }
+    if (pending_stops && dispatch_group_wait(pending_stops, deadline))
         fprintf(stderr, "winmac_metal: DualSense grip stop timed out\n");
 }
 
@@ -888,7 +1010,7 @@ uint32_t wm_dualsense_call(void *args)
     if (a->op == 12) {
         os_unfair_lock_lock(&stream_lock);
         unsigned level = speaker.level;
-        bool ok = speaker_test(&speaker, a->connection, CACurrentMediaTime());
+        bool ok = !usb_paused && speaker_test(&speaker, a->connection, CACurrentMediaTime());
         os_unfair_lock_unlock(&stream_lock);
         if (ok) a->op = 0;
         if (trace) fprintf(stderr, "DualSense speaker chime accepted=%d volume=%u gain=%.3f\n",
@@ -898,7 +1020,7 @@ uint32_t wm_dualsense_call(void *args)
     if (a->op == 11) {
         if (a->buttons != sizeof(PadAudio) || a->packet >= DS_SOURCES) return 1;
         if (os_unfair_lock_trylock(&stream_lock)) {
-            speaker_push(&speaker, (unsigned)a->packet, ((PadAudio *)args)->left,
+            if (!usb_paused) speaker_push(&speaker, (unsigned)a->packet, ((PadAudio *)args)->left,
                          a->connection, CACurrentMediaTime());
             os_unfair_lock_unlock(&stream_lock);
         }
@@ -909,7 +1031,7 @@ uint32_t wm_dualsense_call(void *args)
     if (a->op == 8) {
         if (a->buttons != sizeof(PadAudio)) return 1;
         if (os_unfair_lock_trylock(&stream_lock)) {
-            audio_push(&stream, args, CACurrentMediaTime());
+            if (!usb_paused) audio_push(&stream, args, CACurrentMediaTime());
             os_unfair_lock_unlock(&stream_lock);
         }
         return 0;

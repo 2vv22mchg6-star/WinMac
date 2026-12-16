@@ -1,5 +1,5 @@
 // USB actuator prototype. No default-device selection or format changes.
-// Only the main queue opens or closes the device. Neither the mixer nor
+// Only the serial device queue opens or closes the device. Neither the mixer nor
 // the audio callback ever waits on a controller, disk, or the other thread.
 #pragma once
 #import <CoreAudio/CoreAudio.h>
@@ -37,9 +37,14 @@ typedef struct {
 } PadStream;
 static PadStream stream;
 static os_unfair_lock stream_lock = OS_UNFAIR_LOCK_INIT;
+// The input timer silences a retired route immediately, even if the
+// device queue is still inside a system call. Protected by stream_lock.
+static bool usb_paused;
 static AudioDeviceID usb_device;
 static AudioDeviceIOProcID usb_io;
 static atomic_bool usb_failed;
+// If a driver call spans a route change, abandon the old open attempt.
+static atomic_bool usb_retired;
 static double usb_retry, usb_log_at;
 static bool usb_sending, usb_owns_grips, usb_quiet;
 static AudioDeviceID checked_device;
@@ -176,6 +181,9 @@ static void audio_pull(PadStream *s, float *dst, unsigned frames, double now)
     if (peak >= 0.001f) s->last_effect = now; // -60 dBFS after gain
 }
 
+#include "dualsense-endpoint.h"
+#include "dualsense-volume-client.h"
+
 #ifdef WM_USB_SPEAKER
 #include "dualsense-speaker.h"
 #endif
@@ -199,6 +207,10 @@ static OSStatus actuator_output(AudioDeviceID device, const AudioTimeStamp *now,
         return noErr;
     }
     if (os_unfair_lock_trylock(&stream_lock)) {
+        if (usb_paused) {
+            os_unfair_lock_unlock(&stream_lock);
+            return noErr;
+        }
         AudioBuffer b = output->mBuffers[0];
         stream.callback_at = CACurrentMediaTime();
         audio_pull(&stream, b.mData, b.mDataByteSize / (4 * sizeof(float)), stream.callback_at);
@@ -209,9 +221,6 @@ static OSStatus actuator_output(AudioDeviceID device, const AudioTimeStamp *now,
     }
     return noErr;
 }
-
-#include "dualsense-endpoint.h"
-#include "dualsense-volume-client.h"
 
 // The controller may expose its microphone on the same Core Audio
 // device. Disable every input stream for this callback alone and verify
@@ -318,7 +327,7 @@ static bool audio_configure(PadStream *s, uint64_t connection, unsigned mode, un
     return changed;
 }
 
-// Main queue only. A muted device must not acquire the grips, even if
+// Device queue only. A muted device must not acquire the grips, even if
 // Core Audio keeps accepting buffers. Only offer adjustment on initial
 // selection, never fight a manual change during playback.
 static bool audible_output(AudioDeviceID device, double now)
@@ -350,6 +359,7 @@ static bool audible_output(AudioDeviceID device, double now)
         }
         // An interrupted guard can leave an otherwise audible output.
         if (level == OutputFloor || volume_pending(uid)) {
+            if (atomic_load(&usb_retired)) return false;
             volume_writer = start_volume_guard(device, uid);
             if (volume_writer >= 0) guard_poll_until = now + .5;
             if (volume_writer < 0) fprintf(stderr, "DualSense volume guard unavailable\n");
@@ -423,7 +433,7 @@ static void usb_update(uint64_t connection, unsigned mode, unsigned gain, double
         usb_close();
         usb_retry = failed ? now + 2.0 : now;
     }
-    if (mode != 2) return;
+    if (mode != 2 || atomic_load(&usb_retired)) return;
     if (usb_io && now >= level_check_at && !audible_output(usb_device, now)) {
         usb_close();
         release_volume();
@@ -435,7 +445,7 @@ static void usb_update(uint64_t connection, unsigned mode, unsigned gain, double
     AudioDeviceID candidate = usb_find(false);
     if (candidate == usb_device && usb_io && responsive) return;
     usb_close();
-    if (!candidate) {
+    if (!candidate || atomic_load(&usb_retired)) {
         release_volume();
         usb_quiet = false;
         checked_device = 0;
@@ -450,7 +460,7 @@ static void usb_update(uint64_t connection, unsigned mode, unsigned gain, double
         release_volume();
         return;
     }
-    if (!usb_output_only(candidate, io) || AudioDeviceStart(candidate, io)) {
+    if (!usb_output_only(candidate, io) || atomic_load(&usb_retired) || AudioDeviceStart(candidate, io)) {
         AudioDeviceDestroyIOProcID(candidate, io);
         release_volume();
         return;

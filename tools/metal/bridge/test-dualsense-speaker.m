@@ -2,12 +2,21 @@
 #import <IOKit/IOKitLib.h>
 #import <IOKit/hid/IOHIDLib.h>
 // Only the sentinel is simulated. Opt-in listening tests use the real HID APIs.
+#include <assert.h>
+#include <pthread.h>
+#include <dispatch/dispatch.h>
+static dispatch_semaphore_t writing, finish_write;
 static unsigned writes;
 static IOHIDDeviceRef const fake_pad = (IOHIDDeviceRef)&writes;
 static bool attached, unplug_on_write;
 static IOReturn result;
 static IOReturn fake_write(void)
 {
+    if (writing) {
+        assert(!pthread_main_np());
+        dispatch_semaphore_signal(writing);
+        assert(!dispatch_semaphore_wait(finish_write, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)));
+    }
     writes++;
     if (unplug_on_write) attached = false;
     return result;
@@ -391,6 +400,37 @@ static void check_speaker_cleanup(void)
     puts("Speaker cleanup before, during and after unplug passed.");
 }
 
+static void check_pending_speaker_disconnect(void)
+{
+    // No endpoint discovery. Hold a synthetic HID write open across a
+    // disconnect and ensure the old cue cannot reach the audio thread.
+    post_usb((UsbRequest){.connection = 1, .audio = 1, .pads = 1, .gain = 10});
+    dispatch_sync(usb_queue, ^{});
+    writing = dispatch_semaphore_create(0);
+    finish_write = dispatch_semaphore_create(0);
+    attached = true;
+    unplug_on_write = false;
+    result = kIOReturnSuccess;
+    dispatch_async(usb_queue, ^{
+        speaker_pad = fake_pad;
+        assert(speaker_select(true));
+        speaker_pad = NULL;
+        speaker_routed = false;
+    });
+    assert(!dispatch_semaphore_wait(writing, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)));
+    configure_speaker(&speaker, 1, 5, 0);
+    Sample cue = {.op = 12, .connection = 1};
+    assert(!wm_dualsense_call(&cue) && speaker.cue_left);
+    post_usb((UsbRequest){0});
+    assert(!speaker.cue_left && usb_paused);
+    cue.op = 12;
+    assert(wm_dualsense_call(&cue) && !speaker.cue_left);
+    dispatch_semaphore_signal(finish_write);
+    dispatch_sync(usb_queue, ^{});
+    writing = finish_write = nil;
+    assert(!usb_io && !read_usb(CACurrentMediaTime()).speaker);
+}
+
 static void check_speaker_abi(void)
 {
     assert(set_control(11, 0) && set_control(12, 5) && set_control(13, 1));
@@ -423,6 +463,7 @@ int main(int argc, char **argv)
             check_sources();
             check_speaker_cleanup();
             check_speaker_abi();
+            check_pending_speaker_disconnect();
             uint8_t r[48];
             speaker_report(r, true);
             assert(r[0] == 2 && r[1] == 0xa0 && r[6] == 0x54 && r[8] == 0x30);

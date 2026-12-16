@@ -315,8 +315,11 @@ The limiter uses the game's driving controls and road target. It can alter gas
 and braking while accelerating. The target can differ from the posted limit.
 Hold R2 against the 70% stop on a straight road. Brake or squeeze R2 to 88%
 to override. After an override, hold a partial pull and let the game's re-arm
-timer clear. Releasing R2 to coast leaves the pedals alone and does not restart
-the timer. If a brake or full-throttle override is still counting down, the
+timer clear. Coasting with zero throttle leaves the pedals alone and does not restart
+the timer. When R2 is at rest (5% or less) and another device accelerates, the game
+keeps its normal timing and throttle control. The original lookup runs before WinMac
+checks the limiter. WinMac sets the limiter flag only if it is clear and releases its
+own request in the same update, even if there is no next controller frame. If a brake or full-throttle override is still counting down, the
 remaining delay applies when you accelerate again. Loss of focus, a disconnected
 pad or a mismatched vehicle returns control to the normal driving routine.
 
@@ -491,11 +494,13 @@ A successful HID request does not tell us which pulses a player felt.
 #### Temporary USB volume
 
 The Advanced option **Temporary USB volume** (`WINMAC_DUALSENSE_USB_VOLUME=1`) is
-off by default. The permission is saved like other launcher choices. The hardware
-change lasts only for the playback session. Choose it before launch and keep the
+off by default. The permission is saved like other launcher choices. The
+helper attempts restoration when playback ends. Choose it before launch and keep the
 controller wired with the headphone jack empty. Lower USB strength in F10 for gentler vibration.
 
-The bridge checks the main output level every half second while open. A level
+USB discovery, stream setup and speaker routing run on a serial device queue separate
+from the 120 Hz input timer. A route change silences buffered audio immediately and
+discards replies from the old route. The bridge checks the output level every half second while open. A level
 at or below −90 dB, a mute flag or an unreadable level prevents USB playback.
 Ordinary vibration remains available. With permission, only the low-level case
 can start the helper beside the bridge. It checks the device UID, USB format,
@@ -512,10 +517,18 @@ helper finishes. The new helper allows up to two seconds for the wired gamepad
 and its audio output to become available. It matches the same controller by UID
 even if macOS assigns a different device number. If the first volume or UID
 read fails, the bridge checks again before deciding whether to adjust it.
-Restoration cannot be guaranteed if the helper is killed, the device stays
-disconnected, its identity changes or it becomes a default output. Check the log
-for restoration or a warning.
-The helper is built with the bridge. No system service or driver is installed.
+An interrupted helper, a long disconnect or switching the controller to a default
+output can leave the temporary level in place. Before raising it the helper saves the
+original dB value in a private file in `.winmac-dualsense` under the Wine prefix
+(Application Support outside Wine). The filename uses a SHA-256 digest of the audio UID.
+If it cannot safely save and lock the record, it skips the adjustment.
+
+On the next opted-in selection with the same UID and prefix, an isolated output and a
+clear jack, the helper restores an outstanding −12 dB adjustment before starting another.
+A different manual level wins. A manual selection of exactly −12 dB looks like the
+temporary level. Recovery cannot run while the option is off, with a different UID or
+prefix, or when macOS reports the pad as a default output. Verify the level if in doubt.
+The helper is an optional build. No system service or driver is installed.
 
 #### Wired controller speaker trial
 

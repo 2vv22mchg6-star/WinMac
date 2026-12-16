@@ -1,4 +1,4 @@
-// Optional wired trial. Only the main queue changes routing. The HID write
+// Optional wired trial. Only the device queue changes routing. The HID write
 // runs off both the input and audio threads, never while holding stream_lock.
 // A route change invalidates outstanding work, including its completion.
 #pragma once
@@ -46,7 +46,7 @@ static void request_selection(AudioDeviceID device, unsigned generation)
         @autoreleasepool {
             if (generation != atomic_load(&usb_generation)) return;
             bool ok = select_audio(device, &usb_generation, generation);
-            dispatch_async(dispatch_get_main_queue(), ^{ selection_complete(generation, ok); });
+            dispatch_async(usb_queue ?: dispatch_get_main_queue(), ^{ selection_complete(generation, ok); });
         }
     });
 #endif

@@ -8,9 +8,12 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+// The bridge creates this serial queue lazily. Standalone tools without
+// a controller timer still own their device state on the main queue.
+static dispatch_queue_t usb_queue;
 static bool usb_adjust_volume;
 static int volume_writer = -1;
-// Main queue only. Closing the pipe starts restoration, which can outlive
+// Device queue only. Closing the pipe starts restoration, which can outlive
 // the connection. Do not adopt the old temporary level as a new baseline.
 static NSMutableSet<NSString *> *volume_guards;
 
@@ -34,7 +37,7 @@ static void watch_volume_guard(pid_t pid, NSString *uid)
     [volume_guards addObject:uid];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
-        dispatch_async(dispatch_get_main_queue(), ^{
+        dispatch_async(usb_queue ?: dispatch_get_main_queue(), ^{
             [volume_guards removeObject:uid];
         });
     });

@@ -1,6 +1,6 @@
 // The two mono groups arrive independently. Consume one sample from each
 // per output frame, never serialize one group behind the other. Only the
-// main queue owns device selection. The audio callbacks only try the lock.
+// device queue owns device selection. The audio callbacks only try the lock.
 #pragma once
 
 enum { DS_SCANNER = 0, DS_PAD_VOICE = 1, DS_SOURCES = 2 };
@@ -190,7 +190,6 @@ static void speaker_pull(SpeakerQueue *q, float *out, unsigned frames, double no
 static AudioDeviceID usb_find(bool describe);
 #include "dualsense-usb-mode.h"
 static IOHIDDeviceRef speaker_pad;
-static uint8_t speaker_input[128];
 static double jack_time;
 static bool jack_clear, speaker_routed, speaker_removed;
 
@@ -199,6 +198,10 @@ static void speaker_removal(void *context, IOReturn rc, void *sender)
     if (sender != speaker_pad) return;
     speaker_removed = true;
     jack_clear = false;
+    os_unfair_lock_lock(&stream_lock);
+    speaker.level = 0;
+    speaker_flush(&speaker);
+    os_unfair_lock_unlock(&stream_lock);
 }
 
 // GameController can announce a disconnect before the HID run loop does.
@@ -266,10 +269,24 @@ static bool speaker_open(void)
     jack_clear = false;
     jack_time = 0;
     speaker_removed = false;
-    IOHIDDeviceRegisterRemovalCallback(speaker_pad, speaker_removal, NULL);
-    IOHIDDeviceRegisterInputReportCallback(speaker_pad, speaker_input, sizeof(speaker_input),
-                                           jack_status, NULL);
-    IOHIDDeviceScheduleWithRunLoop(speaker_pad, CFRunLoopGetMain(), kCFRunLoopCommonModes);
+    // Keep each input buffer alive until its last callback has returned.
+    // A quick reconnect can open a new pad before the old cancel completes.
+    IOHIDDeviceRef pad = speaker_pad;
+    uint8_t *input = malloc(128);
+    if (!input) {
+        IOHIDDeviceClose(pad, kIOHIDOptionsTypeNone);
+        CFRelease(pad);
+        speaker_pad = NULL;
+        return false;
+    }
+    IOHIDDeviceSetDispatchQueue(pad, usb_queue ?: dispatch_get_main_queue());
+    IOHIDDeviceSetCancelHandler(pad, ^{
+        free(input);
+        CFRelease(pad);
+    });
+    IOHIDDeviceRegisterRemovalCallback(pad, speaker_removal, NULL);
+    IOHIDDeviceRegisterInputReportCallback(pad, input, 128, jack_status, NULL);
+    IOHIDDeviceActivate(pad);
     return true;
 }
 
@@ -280,9 +297,8 @@ static bool speaker_close(void)
     os_unfair_lock_unlock(&stream_lock);
     if (!speaker_pad) return true;
     bool ok = !speaker_routed || speaker_select(false);
-    IOHIDDeviceUnscheduleFromRunLoop(speaker_pad, CFRunLoopGetMain(), kCFRunLoopCommonModes);
+    IOHIDDeviceCancel(speaker_pad);
     IOHIDDeviceClose(speaker_pad, kIOHIDOptionsTypeNone);
-    CFRelease(speaker_pad);
     speaker_pad = NULL;
     speaker_routed = jack_clear = false;
     return ok;

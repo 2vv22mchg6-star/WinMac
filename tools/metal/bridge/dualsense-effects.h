@@ -63,7 +63,7 @@ static bool game_trigger(GCDualSenseAdaptiveTrigger *button, unsigned side, uint
     if (!stop && e.kind && gain) {
         if (applied_gain[side] == gain && !memcmp(&e, &applied[side], sizeof(e))) return true;
         if (send_effect(button, e, gain / 10.f)) {
-            usb_trigger_changed();
+            trigger_changed();
             applied[side] = e;
             applied_gain[side] = gain;
             if (side) right_notch = right_effect = 0;
@@ -73,7 +73,7 @@ static bool game_trigger(GCDualSenseAdaptiveTrigger *button, unsigned side, uint
     }
     if (applied[side].kind) {
         [button setModeOff];
-        usb_trigger_changed();
+        trigger_changed();
         applied[side] = (PadEffect){0};
     }
     return false;
