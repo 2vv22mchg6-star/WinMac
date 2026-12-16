@@ -99,13 +99,24 @@ if [[ -x $PREFIX/bin/wine ]]; then
 fi
 
 # Each patch goes in once: one that already reverses cleanly is in. A patch
-# is applied only after a dry run shows all of it applies, and one that
-# neither applies nor reverses stops the build.
+# is applied only after a dry run shows all of it applies. One that neither
+# applies nor reverses whole is in when most of its hunks reverse: a later
+# patch changed lines it added (coreaudio-vanished-output.patch does that to
+# coreaudio-follow-default-output.patch). Otherwise it stops the build.
 for p in $PATCHES; do
   patch -d "$SRC" -p1 -R -f -s --dry-run < "$p" > /dev/null 2>&1 && continue
-  patch -d "$SRC" -p1 -f -s --dry-run < "$p" > /dev/null 2>&1 || { echo "${p:t} does not apply to CrossOver $VERSION" >&2; exit 1; }
-  echo "applying ${p:t}"
-  patch -d "$SRC" -p1 -f -s < "$p"
+  if patch -d "$SRC" -p1 -f -s --dry-run < "$p" > /dev/null 2>&1; then
+    echo "applying ${p:t}"
+    patch -d "$SRC" -p1 -f -s < "$p"
+    continue
+  fi
+  hunks=$(grep -c '^@@' "$p")
+  failed=$(patch -d "$SRC" -p1 -R -f --dry-run < "$p" 2>&1 | awk '/^[0-9]+ out of [0-9]+ hunks? failed/ { n += $1 } END { print n + 0 }')
+  if (( failed * 2 < hunks )); then
+    echo "${p:t} is in the source (a later patch changed $failed of its $hunks hunks)"
+    continue
+  fi
+  echo "${p:t} does not apply to CrossOver $VERSION" >&2; exit 1
 done
 
 cd "$OBJ"
