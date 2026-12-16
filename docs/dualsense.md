@@ -29,6 +29,9 @@ speaker playback and audio-based haptics are future work.
    enabled under **Advanced**. On supported builds, **Button prompts** defaults to **Follow input**
    so prompts switch between PlayStation, keyboard and Xbox as you play. Explicit choices
    take priority. Xbox layout always keeps Xbox icons.
+   While a native DualSense is connected it owns slot 0. Slots 1–3 stay empty to prevent
+   duplicate input, so a second Xbox pad will disappear. For multiple gamepads, turn off
+   **Native input** and use Wine. Disconnecting the DualSense also returns input to Wine.
 3. For driving, enable **Adaptive triggers for driving**. The R2 stop defaults to 20% strength
    at about 70% travel. **Brake resistance** adds an L2 stop for recognized braking effects.
    The [adaptive speed limiter](macos.md#optional-adaptive-speed-limiter) is a separate opt-in
@@ -57,9 +60,16 @@ For a controller stuck at minimum volume, you can opt into **Advanced → Tempor
 before launch. Leave the headphone jack empty and the cable connected until exit.
 The [volume helper](macos.md#temporary-usb-volume) raises only an eligible controller
 to −12 dB during USB playback and restores its previous level afterward.
+If the helper is interrupted, the pad stays unplugged for over 90 seconds, or it becomes
+a default output, the temporary level can remain. Reconnect the same pad with an empty
+jack, select a different Mac output, and use the same Wine prefix with temporary volume
+enabled. The helper checks the saved level before the next adjustment. A different manual
+volume takes priority. Check the controller’s output level before using headphones.
 
 For navigation and ringing, choose **Controller speaker → On** under **Basic** before starting
 the game. Setup and updates build the [wired speaker component](macos.md#wired-controller-speaker-trial).
+The speaker bridge and volume helper are optional builds. If either fails, setup and
+updates can still finish. Rebuild the affected bridge before using the missing feature.
 Turning the speaker on enables the required audio options. Temporary USB volume still needs
 a separate opt-in. Leave the controller's headphone jack empty and start with **Speaker volume** at 3.
 Keep USB playback enabled and USB strength above zero. In F10, use **Test speaker**
