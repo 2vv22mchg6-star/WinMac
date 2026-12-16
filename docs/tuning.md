@@ -412,6 +412,21 @@ If memory is tight or textures turn to coloured noise:
 
 **Screen effects.** The last four rows are VODKA's screen-effect rows (github.com/skuza-oss/vodka, from Darner), ported in `crates/winmac-shader/src/emit/postfx.rs`: the console code of a program is patched before translation, and only where it has exactly the shape looked for. A switch that is off translates only the programs it changes again, under keys of their own; every other program keeps its translation. In WinMac.app they are **Graphics → Screen effects**, and a change applies on the next start. To check a cache's programs: `WINMAC_TEST_POSTFX_DIR=<cache>/shader-containers cargo test --release -p winmac-shader --lib postfx::tests::real_containers -- --ignored --nocapture`.
 
+### Switching frame generation during play
+
+To reproduce the M5 Pro launcher test, choose Hardware rays, FSR 4 Lite, 1920×1080 output and Balanced render quality. Start with Frame generation off. Leave the frame clock at the title's requested interval and display sync on. In WinMac.app, add these custom switches for the test.
+
+```text
+WINMAC_METAL_F16_RNE=1
+WINMAC_METAL_SINGLE_CLAMP=1
+WINMAC_METALFX_FG_PROJECT=1
+WINMAC_METALFX_FG_SPACING=1
+WINMAC_METALFX_FG_EDGE=1
+WINMAC_METAL_DISPLAY_SYNC=1
+```
+
+Enable log retention and add `WINMAC_PACE_32=1` for per-frame diagnostics. Toggle frame generation from F10 during play. Check the log for `MetalFX Frame Generation active` and compare `present_ms` across switches. With display sync disabled, presentation stalled for about one second per frame on the tested Mac. Check `projected=1` in the interpolation timings separately to verify that projection actually ran.
+
 ### Projected frames
 
 On an Apple family 10 GPU with MetalFX frame generation available, run the launcher with both switches enabled.
