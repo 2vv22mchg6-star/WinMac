@@ -946,6 +946,63 @@ fn gpu_written_single_record_uncounted_indirect_dispatch_in_one_submission() {
     m.release(consumer.handle);
 }
 
+/// Compare WINMAC_METAL_DIRECT_INDIRECT_COMPUTE modes in separate processes.
+/// Each producer writes three valid records. Independent consumers alternate
+/// pipelines on those same arguments without an intervening barrier.
+#[cfg(winmac_dxc_metal)]
+#[test]
+#[ignore = "a timing"]
+fn indirect_pipeline_switch_cost() {
+    let name = "indirect_pipeline_switch_cost";
+    let Some(m) = bridge(name) else { return };
+    let Some((producer, a)) = producer_and_counter(m, name) else { return };
+    let Some((other, b)) = producer_and_counter(m, name) else { return };
+    assert_ne!(a.handle, b.handle);
+    let memory = Memory::new(1 << 16);
+    let w = m.wrap(memory.at, memory.len).expect("wrap");
+    let mut timings = Vec::new();
+    let errors = m.errors();
+    for iteration in 0..36 {
+        memory.words().fill(0);
+        let mut list = Stream::default();
+        for batch in 0..32 {
+            let offset = batch * 1024;
+            let base = w.gpu + offset;
+            list.dispatch(producer.handle, producer.threads, (0, 0), &base.to_le_bytes(), [1, 1, 1]);
+            list.barrier();
+            let output = (base + 0x200).to_le_bytes();
+            for i in 0..9 {
+                let p = if i % 2 == 0 { &a } else { &b };
+                let what = stream::Indirect::Dispatch {
+                    pipeline: p.handle, threads: p.threads, heaps: (0, 0), arguments: &output,
+                };
+                list.indirect(what, (w.handle, offset + [0, 32, 48][i % 3]), 16, 1, None, 1 << 20);
+            }
+            list.barrier();
+        }
+        let before = GPU_NS.load(Ordering::Relaxed);
+        let start = Instant::now();
+        let serial = m.submit(&mut list).expect("submit");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+        let elapsed = start.elapsed();
+        let gpu = GPU_NS.load(Ordering::Relaxed) - before;
+        assert_eq!(m.errors(), errors);
+        for batch in 0..32 {
+            assert_eq!(memory.words()[batch * 256 + 128], 36, "batch {batch}, iteration {iteration}");
+        }
+        if iteration >= 5 {
+            timings.push((elapsed, gpu));
+        }
+    }
+    timings.sort_unstable();
+    let wall = timings[15].0;
+    timings.sort_unstable_by_key(|t| t.1);
+    eprintln!("32 producers, 288 indirect dispatches: median wall {wall:?}, GPU {:?}", Duration::from_nanos(timings[15].1));
+    for h in [producer.handle, other.handle, a.handle, b.handle, w.handle] {
+        m.release(h);
+    }
+}
+
 /// Indirect draws, clamped before their render pass: records of
 /// draw-test.hlsl's triangle blended additively, so the target shows how
 /// many ran: 2 of 4 by their count, then 3 indexed ones of 4.

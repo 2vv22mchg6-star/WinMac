@@ -371,7 +371,7 @@ static _Atomic u64 bar_sent, bar_skipped, disp_n;
 static _Atomic u64 bar_auto;
 // Indirect compute dispatches run from the title's own arguments (WINMAC_METAL_DIRECT_INDIRECT_COMPUTE), those run from
 // clamped copies, the clamp dispatches made for them, and the encoders ended for a direct one (`=2`).
-static _Atomic u64 ind_direct, ind_clamped, ind_clamp_batches, ind_direct_splits;
+static _Atomic u64 ind_direct, ind_clamped, ind_clamp_batches, ind_direct_splits, ind_switch_splits;
 // Render passes that follow one another with nothing between: all / same targets / same targets and no clear (one pass would do).
 static _Atomic u64 bp_pairs, bp_same, bp_merge, bp_bar, bp_passes;
 // Of the pairs with only barriers between: same targets / same targets and no clear.
@@ -5521,6 +5521,15 @@ static inline int direct_dispatch(const u64 *o, int mode)
     return mode > 0 && o[0] == 2 && o[1] && o[4] == 1 && !o[5];
 }
 
+enum indirect_fence { IND_NONE, IND_BARRIER, IND_SWITCH };
+static inline enum indirect_fence indirect_fence_for(int mode, int barrier, int changed, u64 previous, u64 buffer)
+{
+    if (mode != 2 && mode != 3 && mode != 4) return IND_NONE;
+    if (barrier) return IND_BARRIER;
+    if (changed && (mode == 2 || (mode == 4 && previous != buffer))) return IND_SWITCH;
+    return IND_NONE;
+}
+
 static inline u64 clamp_bytes(const u64 *o, int mode)
 {
     if (direct_dispatch(o, mode)) return 0;
@@ -6237,6 +6246,9 @@ static NTSTATUS submit(void *p)
         // dispatch of one record and no count buffer runs from the title's own arguments, with no clamp dispatch
         // ahead of it and no encoder ended for one. `1`: always. `2`: the encoder is ended first (a fence) where
         // work of this encoder may have written the arguments: after a barrier, or where the pipeline changes.
+        // 3 fences after explicit barriers only.
+        // 4 relaxes mode 2 only between consecutive indirect consumers of the same argument buffer.
+        // This assumes the title marks writes between those consumers with a barrier.
         // The clamp it leaves out caps a record's groups; a title's record of garbage is the GPU's to run.
         static int direct_ind_c = -1;
         if (direct_ind_c < 0) {
@@ -6245,6 +6257,7 @@ static NTSTATUS submit(void *p)
             if (direct_ind_c > 0)
                 fprintf(stderr, "winmac_metal: single uncounted indirect dispatches run from the title's arguments (WINMAC_METAL_DIRECT_INDIRECT_COMPUTE=%d)\n", direct_ind_c);
         }
+        u64 previous_indirect_buffer = 0;
         int compute_wrote_since_enc = 0, ind_c_saw_barrier = 0;
         static id<MTLDepthStencilState> default_depth = nil;
         if (!default_depth) {
@@ -6254,7 +6267,7 @@ static NTSTATUS submit(void *p)
             default_depth = [device newDepthStencilStateWithDescriptor:dd];
         }
         u64 pass_w = 0, pass_h = 0;
-#define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
+#define RESET_COMPUTE_CACHE() do { previous_indirect_buffer = 0; cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
 #define RESET_RENDER_CACHE() do { if (reuse_args) { has_info = object_scratch = false; memset(vertex_slots, 0, sizeof vertex_slots); } \
     cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; } while (0)
 #define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; rt_run.buffer = 0; enc_is_decode = 0; compute_dirty = 0; compute_conc = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; RESET_COMPUTE_CACHE(); }
@@ -6494,10 +6507,15 @@ static NTSTATUS submit(void *p)
                     COMPUTE
                     int direct = direct_dispatch(o, direct_ind_c);
                     if (direct) {
-                        if (direct_ind_c == 2 && compute_wrote_since_enc && (ind_c_saw_barrier || (cur_cpipe && cur_cpipe != o[8]))) {
+                        enum indirect_fence reason = indirect_fence_for(direct_ind_c, ind_c_saw_barrier,
+                            cur_cpipe && cur_cpipe != o[8], previous_indirect_buffer, o[1]);
+                        if (compute_wrote_since_enc && reason != IND_NONE) {
                             END_COMPUTE
                             COMPUTE
-                            if (profile_cpu) atomic_fetch_add(&ind_direct_splits, 1);
+                            if (profile_cpu) {
+                                atomic_fetch_add(&ind_direct_splits, 1);
+                                if (reason == IND_SWITCH) atomic_fetch_add(&ind_switch_splits, 1);
+                            }
                         }
                         off = 0;
                     } else if (clamped_at && clamped_at[k]) {
@@ -6606,6 +6624,7 @@ static NTSTATUS submit(void *p)
                         [compute dispatchThreadgroupsWithIndirectBuffer:scratch indirectBufferOffset:off + 20 * r
                                                  threadsPerThreadgroup:MTLSizeMake(o[13], o[14], o[15])];
                     compute_dirty = 1;
+                    previous_indirect_buffer = direct ? o[1] : 0;
                     compute_wrote_since_enc = 1;
                     break;
                 }
@@ -6709,6 +6728,7 @@ static NTSTATUS submit(void *p)
                 bind_compute_args(compute, (const void *)(uintptr_t)o[3], o[4], tlab, tlab_ptr,
                                   tlab_cap, &tlab_used, &cur_ctlab, reuse_args ? &compute_args : NULL);
                 compute_dirty = 1;
+                previous_indirect_buffer = 0;
                 compute_wrote_since_enc = 1;
                 if (o[0] && o[1] && o[8] == 8 && o[9] == 8 && o[5] == 32 && o[6] == 32) {
                     BOOL vertical = o[0] == atomic_load(&shadowHandles[1]);
@@ -8826,7 +8846,7 @@ static void ct_note(int i, u64 ns)
     u64 now = now_ns(), last = atomic_load(&ct_last);
     if (!last) { atomic_compare_exchange_strong(&ct_last, &last, now); return; }
     if (now - last < 5000000000ull || !atomic_compare_exchange_strong(&ct_last, &last, now)) return;
-    char line[2048]; int n = snprintf(line, sizeof line, "winmac_metal: cpu in calls (5 s):");
+    char line[4096]; int n = snprintf(line, sizeof line, "winmac_metal: cpu in calls (5 s):");
     for (int k = 0; k < CT_N; k++) {
         u64 t = atomic_exchange(&ct_ns[k], 0), c = atomic_exchange(&ct_calls[k], 0);
         if (c && k != 8 && n < (int)sizeof line - 60) n += snprintf(line + n, sizeof line - n, " %s %llu ms/%llu", ct_names[k], t / 1000000, c);
@@ -8840,8 +8860,9 @@ static void ct_note(int i, u64 ns)
                   atomic_exchange(&rs_ns[3], 0) / 1000000, atomic_exchange(&rs_n[3], 0));
     n += snprintf(line + n, sizeof line - n, " | dispatches %llu barriers sent %llu skipped %llu at a pipeline change %llu",
                   atomic_exchange(&disp_n, 0), atomic_exchange(&bar_sent, 0), atomic_exchange(&bar_skipped, 0), atomic_exchange(&bar_auto, 0));
-    n += snprintf(line + n, sizeof line - n, " | indirect dispatches: direct %llu clamped %llu in %llu clamp batches, %llu encoders ended for a direct one",
-                  atomic_exchange(&ind_direct, 0), atomic_exchange(&ind_clamped, 0), atomic_exchange(&ind_clamp_batches, 0), atomic_exchange(&ind_direct_splits, 0));
+    n += snprintf(line + n, sizeof line - n, " | indirect dispatches: direct %llu clamped %llu in %llu clamp batches, %llu encoders ended for a direct one (%llu switch only)",
+                  atomic_exchange(&ind_direct, 0), atomic_exchange(&ind_clamped, 0), atomic_exchange(&ind_clamp_batches, 0), atomic_exchange(&ind_direct_splits, 0),
+                  atomic_exchange(&ind_switch_splits, 0));
     n += snprintf(line + n, sizeof line - n, " | encoders: compute %llu blit %llu (copy %llu fill %llu upload %llu copytex %llu download %llu clearuav %llu)",
                   atomic_exchange(&enc_compute, 0), atomic_exchange(&enc_blit, 0), atomic_exchange(&cmd_copy, 0), atomic_exchange(&cmd_fill, 0),
                   atomic_exchange(&cmd_upload, 0), atomic_exchange(&cmd_copytex, 0), atomic_exchange(&cmd_download, 0), atomic_exchange(&cmd_clearuav, 0));

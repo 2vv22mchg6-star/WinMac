@@ -66,8 +66,8 @@ if [ "${WINMAC_APPLE78:-0}" = 1 ] && [ "$WINMAC_GPU" = metal ]; then
         1007|1008)
             d WINMAC_OUTPUT 1280x720
             d WINMAC_METAL_RETINA 0
-            # On M2, fence indirect arguments after a possible GPU write.
-            if [ "$family" = 1008 ]; then d WINMAC_METAL_DIRECT_INDIRECT_COMPUTE 2; fi
+            # On M2, keep fences across barriers but batch indirect reads of the same buffer.
+            if [ "$family" = 1008 ]; then d WINMAC_METAL_DIRECT_INDIRECT_COMPUTE 4; fi
             echo "WinMac: Apple GPU family $family, M1/M2 profile enabled" >&2 ;;
         0|'') echo "WinMac: GPU family unavailable, skipping M1/M2 profile. Rebuild the Metal bridge." >&2 ;;
     esac
