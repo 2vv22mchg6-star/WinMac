@@ -50,7 +50,9 @@ use super::{Lower, Why};
 use crate::emit::bitcode::{Bin, Cast, Term, V, pred};
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Inst, Reg};
+use crate::emit::UserData;
 use crate::resource::Source;
+use crate::RootType;
 
 const INVALID: u32 = u32::MAX;
 
@@ -94,6 +96,13 @@ impl Lower<'_> {
         else {
             unreachable!()
         };
+        // Mac (`Options::ray_queries`): the instruction stands for a whole
+        // walk, taken out of the program: a host ray query.
+        if let Some(plan) = crate::emit::queries::current()
+            && let Some(q) = plan.queries.iter().find(|q| q.query.at == inst.machine.offset)
+        {
+            return self.query(inst, q, b, i);
+        }
         if *a16 {
             return Err("a BVH intersection with 16-bit directions");
         }
@@ -215,6 +224,105 @@ impl Lower<'_> {
         let r = self.end_guarded(at, &r.map(|x| (x, zero)));
         for (k, &x) in r.iter().enumerate() {
             self.write(inst, Reg::V(out + k as u8), x, guard);
+        }
+        Ok(())
+    }
+
+    /// A walk as a host ray query (`emit::queries`; `ir::sites::substitute`
+    /// says what `inst` reads and writes). D3D12's inline query: allocated
+    /// in the entry block with its constant flags, traced with the walk's
+    /// ray and instance mask from t min 0, and proceeded to its end. The
+    /// walks taken have no candidate code, so every triangle is opaque to
+    /// the query and it commits the closest by itself.
+    ///
+    /// What the code after the walk finds in its registers:
+    /// * the extent: the committed t, or the ray's t max on a miss;
+    /// * a node pointer: 1 on a hit (the code tests it against 0), the
+    ///   value on entry on a miss;
+    /// * a pass count: the value on entry plus 1 (the code takes a count
+    ///   past a cap as a hit; one pass stands for the query);
+    /// * a register nothing reads: its value on entry.
+    fn query(&mut self, inst: &Inst, q: &crate::emit::queries::Planned, b: usize, i: usize) -> Result<(), Why> {
+        use crate::emit::bitcode::Attr;
+        use crate::emit::queries::{SLOT_STRUCTURE, USER_STRUCTURE};
+        use crate::ir::sites::{Cull, Role};
+        const FORCE_OPAQUE: u32 = 0x01;
+        const CULL_BACK: u32 = 0x10;
+        const CULL_FRONT: u32 = 0x20;
+        const SKIP_PROCEDURAL: u32 = 0x200;
+        /// `COMMITTED_TRIANGLE_HIT`.
+        const TRIANGLE_HIT: u32 = 1;
+        let guard = self.guard(b, i)?;
+        let mut ray = Vec::new();
+        for v in q.query.ray {
+            let x = self.i32_of(v)?;
+            ray.push(self.as_float(x));
+        }
+        let mut entry = Vec::new();
+        for out in &q.query.results {
+            entry.push(match out.entry {
+                Some(v) => self.i32_of(v)?,
+                None => self.s.m.i32(0),
+            });
+        }
+        // The host is told which of the title's views the structure is: a
+        // user-data dword it does not fill, past the console's own.
+        let free = self.x.native.layout.iter().map(|rp| u32::from(rp.user_data) + rp.sgprs).max().unwrap_or(0);
+        let index = free + 4 + u32::from(q.k);
+        self.user_reads.insert(
+            index,
+            UserData { index, slot: q.slot, root: RootType::Other(USER_STRUCTURE + u32::from(q.k)), dword: q.dword },
+        );
+        self.s.user_data = self.s.user_data.max(index + 1);
+        let structure = self.s.structure_handle(SLOT_STRUCTURE + q.k);
+        let flags = FORCE_OPAQUE
+            | SKIP_PROCEDURAL
+            | match q.query.cull {
+                Cull::None => 0,
+                Cull::Back => CULL_BACK,
+                Cull::Front => CULL_FRONT,
+            };
+        let flags = self.s.m.i32(flags);
+        let (i32t, f32t, i1t, void) = (self.s.t.i32, self.s.t.f32, self.s.t.i1, self.s.t.void);
+        let top = self.s.entry;
+        let rq = self.s.op(top, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+        let at = self.begin_guarded(guard);
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let mask = self.s.m.i32(u32::from(q.query.mask));
+        let t_min = self.s.m.f32(0);
+        self.s.op(
+            c,
+            "rayQuery_TraceRayInline",
+            Attr::NoUnwind,
+            void,
+            179,
+            &[rq, structure, zero, mask, ray[1], ray[2], ray[3], t_min, ray[4], ray[5], ray[6], ray[0]],
+        );
+        let (step, done) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::Br(step));
+        let more = self.s.op(step, "rayQuery_Proceed.i1", Attr::NoUnwind, i1t, 180, &[rq]);
+        self.s.m.terminate(step, Term::CondBr(more, step, done));
+        self.cur = done;
+        let status = self.s.op(done, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
+        let committed = self.s.m.i32(TRIANGLE_HIT);
+        let hit = self.s.m.cmp(done, pred::EQ, status, committed);
+        let t = self.s.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
+        let t = self.as_int(t);
+        let one = self.s.m.i32(1);
+        let mut values = Vec::new();
+        for (out, &entry) in q.query.results.iter().zip(&entry) {
+            let x = match out.role {
+                Role::Extent => self.s.m.select(done, hit, t, entry),
+                Role::Pointer => self.s.m.select(done, hit, one, entry),
+                Role::Count => self.s.m.bin(done, Bin::Add, entry, one),
+                _ => entry,
+            };
+            values.push((x, entry));
+        }
+        let values = self.end_guarded(at, &values);
+        for (out, x) in q.query.results.iter().zip(values) {
+            self.write(inst, out.reg, x, guard);
         }
         Ok(())
     }

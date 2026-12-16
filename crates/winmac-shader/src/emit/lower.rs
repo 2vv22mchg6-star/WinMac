@@ -1921,7 +1921,8 @@ impl<'a> Lower<'a> {
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
-        let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
+        // With the host structures a query traces (`lower::bvh`), root SRVs to the host.
+        let root_srvs = self.s.root_srvs.iter().chain(&self.s.structures).map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let root_srv_bytes = self
             .root_srv_reads
@@ -5034,6 +5035,18 @@ impl<'a> Lower<'a> {
             unreachable!()
         };
         let name = inst.name();
+        // Mac (`Options::ray_queries`): the root pointer of a structure a
+        // query traces. No console structure is in memory, and a root not
+        // above 0 skips the walk: 1, and an empty host structure is the
+        // query's own miss.
+        if let Some(plan) = super::queries::current()
+            && plan.roots.contains(&inst.machine.offset)
+            && let Some(Operand::Scalar { code, .. }) = data
+        {
+            let one = self.s.m.i32(1);
+            self.write(inst, Reg::S(*code), one, None);
+            return Ok(());
+        }
         if let Some(a) = self.scalar.get(&site).copied().filter(|a| a.param == CODE) {
             return self.code_smem(inst, a);
         }

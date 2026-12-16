@@ -702,11 +702,10 @@ pub struct Out {
 /// place, for the lowering (`emit::lower::bvh`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Query {
-    /// The instruction that stands for the query in the new program: the
-    /// walk's first node test, alone in a block, reading the ray and
-    /// writing the results.
-    pub block: usize,
-    pub inst: usize,
+    /// The code offset of the instruction that stands for the query in the
+    /// new program: the walk's first node test, alone in a block, reading
+    /// the ray and writing the results.
+    pub at: usize,
     /// Extent (t max), origin xyz, direction xyz, as on entry.
     pub ray: [Value; 7],
     /// The instance mask the walk tests an instance's own against.
@@ -714,13 +713,13 @@ pub struct Query {
     pub cull: Cull,
     pub results: Vec<Out>,
     /// The scalar load whose first two dwords are the structure view's
-    /// address (the view's descriptor in a table), in the new program.
-    pub view: Option<(usize, usize)>,
-    /// The scalar load of the structure's root pointer, in the new program:
+    /// address (the view's descriptor in a table), by its code offset.
+    pub view: Option<usize>,
+    /// The scalar load of the structure's root pointer, by its code offset:
     /// with no console structure in memory it reads nothing, and a root not
     /// above 0 skips the walk, so the lowering makes it 1 (an empty host
     /// structure is a miss of the query itself).
-    pub root: Option<(usize, usize)>,
+    pub root: Option<usize>,
 }
 
 /// `p` with the walk `site` taken out and one instruction in its place that
@@ -909,6 +908,10 @@ pub fn substitute(p: &Program, site: &Site) -> Result<(Program, Query), &'static
         }
     }
     carrier.reads = reads;
+    // With no descriptor: the mark of a query (`resource`'s BVH descriptor).
+    if let Fields::Image { rsrc, .. } = &mut carrier.fields {
+        *rsrc = Operand::Scalar { code: crate::gfx10::NULL, dwords: 4 };
+    }
     carrier.writes = results.iter().map(|o| (o.reg, o.value)).collect();
     let q = &mut blocks[number[head]];
     q.preds = vec![number[pre]];
@@ -916,7 +919,7 @@ pub fn substitute(p: &Program, site: &Site) -> Result<(Program, Query), &'static
     q.insts = vec![carrier];
     q.exit = super::Exit::Jump(number[kept]);
     // The loads before the walk it depends on.
-    let before = |v: Value, load: &str| -> Option<(usize, usize)> {
+    let before = |v: Value, load: &str| -> Option<usize> {
         // Back through copies and shifts into place to a scalar load.
         let mut x = v;
         for _ in 0..32 {
@@ -931,7 +934,7 @@ pub fn substitute(p: &Program, site: &Site) -> Result<(Program, Query), &'static
             };
             let inst = &p.blocks[b].insts[i];
             if inst.name().starts_with(load) {
-                return (!body.contains(&b) && number[b] != usize::MAX).then(|| (number[b], i));
+                return (!body.contains(&b) && number[b] != usize::MAX).then_some(inst.machine.offset);
             }
             if !matches!(inst.name(), "s_mov_b32" | "v_mov_b32" | "s_lshr_b64" | "v_readfirstlane_b32") {
                 return None;
@@ -984,6 +987,6 @@ pub fn substitute(p: &Program, site: &Site) -> Result<(Program, Query), &'static
         _ => return Err("a walk with more than one cull"),
     };
     let program = Program { wave64: p.wave64, blocks, inputs: p.inputs.clone(), thread_counts: p.thread_counts };
-    let query = Query { block: number[head], inst: 0, ray, mask, cull, results, view, root };
+    let query = Query { at: first.offset, ray, mask, cull, results, view, root };
     Ok((program, query))
 }

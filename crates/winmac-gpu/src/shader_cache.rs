@@ -469,6 +469,16 @@ pub(crate) fn translation_build(options: winmac_shader::emit::Options) -> &'stat
     } else {
         key
     };
+    // And a program's walks as host ray queries (`WINMAC_RAY_QUERIES=1`);
+    // off, nothing.
+    let key = if options.ray_queries {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"ray queries 1");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And the BVH node test by node kind (`WINMAC_BVH_BRANCH=1|2`); off,
     // nothing.
     let key = if options.bvh_branch != 0 {
@@ -725,6 +735,7 @@ pub(crate) fn runtime_options() -> winmac_shader::emit::Options {
         typed_gap: crate::mac_switches::typed_gap(),
         quad_swap: crate::mac_switches::quad_swap(),
         bvh_miss: crate::mac_switches::bvh_miss(),
+        ray_queries: crate::mac_switches::ray_queries(),
         bvh_branch: crate::mac_switches::bvh_branch(),
         lds_rounds: crate::mac_switches::lds_rounds(),
         descriptor_as_data: descriptor_as_data(),
@@ -811,8 +822,20 @@ pub(crate) fn host_shader_with(
     // they change is translated without them, under a key of its own (below).
     let strips = crate::postfx::strips(container);
     let translate = |c: &[u8]| {
-        winmac_shader::emit::with_postfx_strips(strips, || winmac_shader::emit::translate_with(c, options))
-            .map_err(|e| e.to_string())
+        let made = winmac_shader::emit::with_postfx_strips(strips, || winmac_shader::emit::translate_with(c, options));
+        // `WINMAC_RAY_QUERIES=1`: which programs trace by their own translation, and why another does not.
+        if options.ray_queries {
+            let hash = blake3::hash(c).to_hex()[..16].to_owned();
+            let slots = winmac_shader::emit::queries::SLOT_STRUCTURE..winmac_shader::emit::queries::SLOT_STRUCTURE + winmac_shader::emit::queries::STRUCTURES;
+            match (&made, winmac_shader::emit::queries::last_why()) {
+                (Ok(h), _) if h.root_srvs.iter().any(|s| slots.contains(s)) => {
+                    tracing::info!(hash = %hash, "ray queries: the program's walks are translated as host ray queries")
+                }
+                (_, Some(why)) => tracing::info!(hash = %hash, why = %why, "ray queries: not used for this program"),
+                _ => {}
+            }
+        }
+        made.map_err(|e| e.to_string())
     };
     // Diagnostic (`WINMAC_HALVES_REPORT=<16-digit hashes>`, comma list, or `all`): these
     // programs are translated again, past the cache, and the log says how their wave64 halves

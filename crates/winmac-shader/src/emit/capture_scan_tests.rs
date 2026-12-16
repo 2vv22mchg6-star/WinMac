@@ -694,6 +694,10 @@ fn compare_dump() {
                     if std::env::var("COMPARE_NO_MARKS").is_ok_and(|v| v == "1") {
                         run.view_marks = false;
                     }
+                    // COMPARE_RAY_QUERIES=1: walks as host ray queries (`emit::queries`).
+                    if std::env::var("COMPARE_RAY_QUERIES").is_ok_and(|v| v == "1") {
+                        run.ray_queries = true;
+                    }
                     let made = catch_unwind(AssertUnwindSafe(|| crate::emit::translate_with(&bytes, run)));
                     let (stage, w64, vgprs, insts) = native
                         .map(|(s, w, v, i)| (s, w.to_string(), v.to_string(), i.map_or("-".into(), |i| i.to_string())))
@@ -701,7 +705,10 @@ fn compare_dump() {
                     let what = match made {
                         Ok(Ok(h)) => {
                             std::fs::write(out.join(format!("{hash}.dxil")), &h.dxil).unwrap();
-                            h.dxil.len().to_string()
+                            match crate::emit::queries::last_why() {
+                                Some(why) => format!("{} (no queries: {why})", h.dxil.len()),
+                                None => h.dxil.len().to_string(),
+                            }
                         }
                         Ok(Err(e)) => format!("refused: {e}").replace(['\t', '\n'], " "),
                         Err(_) => "panicked".into(),
