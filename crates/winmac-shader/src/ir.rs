@@ -334,6 +334,7 @@ pub fn build_bounded(
     })
 }
 
+pub mod sites;
 pub(crate) mod walk;
 
 /// Placeholder before renaming.

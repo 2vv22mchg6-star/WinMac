@@ -848,3 +848,109 @@ fn marks_census() {
     }
     println!("programs {}", lines.len());
 }
+
+/// The console code of the programs in `COMPARE_LIST`, one instruction a line with its
+/// block (`COMPARE_OUT/<hash>.lst`): what a walk's recognition is read against. Game
+/// data: `COMPARE_OUT` is never in the repository. Usage as [`compare_dump`], with
+/// `capture_scan::listings`.
+#[test]
+#[ignore]
+fn listings() {
+    let Ok(dir) = std::env::var("CAPTURE_SCAN_DIR") else {
+        return;
+    };
+    let out = std::path::PathBuf::from(std::env::var("COMPARE_OUT").unwrap());
+    std::fs::create_dir_all(&out).unwrap();
+    let list = std::fs::read_to_string(std::env::var("COMPARE_LIST").unwrap()).unwrap();
+    for hash in list.lines().map(|l| l.split_whitespace().next().unwrap_or("")).filter(|h| h.len() == 16) {
+        let Ok(bytes) = std::fs::read(std::path::Path::new(&dir).join(format!("{hash}.cdxil"))) else {
+            continue;
+        };
+        let text = catch_unwind(AssertUnwindSafe(|| {
+            let c = crate::dxbc::Container::parse(&bytes).ok()?;
+            let dxil = c.part(crate::FourCC::DXIL).or(c.part(crate::FourCC::ACCC))?;
+            let n = crate::native_programs(dxil.data).ok()?.into_iter().find(|p| matches!(p.stage, HwStage::Cs))?;
+            let (p, _) = crate::range::build(&n.patched_code(), n.wave64, n.vgprs).ok()?;
+            let mut text = format!("; {hash} wave64={} vgprs={} blocks={}\n", n.wave64, n.vgprs, p.blocks.len());
+            for (b, block) in p.blocks.iter().enumerate() {
+                text.push_str(&format!("block {b}:\n"));
+                for inst in &block.insts {
+                    text.push_str(&format!("  {:#06x}: {}\n", inst.machine.offset, inst.machine.text(n.wave64)));
+                }
+            }
+            Some(text)
+        }));
+        if let Ok(Some(text)) = text {
+            std::fs::write(out.join(format!("{hash}.lst")), text).unwrap();
+        }
+    }
+}
+
+/// The walks [`crate::ir::sites::sites`] finds in the programs in `COMPARE_LIST`: one line a
+/// site to `COMPARE_OUT/sites.tsv` (hash, entry and exit offsets, node tests, the ray's
+/// words, the result registers). Usage as [`compare_dump`], with `capture_scan::walk_sites`.
+#[test]
+#[ignore]
+fn walk_sites() {
+    use crate::ir::sites::{Word, sites};
+    let Ok(dir) = std::env::var("CAPTURE_SCAN_DIR") else {
+        return;
+    };
+    let out = std::path::PathBuf::from(std::env::var("COMPARE_OUT").unwrap());
+    std::fs::create_dir_all(&out).unwrap();
+    let list = std::fs::read_to_string(std::env::var("COMPARE_LIST").unwrap()).unwrap();
+    let mut f = std::fs::File::create(out.join("sites.tsv")).unwrap();
+    let (mut programs, mut found, mut known, mut explained) = (0, 0, 0, 0);
+    let mut roles = BTreeMap::<String, usize>::new();
+    for hash in list.lines().map(|l| l.split_whitespace().next().unwrap_or("")).filter(|h| h.len() == 16) {
+        let Ok(bytes) = std::fs::read(std::path::Path::new(&dir).join(format!("{hash}.cdxil"))) else {
+            continue;
+        };
+        let p = catch_unwind(AssertUnwindSafe(|| {
+            let c = crate::dxbc::Container::parse(&bytes).ok()?;
+            let dxil = c.part(crate::FourCC::DXIL).or(c.part(crate::FourCC::ACCC))?;
+            let n = crate::native_programs(dxil.data).ok()?.into_iter().find(|p| matches!(p.stage, HwStage::Cs))?;
+            crate::range::build(&n.patched_code(), n.wave64, n.vgprs).ok().map(|(p, _)| p)
+        }));
+        let Ok(Some(p)) = p else {
+            writeln!(f, "{hash}\tnot built").unwrap();
+            continue;
+        };
+        programs += 1;
+        let all = sites(&p);
+        writeln!(f, "{hash}\tsites={} wave64={}", all.len(), p.wave64).unwrap();
+        for s in &all {
+            found += 1;
+            known += usize::from(s.ray_known());
+            let ray = s.ray.map_or("-".to_string(), |r| {
+                r.iter()
+                    .map(|w| match w {
+                        Word::Before(_) => 'b',
+                        Word::Carried { .. } => 'c',
+                        Word::Inside => 'i',
+                    })
+                    .collect()
+            });
+            let exits: Vec<String> = s.exits.iter().map(|&b| format!("{:#x}", p.blocks[b].offset)).collect();
+            let tests: Vec<String> =
+                s.tests.iter().map(|t| format!("{:#x}{}", t.offset, if t.wide { "w" } else { "" })).collect();
+            let results: Vec<String> = s.results.iter().map(|(r, role)| format!("{r:?}:{role:?}")).collect();
+            explained += usize::from(s.results_known());
+            for (_, role) in &s.results {
+                *roles.entry(format!("{role:?}")).or_default() += 1usize;
+            }
+            writeln!(
+                f,
+                "{hash}\tentry={:#x}\tblocks={}\texits={}\ttests={}\tray={ray}\tresults={}",
+                p.blocks[s.entry].offset,
+                s.blocks.len(),
+                exits.join(","),
+                tests.join(","),
+                results.join(",")
+            )
+            .unwrap();
+        }
+    }
+    println!("programs {programs}, sites {found}, of them with a known ray {known}, with every result explained {explained}");
+    println!("results by role: {roles:?}");
+}
