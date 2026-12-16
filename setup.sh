@@ -10,6 +10,7 @@
 set -eu
 ROOT="${0:A:h}"
 cd "$ROOT"
+[[ -f $ROOT/tools/macos/host-banner.sh ]] && sh "$ROOT/tools/macos/host-banner.sh" "$ROOT" >&2 || true
 say() { print -P "%F{cyan}==>%f $*"; }
 die() { print -P "%F{red}error:%f $*" >&2; exit 1; }
 
