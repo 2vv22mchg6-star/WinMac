@@ -255,7 +255,15 @@ mod title {
                 }
                 // Run the title's own update exactly once. The stub resumes after
                 // its normal output block. The title still computes the speed cap.
-                (self.flag)(controls, 0x20, 1);
+                // The title's setter also updates derived flags. Borrow only
+                // this bit, for this call, without assuming a later frame or
+                // clearing a request that was already present.
+                const LIMIT: u32 = 0x20;
+                let flags = (controls + 0x204) as *const u32;
+                let owned = *flags & LIMIT == 0;
+                if owned {
+                    (self.flag)(controls, LIMIT, 1);
+                }
                 (self.update)(controls);
                 let target = *((controls + 0xac) as *const f32);
                 if *((controls + 0x44) as *const u8) == 1 {
@@ -265,6 +273,9 @@ mod title {
                         && ((self.driver)(car, 0) == 0 || (self.vehicle)(id, 0) != 0);
                     *frame.gas = gas(frame.accelerate, request, bounded);
                     *frame.out = *frame.brake;
+                }
+                if owned && *flags & LIMIT != 0 {
+                    (self.flag)(controls, LIMIT, 0);
                 }
                 (mode, target)
             }
@@ -306,13 +317,21 @@ mod title {
         extern "system" fn flag(c: usize, mask: u32, enable: u8) {
             // SAFETY: the fixture reserves two counters at the start of controls.
             unsafe {
-                *(c as *mut u32) += mask * u32::from(enable);
+                *(c as *mut u32) += 1;
+                let flags = (c + 0x204) as *mut u32;
+                if enable != 0 {
+                    *flags |= mask;
+                } else {
+                    *flags &= !mask;
+                }
             }
         }
         extern "system" fn update(c: usize) {
             // SAFETY: all of these fields are inside the aligned controls fixture.
             unsafe {
                 *((c + 4) as *mut u32) += 1;
+                *((c + 16) as *mut u32) = *((c + 0x204) as *const u32);
+                *((c + 0x204) as *mut u32) |= 0x80; // unrelated change by the title
                 *((c + 0x44) as *mut u8) = 1;
                 // Feed the next target and simulated pedal output separately.
                 *((c + 0xac) as *mut f32) = *((c + 8) as *const f32);
@@ -368,7 +387,9 @@ mod title {
             *((c + 8) as *mut f32) = 20.2;
             *((c + 12) as *mut f32) = 0.33;
             assert_eq!(run(42, r2), (Gate::Held, 20.2));
-            assert_eq!(*(c as *const u32), 0x20);
+            assert_eq!(*(c as *const u32), 2); // raised and released in the same frame
+            assert_eq!(*((c + 16) as *const u32), 0x20);
+            assert_eq!(*((c + 0x204) as *const u32), 0x80);
             assert_eq!(*((c + 4) as *const u32), 1);
             assert_eq!((throttle, brake, out), (0.33, 0.12, 0.12));
 
@@ -400,7 +421,13 @@ mod title {
                 assert_eq!(run(42, r2), (Gate::Held, target));
                 assert_eq!(throttle, demand.min(0.7));
                 assert_eq!(*((c + 4) as *const u32), i as u32 + 2);
+                assert_eq!(*((c + 0x204) as *const u32), 0x80);
             }
+            let calls = *(c as *const u32);
+            *((c + 0x204) as *mut u32) = 0xa0;
+            assert_eq!(run(42, r2).0, Gate::Held);
+            assert_eq!(*(c as *const u32), calls);
+            assert_eq!(*((c + 0x204) as *const u32), 0xa0);
         }
     }
 }
