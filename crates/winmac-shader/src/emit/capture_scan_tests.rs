@@ -910,6 +910,8 @@ fn walk_sites() {
     let (mut programs, mut found, mut known, mut explained) = (0, 0, 0, 0);
     let mut roles = BTreeMap::<String, usize>::new();
     let mut taken = BTreeMap::<String, usize>::new();
+    let (mut whole, mut whole_sites) = (0usize, 0usize);
+    let mut not_whole = BTreeMap::<String, usize>::new();
     for hash in list.lines().map(|l| l.split_whitespace().next().unwrap_or("")).filter(|h| h.len() == 16) {
         let Ok(bytes) = std::fs::read(std::path::Path::new(&dir).join(format!("{hash}.cdxil"))) else {
             continue;
@@ -927,6 +929,20 @@ fn walk_sites() {
         programs += 1;
         let all = sites(&p);
         writeln!(f, "{hash}\tsites={} wave64={}", all.len(), p.wave64).unwrap();
+        // The program with every walk taken (`emit::queries::take_all`).
+        match crate::emit::queries::take_all(&p) {
+            Some((_, q)) => {
+                whole += 1;
+                whole_sites += q.len();
+                writeln!(f, "{hash}\tall {} walks taken", q.len()).unwrap();
+            }
+            None => {
+                let why = crate::emit::queries::last_why().unwrap_or_default();
+                writeln!(f, "{hash}\tnot all taken: {why}").unwrap();
+                let why = why.split(": ").last().unwrap_or("").to_string();
+                *not_whole.entry(why).or_default() += 1usize;
+            }
+        }
         // Each walk as a query, alone: whether it is taken, and whether the
         // program without it still structures.
         for s in &all {
@@ -982,6 +998,10 @@ fn walk_sites() {
     println!("programs {programs}, sites {found}, of them with a known ray {known}, with every result explained {explained}");
     println!("results by role: {roles:?}");
     for (what, n) in &taken {
+        println!("{n:5} {what}");
+    }
+    println!("programs with every walk taken: {whole} ({whole_sites} walks); the others by their first reason:");
+    for (what, n) in &not_whole {
         println!("{n:5} {what}");
     }
 }

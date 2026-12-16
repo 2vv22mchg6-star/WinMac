@@ -64,6 +64,54 @@ pub(crate) fn current() -> Option<Rc<Plan>> {
     PLAN.with(|p| p.borrow().clone())
 }
 
+/// `p` with every walk taken out ([`substitute`]) and the queries left in
+/// their places; `None` (and why, [`last_why`]) where a walk is not one
+/// `substitute` takes, or `p` has none.
+///
+/// The last walk in code order is taken first, then the sites are found
+/// again. A walk leaves its scratch registers as they were at its end, and
+/// the next walk's loop joins them at its head before it writes them: to
+/// the reading of the first walk alone they are results something uses.
+/// With the later walk gone, nothing does.
+pub(crate) fn take_all(p: &crate::ir::Program) -> Option<(crate::ir::Program, Vec<Query>)> {
+    let mut p = p.clone();
+    let mut queries = Vec::new();
+    loop {
+        let all = sites(&p);
+        if all.is_empty() {
+            break;
+        }
+        let mut taken = None;
+        let mut why = None;
+        for site in all.iter().rev() {
+            match substitute(&p, site) {
+                Ok(t) => {
+                    taken = Some(t);
+                    break;
+                }
+                Err(e) => {
+                    why.get_or_insert_with(|| {
+                        let other: Vec<String> = site
+                            .results
+                            .iter()
+                            .filter(|r| r.1 == crate::ir::sites::Role::Other)
+                            .map(|r| format!("{:?}", r.0))
+                            .collect();
+                        format!("a walk at {:#x} is not taken ({}): {e}", p.blocks[site.entry].offset, other.join(" "))
+                    });
+                }
+            }
+        }
+        let Some((next, query)) = taken else {
+            note(why.unwrap_or_default());
+            return None;
+        };
+        p = next;
+        queries.push(query);
+    }
+    (!queries.is_empty()).then_some((p, queries))
+}
+
 /// `input`'s program with its walks as host ray queries, if every walk is
 /// one [`substitute`] takes and each traces a structure view of a table.
 pub(super) fn form(input: &EmitInput<'_>, options: Options) -> Option<HostShader> {
@@ -72,23 +120,9 @@ pub(super) fn form(input: &EmitInput<'_>, options: Options) -> Option<HostShader
         return None;
     }
     WHY.with(|w| *w.borrow_mut() = None);
-    let mut p = input.p.clone();
-    let mut queries = Vec::new();
-    loop {
-        let all = sites(&p);
-        let Some(first) = all.first() else { break };
-        // The sites are found again after each is taken: taking one
-        // renumbers the blocks.
-        let (next, query) = match substitute(&p, first) {
-            Ok(taken) => taken,
-            Err(why) => {
-                note(format!("a walk at {:#x} is not taken: {why}", p.blocks[first.entry].offset));
-                return None;
-            }
-        };
-        p = next;
-        queries.push(query);
-    }
+    let Some((p, queries)) = take_all(input.p) else {
+        return None;
+    };
     if queries.is_empty() {
         return None;
     }

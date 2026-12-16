@@ -106,6 +106,12 @@ pub enum Role {
     Count,
     /// EXEC, which a walk leaves as it found it or narrows.
     Exec,
+    /// Read after the walk only as the old value of a register an
+    /// instruction there writes: what the lanes outside that instruction's
+    /// EXEC keep. The walk leaves its scratch there, the same on the console
+    /// in whichever lanes did not run that code, and nothing is computed
+    /// from it for a lane that did; any value stands for it.
+    Kept,
     /// Anything else: not yet read.
     Other,
 }
@@ -405,6 +411,9 @@ struct Flow {
     /// value it passes into.
     passes: HashMap<(usize, usize), Vec<(Value, Value)>>,
     live: BTreeSet<Value>,
+    /// Of them, the values an instruction reads as an operand, itself or
+    /// through joins: not those only kept as a register's old value.
+    direct: BTreeSet<Value>,
 }
 
 impl Flow {
@@ -448,6 +457,15 @@ impl Flow {
                 }
             }
         }
+        let mut direct = live.clone();
+        let mut work: Vec<Value> = direct.iter().copied().collect();
+        while let Some(v) = work.pop() {
+            for &from in feeds.get(&v).map_or(&[][..], |f| f) {
+                if direct.insert(from) {
+                    work.push(from);
+                }
+            }
+        }
         for pass in passes.values() {
             for &(from, into) in pass {
                 feeds.entry(into).or_default().push(from);
@@ -461,7 +479,7 @@ impl Flow {
                 }
             }
         }
-        Flow { made, operands, passes, live }
+        Flow { made, operands, passes, live, direct }
     }
 
     fn block_of(&self, v: Value) -> Option<usize> {
@@ -488,6 +506,8 @@ fn results(
     // The loop's values something outside it uses: read as an operand there,
     // or passed into a value that is used.
     let mut out: BTreeSet<Value> = BTreeSet::new();
+    // Of them, those read as an operand outside (through joins).
+    let mut read: BTreeSet<Value> = BTreeSet::new();
     let inside = |v: Value| flow.block_of(v).is_some_and(|b| body.contains(&b));
     for (b, block) in p.blocks.iter().enumerate() {
         if body.contains(&b) {
@@ -497,9 +517,13 @@ fn results(
             if flow.live.contains(&phi.value) {
                 out.extend(phi.args.iter().copied().filter(|&v| inside(v)));
             }
+            if flow.direct.contains(&phi.value) {
+                read.extend(phi.args.iter().copied().filter(|&v| inside(v)));
+            }
         }
         for i in 0..block.insts.len() {
             out.extend(flow.operands[&(b, i)].iter().copied().filter(|&v| inside(v)));
+            read.extend(flow.operands[&(b, i)].iter().copied().filter(|&v| inside(v)));
             out.extend(flow.passes[&(b, i)].iter().filter(|(v, into)| inside(*v) && flow.live.contains(into)).map(|p| p.0));
         }
     }
@@ -600,11 +624,13 @@ fn results(
             roles.insert(Role::Other);
         }
     }
+    let read_regs: BTreeSet<Reg> = read.iter().map(|&v| reg_of(v)).collect();
     by_reg
         .into_iter()
         .map(|(reg, roles)| {
             let mut roles: Vec<Role> = roles.into_iter().collect();
-            (reg, if roles.len() == 1 { roles.remove(0) } else { Role::Other })
+            let role = if roles.len() == 1 { roles.remove(0) } else { Role::Other };
+            (reg, if role == Role::Other && !read_regs.contains(&reg) { Role::Kept } else { role })
         })
         .collect()
 }
@@ -757,14 +783,21 @@ pub fn substitute(p: &Program, site: &Site) -> Result<(Program, Query), &'static
             && block.preds.iter().all(|q| body.contains(q))
             && matches!(block.exit, super::Exit::Jump(_))
     };
-    let kept = *site.exits.first().ok_or("a walk with no way out")?;
-    if site.exits.len() > 1 {
-        let to = p.blocks[kept].exit;
-        if !site.exits.iter().all(|&x| only_jumps(x) && p.blocks[x].exit == to && p.blocks[x].phis.is_empty()) {
-            return Err("a walk with ways out to more than one place");
-        }
+    // Each way out is the place itself or a block that only jumps there.
+    let place = |x: usize| match p.blocks[x].exit {
+        super::Exit::Jump(to) if only_jumps(x) && p.blocks[x].phis.is_empty() => to,
+        _ => x,
+    };
+    let first = *site.exits.first().ok_or("a walk with no way out")?;
+    let to = place(first);
+    if !site.exits.iter().all(|&x| place(x) == to) {
+        return Err("a walk with ways out to more than one place");
     }
-    let dropped: BTreeSet<usize> = site.exits[1..].iter().copied().collect();
+    // The query's block jumps to the place where the walk reaches it
+    // directly, else to the first of the blocks that jump there; the other
+    // such blocks go.
+    let kept = if site.exits.contains(&to) { to } else { first };
+    let dropped: BTreeSet<usize> = site.exits.iter().copied().filter(|&x| x != kept).collect();
     // EXEC as the walk finds it.
     let lanes = 1 + u8::from(p.wave64);
     let mut exec = Vec::new();
@@ -805,7 +838,7 @@ pub fn substitute(p: &Program, site: &Site) -> Result<(Program, Query), &'static
             None => Role::Other,
         };
         let entry = entry_of(reg);
-        if entry.is_none() && matches!(role, Role::Extent | Role::Pointer | Role::Count) {
+        if entry.is_none() && matches!(role, Role::Extent | Role::Pointer | Role::Count | Role::Kept) {
             why = Some("a walk's result with no value on entry");
         }
         let value = Value(next);
@@ -936,10 +969,21 @@ pub fn substitute(p: &Program, site: &Site) -> Result<(Program, Query), &'static
             if inst.name().starts_with(load) {
                 return (!body.contains(&b) && number[b] != usize::MAX).then_some(inst.machine.offset);
             }
-            if !matches!(inst.name(), "s_mov_b32" | "v_mov_b32" | "s_lshr_b64" | "v_readfirstlane_b32") {
+            if !matches!(inst.name(), "s_mov_b32" | "v_mov_b32" | "s_lshr_b64" | "v_readfirstlane_b32" | "v_readlane_b32") {
                 return None;
             }
-            x = inst.reads.iter().find(|(r, _)| !matches!(r, Reg::S(super::EXEC) | Reg::S(127) | Reg::Scc) && inst.write(*r).is_none())?.1;
+            // A lane read of a register every lane of which is the value
+            // (a scalar moved into it): the register, not the lane's number.
+            let lane_read = inst.name().starts_with("v_read");
+            x = inst
+                .reads
+                .iter()
+                .find(|(r, _)| {
+                    !matches!(r, Reg::S(super::EXEC) | Reg::S(127) | Reg::Scc)
+                        && inst.write(*r).is_none()
+                        && (!lane_read || matches!(r, Reg::V(_)))
+                })?
+                .1;
         }
         None
     };
@@ -949,35 +993,24 @@ pub fn substitute(p: &Program, site: &Site) -> Result<(Program, Query), &'static
     };
     let view = test.read(Reg::S(*code)).and_then(|v| before(v, "s_load_dwordx"));
     let root = test.read(Reg::V(regs[0])).and_then(|v| before(v, "s_load_dword"));
-    // The instance mask: an instance's own is tested against a literal with
-    // the mask in its top byte.
-    let mut masks = BTreeSet::new();
+    // The cull's multiplier of the triangle's facing: 1 leaves out back
+    // faces, -1 front faces.
     let mut culls = BTreeSet::new();
     for &b in &body {
         for inst in &p.blocks[b].insts {
-            let literals = |src: &[Operand]| -> Vec<u32> {
-                src.iter().filter_map(|o| if let Operand::Literal(l) = o { Some(*l) } else { None }).collect()
-            };
-            match (&inst.fields, inst.name()) {
-                (Fields::Sop { src, .. }, "s_and_b32") => masks.extend(literals(src)),
-                (Fields::Valu(v), "v_and_b32") => masks.extend(literals(&v.src)),
-                // The cull's multiplier of the triangle's facing: 1 leaves
-                // out back faces, -1 front faces.
-                (Fields::Valu(v), "v_mul_i32_i24") => {
-                    culls.extend(v.src.iter().filter_map(|o| match o {
-                        Operand::Const(129) => Some(Cull::Back as u8),
-                        Operand::Const(193) => Some(Cull::Front as u8),
-                        _ => None,
-                    }));
-                }
-                _ => {}
+            if let (Fields::Valu(v), "v_mul_i32_i24") = (&inst.fields, inst.name()) {
+                culls.extend(v.src.iter().filter_map(|o| match o {
+                    Operand::Const(129) => Some(Cull::Back as u8),
+                    Operand::Const(193) => Some(Cull::Front as u8),
+                    _ => None,
+                }));
             }
         }
     }
-    let masks: Vec<u32> = masks.into_iter().filter(|l| l & 0x00FF_FFFF == 0 && *l != 0).collect();
+    let masks = instance_masks(p, &flow, &body);
     let mask = match masks[..] {
-        [] => 0xFF,
-        [one] => (one >> 24) as u8,
+        [one] => one,
+        [] => return Err("a walk whose instance mask is not read"),
         _ => return Err("a walk with more than one instance mask"),
     };
     let cull = match culls.into_iter().collect::<Vec<u8>>()[..] {
@@ -989,4 +1022,134 @@ pub fn substitute(p: &Program, site: &Site) -> Result<(Program, Query), &'static
     let program = Program { wave64: p.wave64, blocks, inputs: p.inputs.clone(), thread_counts: p.thread_counts };
     let query = Query { at: first.offset, ray, mask, cull, results, view, root };
     Ok((program, query))
+}
+
+/// An inline constant or literal operand's value.
+fn constant(o: &Operand) -> Option<u32> {
+    match *o {
+        Operand::Const(c @ 128..=192) => Some(u32::from(c) - 128),
+        Operand::Const(c @ 193..=208) => Some((192i32 - i32::from(c)) as u32),
+        Operand::Literal(l) => Some(l),
+        _ => None,
+    }
+}
+
+/// The instance masks the loop `body` tests: each a query's
+/// `InstanceInclusionMask`, in order.
+///
+/// A walk skips an instance whose own mask, the top byte of the first dword
+/// of its node (which the walk loads with the node's next three, a scalar
+/// load of four dwords inside the loop), has no bit of the ray's. The
+/// compiler writes the test by the mask's shape, and its result picks EXEC
+/// or nothing (`s_cselect_b32 s, exec_lo, 0`):
+///
+/// * `x & (mask << 24) != 0`;
+/// * one bit: `(x >> k) & 1 == 1`;
+/// * the top bits: `x >> k != 0`, or a field of them (`s_bfe_u32`) `!= 0`;
+/// * bit 7 alone: `x < 0`;
+/// * the top bits: `x > 2^n - 1`, the constant in a register.
+///
+/// Read back from each such choice of EXEC through the compare to a dword 0
+/// of a load of four inside the loop, as which bits of `x` decide it; a
+/// choice whose compare is of anything else is not a mask test.
+fn instance_masks(p: &Program, flow: &Flow, body: &BTreeSet<usize>) -> Vec<u8> {
+    let inst_of = |v: Value| match flow.made.get(&v) {
+        Some(&Made::Inst(b, i)) if body.contains(&b) => Some(&p.blocks[b].insts[i]),
+        _ => None,
+    };
+    let mut found = BTreeSet::new();
+    for &b in body {
+        for pick in &p.blocks[b].insts {
+            if pick.name() != "s_cselect_b32" {
+                continue;
+            }
+            let Fields::Sop { src, .. } = &pick.fields else { continue };
+            let picks_exec = matches!(src.first(), Some(Operand::Scalar { code, .. }) if *code == super::EXEC)
+                && src.get(1).and_then(constant) == Some(0);
+            if !picks_exec {
+                continue;
+            }
+            let Some(cmp) = pick.read(Reg::Scc).and_then(inst_of) else { continue };
+            let Fields::Sop { src, .. } = &cmp.fields else { continue };
+            // An operand's constant: inline, or a register a constant was
+            // moved into.
+            let fixed = |o: &Operand| {
+                constant(o).or_else(|| {
+                    let Operand::Scalar { code, .. } = o else { return None };
+                    let made = inst_of(cmp.read(Reg::S(*code))?).or_else(|| match flow.made.get(&cmp.read(Reg::S(*code))?) {
+                        Some(&Made::Inst(b, i)) => Some(&p.blocks[b].insts[i]),
+                        _ => None,
+                    })?;
+                    let Fields::Sop { src, .. } = &made.fields else { return None };
+                    let k = src.first().and_then(constant)?;
+                    match made.name() {
+                        "s_mov_b32" => Some(k),
+                        "s_brev_b32" => Some(k.reverse_bits()),
+                        _ => None,
+                    }
+                })
+            };
+            let (Some(first), Some(second)) = (src.first(), src.get(1)) else { continue };
+            // The dword's side and the constant's; `swapped`: constant first.
+            let (value, against, swapped) = match (fixed(first), fixed(second)) {
+                (None, Some(k)) => (first, k, false),
+                (Some(k), None) => (second, k, true),
+                _ => continue,
+            };
+            let Operand::Scalar { code, .. } = value else { continue };
+            let Some(mut x) = cmp.read(Reg::S(*code)) else { continue };
+            // The compared value as `(x >> shift) & and`, `x` going back
+            // through the instructions that made it.
+            let (mut shift, mut and) = (0u32, u32::MAX);
+            for _ in 0..8 {
+                let Some(inst) = inst_of(x) else { break };
+                let Fields::Sop { src, .. } = &inst.fields else { break };
+                let reg = src.iter().find_map(|o| if let Operand::Scalar { code, .. } = o { Some(Reg::S(*code)) } else { None });
+                let k = src.iter().find_map(constant);
+                let (Some(from), true) = (reg.and_then(|r| inst.read(r)), shift < 32) else { break };
+                match (inst.name(), k) {
+                    ("s_mov_b32", None) => {}
+                    // `x = y & k`.
+                    ("s_and_b32", Some(k)) => and &= k >> shift,
+                    // `x = y >> k`.
+                    ("s_lshr_b32", Some(k)) if k < 32 => shift += k,
+                    // `x = (y >> offset) & (2^width - 1)`.
+                    ("s_bfe_u32", Some(k)) => {
+                        let (offset, width) = (k & 31, (k >> 16) & 127);
+                        let field = if width >= 32 { u32::MAX } else { (1u32 << width) - 1 };
+                        and &= field >> shift;
+                        shift += offset;
+                    }
+                    _ => break,
+                }
+                x = from;
+            }
+            // From the first dword of a load of four inside the loop.
+            let from_node = flow.made.get(&x).is_some_and(|m| match *m {
+                Made::Inst(lb, li) => {
+                    let load = &p.blocks[lb].insts[li];
+                    body.contains(&lb) && load.name() == "s_load_dwordx4" && load.writes.first().is_some_and(|w| w.1 == x)
+                }
+                Made::Phi(..) => false,
+            });
+            if !from_node || shift >= 32 {
+                continue;
+            }
+            // The bits of the dword the compared value is made of.
+            let field = (u32::MAX >> shift & and) << shift;
+            let whole = shift == 0 && and == u32::MAX;
+            let bits = match (cmp.name(), against, swapped) {
+                ("s_cmp_lg_u32" | "s_cmp_lg_i32", 0, _) => field,
+                ("s_cmp_eq_u32" | "s_cmp_eq_i32", k, _) if k != 0 && k == and && and.count_ones() == 1 => field,
+                ("s_cmp_lt_i32", 0, false) if whole => 1 << 31,
+                // Above `2^n - 1`: one of the bits from n up.
+                ("s_cmp_lt_u32", k, true) | ("s_cmp_gt_u32", k, false) if whole && (k & k.wrapping_add(1)) == 0 => !k,
+                _ => continue,
+            };
+            if bits != 0 && bits & 0x00FF_FFFF == 0 {
+                found.insert((bits >> 24) as u8);
+            }
+        }
+    }
+    found.into_iter().collect()
 }
