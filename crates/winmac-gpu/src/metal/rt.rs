@@ -1941,6 +1941,18 @@ pub(crate) fn walk_dropped(hash: &str) {
     }
 }
 
+/// `WINMAC_RAY_QUERIES=1` (a diagnostic): the first dispatch of each program that traces a host structure,
+/// a replacement's or a translation's own (`winmac_shader::emit::queries`): which of the title's views its
+/// slot was bound for, and whether the view named a structure.
+pub(crate) fn query_bound(hash: &str, slot: u8, dword: u32, named: bool) {
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|h| h == hash) {
+        said.push(hash.to_owned());
+        tracing::info!(hash, slot, dword, named, "ray queries: a program's first dispatch that traces: its structure view is bound");
+    }
+}
+
 /// Structure views bound for a replacement's query since the start: to the top level built at
 /// the address the view names, and to the empty one (no view, or nothing built there).
 static TRACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
