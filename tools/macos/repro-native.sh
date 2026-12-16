@@ -7,6 +7,17 @@ set -u
 [ -n "${1:-}" ] || { echo "usage: $0 <the game's executable> [winmac arguments]" >&2; exit 2; }
 exe="$1"; shift
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
+# Match setup.sh for both halves of the optional bridge. The controller and
+# capture code are compiled into the same library as the upscaler adapter.
+fsr_stale() {
+    local input
+    for input in "$REPO/tools/macos/metal-bridge.sh" "$REPO/tools/macos/fsr4/build.sh" \
+                 "$REPO/tools/metal/bridge"/dualsense*.m "$REPO/tools/metal/bridge"/*.h \
+                 "$REPO/tools/metal/fg-projection/projected.h" "$REPO/tools/metal/frame-replay"/*capture.h; do
+        [[ $input -nt $1 || $input -nt $2 ]] && return 0
+    done
+    return 1
+}
 # WINMAC_FSR4=1 (or 412): FSR 4.1.2 INT8 Lite upscales in MetalFX temporal's place (tools/macos/fsr4/README.md). It
 # needs the optional bridge in target/metal-fsr4 and its runtime folder, which sh tools/macos/fsr4/install.sh makes.
 # WINMAC_FSR4_MODE picks the model (lite, lite-pixfix, full, full-exact, full-lossy,
@@ -20,15 +31,11 @@ case "${WINMAC_FSR4:-0}" in
             { [ "${BRIDGE_DIR:-}" = metal-speaker-trial ] && [ "${WINMAC_DUALSENSE_SPEAKER:-0}" = 1 ]; }
         }; then
             fsr_dll="$REPO/target/metal-fsr4/x86_64-windows/winmac_metal.dll"
-            fsr_stale=0
-            for src in "$REPO"/tools/metal/bridge/*.h "$REPO/tools/metal/fg-projection/projected.h" \
-                       "$REPO/tools/macos/metal-bridge.sh" "$REPO/tools/macos/fsr4/build.sh"; do
-                [ "$src" -nt "$fsr_dll" ] && fsr_stale=1
-            done
-            if [ -s "$fsr_dll" ] && [ "$fsr_stale" = 1 ]; then
+            fsr_so="$REPO/target/metal-fsr4/x86_64-unix/winmac_metal.so"
+            if [ -s "$fsr_dll" ] && fsr_stale "$fsr_dll" "$fsr_so"; then
                 # A bridge older than the program reads the wrong fields (docs/tuning.md, "When something is wrong").
                 echo "repro-native: the FSR 4 bridge is older than its source (sh tools/macos/fsr4/install.sh builds it again); MetalFX temporal upscales" >&2
-            elif [ -s "$REPO/target/metal-fsr4/x86_64-unix/winmac_metal.so" ] && [ -s "$fsr_dll" ]; then
+            elif [ -s "$fsr_so" ] && [ -s "$fsr_dll" ]; then
                 BRIDGE_DIR=metal-fsr4
             else
                 echo "repro-native: FSR 4 is not installed (WinMac.app: System, FSR 4 upscaler; or sh tools/macos/fsr4/install.sh); MetalFX temporal upscales" >&2

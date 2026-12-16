@@ -674,11 +674,16 @@ struct LauncherTests {
         precondition(Settings.fsrReducedGrid(root: repo))
         precondition(settings.upscalerLabel("fsr4-lite-rg", "FSR 4 Lite, reduced grid", fsrInstalled: true) == "FSR 4 Lite, reduced grid")
         // A bridge older than its source does not count.
-        let bridgeSource = scripts.appendingPathComponent("metal-bridge.sh")
-        try Data().write(to: bridgeSource)
-        try fm.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: bridgeSource.path)
-        precondition(!Settings.fsrInstalled(root: repo, runtime: runtime))
-        try fm.removeItem(at: bridgeSource)
+        for source in ["macos/metal-bridge.sh", "metal/bridge/dualsense.m", "metal/bridge/dualsense-usb.h",
+                       "metal/frame-replay/frame-capture.h", "metal/fg-projection/projected.h",
+                       "metal/bridge/test-dualsense.m"] {
+            let bridgeSource = repo.appendingPathComponent("tools/" + source)
+            try fm.createDirectory(at: bridgeSource.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: bridgeSource)
+            try fm.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: bridgeSource.path)
+            precondition(Settings.fsrInstalled(root: repo, runtime: runtime) == source.hasSuffix("test-dualsense.m"))
+            try fm.removeItem(at: bridgeSource)
+        }
         try fm.createDirectory(at: scripts.appendingPathComponent("fsr4"), withIntermediateDirectories: true)
         try """
         [ -f ./setup.sh ] || exit 1

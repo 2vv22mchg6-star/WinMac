@@ -637,16 +637,24 @@ struct Settings: Codable {
         let fm = FileManager.default
         let runtime = runtime ?? fsrRuntime(root: root)
         // A bridge older than its sources is refused by repro-native.sh, so it does not count as installed.
-        let dll = root.appendingPathComponent("target/metal-fsr4/x86_64-windows/winmac_metal.dll")
         func modified(_ url: URL) -> Date? { (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date }
-        if let built = modified(dll) {
-            for source in ["tools/macos/metal-bridge.sh", "tools/macos/fsr4/build.sh"] {
-                if let changed = modified(root.appendingPathComponent(source)), changed > built { return false }
+        guard let dll = modified(root.appendingPathComponent("target/metal-fsr4/x86_64-windows/winmac_metal.dll")),
+              let so = modified(root.appendingPathComponent("target/metal-fsr4/x86_64-unix/winmac_metal.so")),
+              fm.fileExists(atPath: runtime.appendingPathComponent("build/fsr412_native_1080").path) else { return false }
+        let built = min(dll, so)
+        for source in ["tools/macos/metal-bridge.sh", "tools/macos/fsr4/build.sh",
+                       "tools/metal/fg-projection/projected.h"] {
+            if let changed = modified(root.appendingPathComponent(source)), changed > built { return false }
+        }
+        for folder in ["bridge", "frame-replay"] {
+            let dir = root.appendingPathComponent("tools/metal/" + folder)
+            for file in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] {
+                let input = folder == "bridge" ? file.hasSuffix(".h") || (file.hasPrefix("dualsense") && file.hasSuffix(".m"))
+                                               : file.hasSuffix("capture.h")
+                if input, let changed = modified(dir.appendingPathComponent(file)), changed > built { return false }
             }
         }
-        return fm.fileExists(atPath: dll.path)
-            && fm.fileExists(atPath: root.appendingPathComponent("target/metal-fsr4/x86_64-unix/winmac_metal.so").path)
-            && fm.fileExists(atPath: runtime.appendingPathComponent("build/fsr412_native_1080").path)
+        return true
     }
 
     /// The optional FSR 4 install (System page): downloads the port's release, compiles its graphs, builds its bridge.

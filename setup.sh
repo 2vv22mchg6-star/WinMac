@@ -168,7 +168,7 @@ for bridge in target/metal target/metal-speaker-trial; do
 done
 # The optional FSR 4 bridge (tools/macos/fsr4/install.sh), where it is installed: built again with the same rule.
 fsr_bridge=target/metal-fsr4/x86_64-windows/winmac_metal.dll
-if [[ -f $fsr_bridge && ( tools/metal/fg-projection/projected.h -nt $fsr_bridge || tools/macos/metal-bridge.sh -nt $fsr_bridge || tools/macos/fsr4/build.sh -nt $fsr_bridge ) ]]; then
+if [[ -f $fsr_bridge ]] && bridge_needs_build target/metal-fsr4 tools/macos/fsr4/build.sh; then
   say "building the FSR 4 Metal bridge"
   sh tools/macos/fsr4/install.sh || echo "the FSR 4 bridge failed to build; MetalFX temporal upscales until sh tools/macos/fsr4/install.sh succeeds" >&2
 fi

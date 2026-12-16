@@ -135,6 +135,15 @@ check metal-fsr4/temporal HOME="$fixture" WINMAC_FSR4=412 BRIDGE_DIR=metal-speak
 check custom/temporal HOME="$fixture" WINMAC_FSR4=412 BRIDGE_DIR=custom WINMAC_DUALSENSE_SPEAKER=1
 check metal-speaker-trial/temporal HOME="$fixture" WINMAC_FSR4=412 BRIDGE_DIR=metal-speaker-trial \
     WINMAC_DUALSENSE_SPEAKER=1 WINMAC_METAL_DLL=custom
+mkdir -p "$fixture/tools/metal/bridge"
+touch -t 200001010000 "$fsr/x86_64-unix/winmac_metal.so"
+touch "$fixture/tools/metal/bridge/test-dualsense.m"
+check metal-fsr4/temporal HOME="$fixture" WINMAC_FSR4=412
+for input in dualsense.m dualsense-usb.h; do
+    touch "$fixture/tools/metal/bridge/$input"
+    check metal/temporal HOME="$fixture" WINMAC_FSR4=412
+    rm "$fixture/tools/metal/bridge/$input"
+done
 touch -t 200001010000 "$fsr/x86_64-windows/winmac_metal.dll"
 touch "$dir/metal-bridge.sh"
 check metal-speaker-trial/temporal HOME="$fixture" WINMAC_FSR4=412 BRIDGE_DIR=metal-speaker-trial WINMAC_DUALSENSE_SPEAKER=1
