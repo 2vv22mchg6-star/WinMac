@@ -935,7 +935,7 @@ fn walk_sites() {
                 whole += 1;
                 whole_sites += q.len();
                 let mut each: Vec<String> =
-                    q.iter().map(|q| format!("{:#x}:mask={:#x},cull={:?}", q.at, q.mask, q.cull)).collect();
+                    q.iter().map(|q| format!("{:#x}:mask={:#x},cull={:?},{:?},tmin={}", q.at, q.mask, q.cull, q.opaque, if q.t_min == crate::ir::sites::TMin::Zero { "0" } else { "reg" })).collect();
                 each.sort();
                 writeln!(f, "{hash}\tall {} walks taken\t{}", q.len(), each.join(" ")).unwrap();
             }

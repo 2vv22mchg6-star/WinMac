@@ -92,10 +92,12 @@ pub(crate) fn take_all(p: &crate::ir::Program) -> Option<(crate::ir::Program, Ve
                 Err(e) => {
                     why.get_or_insert_with(|| {
                         let other: Vec<String> = site
-                            .results
+                            .leaves
                             .iter()
-                            .filter(|r| r.1 == crate::ir::sites::Role::Other)
-                            .map(|r| format!("{:?}", r.0))
+                            .map(|(reg, from)| {
+                                let from: Vec<String> = from.iter().map(|(at, role)| format!("{at:#x}{role:?}")).collect();
+                                format!("{reg:?}<-[{}]", from.join(","))
+                            })
                             .collect();
                         format!("a walk at {:#x} is not taken ({}): {e}", p.blocks[site.entry].offset, other.join(" "))
                     });

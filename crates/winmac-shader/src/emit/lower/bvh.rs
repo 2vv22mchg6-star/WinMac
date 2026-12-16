@@ -231,24 +231,35 @@ impl Lower<'_> {
     /// A walk as a host ray query (`emit::queries`; `ir::sites::substitute`
     /// says what `inst` reads and writes). D3D12's inline query: allocated
     /// in the entry block with its constant flags, traced with the walk's
-    /// ray and instance mask from t min 0, and proceeded to its end. The
-    /// walks taken have no candidate code, so every triangle is opaque to
-    /// the query and it commits the closest by itself.
+    /// ray, t min and instance mask, and proceeded to its end. The walks
+    /// taken have no candidate code: either every triangle is opaque to
+    /// the query (a walk with no opacity test) or the non-opaque ones are
+    /// left out (a walk that takes only opaque triangles), and the query
+    /// commits the closest by itself.
     ///
     /// What the code after the walk finds in its registers:
-    /// * the extent: the committed t, or the ray's t max on a miss;
+    /// * the extent, or a t the walk computed: the committed t, or the
+    ///   value on entry (the ray's t max) on a miss;
+    /// * a barycentric: the committed triangle's, I its x and J its y;
+    /// * the hit kind: 0xFE where the committed triangle faces the ray,
+    ///   else 0xFF (the query's own facing, which takes the instance's
+    ///   winding into account);
     /// * a node pointer: 1 on a hit (the code tests it against 0), the
     ///   value on entry on a miss;
     /// * a pass count: the value on entry plus 1 (the code takes a count
     ///   past a cap as a hit; one pass stands for the query);
-    /// * a register nothing reads: its value on entry.
+    /// * a flag that the walk reached its cap on passes: the constant it is
+    ///   under the cap;
+    /// * a register nothing reads, or one the walk leaves as it was: its
+    ///   value on entry.
     fn query(&mut self, inst: &Inst, q: &crate::emit::queries::Planned, b: usize, i: usize) -> Result<(), Why> {
         use crate::emit::bitcode::Attr;
         use crate::emit::queries::{SLOT_STRUCTURE, USER_STRUCTURE};
-        use crate::ir::sites::{Cull, Role};
+        use crate::ir::sites::{Cull, Opaque, Role, TMin};
         const FORCE_OPAQUE: u32 = 0x01;
         const CULL_BACK: u32 = 0x10;
         const CULL_FRONT: u32 = 0x20;
+        const CULL_NON_OPAQUE: u32 = 0x80;
         const SKIP_PROCEDURAL: u32 = 0x200;
         /// `COMMITTED_TRIANGLE_HIT`.
         const TRIANGLE_HIT: u32 = 1;
@@ -258,6 +269,13 @@ impl Lower<'_> {
             let x = self.i32_of(v)?;
             ray.push(self.as_float(x));
         }
+        let t_min = match q.query.t_min {
+            TMin::Zero => self.s.m.f32(0),
+            TMin::Value(v) => {
+                let x = self.i32_of(v)?;
+                self.as_float(x)
+            }
+        };
         let mut entry = Vec::new();
         for out in &q.query.results {
             entry.push(match out.entry {
@@ -275,8 +293,10 @@ impl Lower<'_> {
         );
         self.s.user_data = self.s.user_data.max(index + 1);
         let structure = self.s.structure_handle(SLOT_STRUCTURE + q.k);
-        let flags = FORCE_OPAQUE
-            | SKIP_PROCEDURAL
+        let flags = match q.query.opaque {
+            Opaque::Force => FORCE_OPAQUE,
+            Opaque::Only => CULL_NON_OPAQUE,
+        } | SKIP_PROCEDURAL
             | match q.query.cull {
                 Cull::None => 0,
                 Cull::Back => CULL_BACK,
@@ -290,7 +310,6 @@ impl Lower<'_> {
         let c = self.cur;
         let zero = self.s.m.i32(0);
         let mask = self.s.m.i32(u32::from(q.query.mask));
-        let t_min = self.s.m.f32(0);
         self.s.op(
             c,
             "rayQuery_TraceRayInline",
@@ -310,12 +329,32 @@ impl Lower<'_> {
         let t = self.s.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
         let t = self.as_int(t);
         let one = self.s.m.i32(1);
+        // The committed triangle's barycentrics and facing, read where a
+        // result asks for them.
+        let roles: Vec<Role> = q.query.results.iter().map(|o| o.role).collect();
+        let mut bary = [None, None];
+        for (k, role) in [Role::BaryI, Role::BaryJ].into_iter().enumerate() {
+            if roles.contains(&role) {
+                let component = self.s.m.i8(k as u8);
+                let f = self.s.op(done, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 194, &[rq, component]);
+                bary[k] = Some(self.as_int(f));
+            }
+        }
+        let kind = roles.contains(&Role::HitKind).then(|| {
+            let front = self.s.op(done, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1t, 192, &[rq]);
+            let (fe, ff) = (self.s.m.i32(0xFE), self.s.m.i32(0xFF));
+            self.s.m.select(done, front, fe, ff)
+        });
         let mut values = Vec::new();
         for (out, &entry) in q.query.results.iter().zip(&entry) {
             let x = match out.role {
-                Role::Extent => self.s.m.select(done, hit, t, entry),
+                Role::Extent | Role::T => self.s.m.select(done, hit, t, entry),
+                Role::BaryI => self.s.m.select(done, hit, bary[0].unwrap(), entry),
+                Role::BaryJ => self.s.m.select(done, hit, bary[1].unwrap(), entry),
+                Role::HitKind => self.s.m.select(done, hit, kind.unwrap(), entry),
                 Role::Pointer => self.s.m.select(done, hit, one, entry),
                 Role::Count => self.s.m.bin(done, Bin::Add, entry, one),
+                Role::Fixed(k) => self.s.m.i32(k),
                 _ => entry,
             };
             values.push((x, entry));
