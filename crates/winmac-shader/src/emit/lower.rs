@@ -428,6 +428,10 @@ struct Lower<'a> {
     params: Map<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
+    /// Mac (`Options::ray_queries`): each ray query's handle, by the code
+    /// offset of the instruction that stands for it (`lower::bvh`): the
+    /// loads of its committed hit's fields read it.
+    query_handles: Vec<(usize, V)>,
     /// Mac (prep115, with `Mac::host_read_marks`): the read marks written
     /// last, by heap index, and the block the code went on in after each
     /// ([`Lower::mark_view_read`]): a read of the same index while the code
@@ -1091,6 +1095,7 @@ impl<'a> Lower<'a> {
             user_data: None,
             read_marked: Vec::new(),
             user_reads: BTreeMap::new(),
+            query_handles: Vec::new(),
             root_views: Map::default(),
             root_srv_reads: BTreeMap::new(),
             samplers: Vec::new(),
@@ -1244,6 +1249,16 @@ impl<'a> Lower<'a> {
         let name = inst.name();
         if !name.starts_with("global_load_") {
             return self.flat_write(inst, b, i);
+        }
+        // Mac (`Options::ray_queries`): a load of a field of the hit a
+        // walk committed, through the node pointer it left: the query's
+        // own field.
+        if let Some(plan) = super::queries::current()
+            && let Some((q, field)) = plan.queries.iter().find_map(|q| {
+                q.query.fields.iter().find(|f| f.0 == inst.machine.offset).map(|f| (q.query.at, f.1))
+            })
+        {
+            return self.query_field(inst, q, field, b, i);
         }
         let coherent = cache.glc || self.device_sync;
         let rest = &name["global_load_".len()..];

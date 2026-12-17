@@ -84,6 +84,41 @@ pub struct Site {
     /// that put a value there, by code offset, each with what it computes
     /// (a diagnostic of what is left to read).
     pub leaves: Vec<(Reg, Vec<(usize, Role)>)>,
+    /// The loads of the committed hit's fields after the walk, by code
+    /// offset ([`Field`]).
+    pub fields: Vec<(usize, Field)>,
+}
+
+/// Which level of the structure a node pointer is of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Level {
+    /// The top level: an instance's node.
+    Top,
+    /// The bottom level: a triangle's node.
+    Bottom,
+    /// A walk that tests both levels at one node test: not told apart yet.
+    Either,
+}
+
+/// A field of the committed hit's nodes that code after a walk loads
+/// through the node pointers the walk leaves: what a query gives in its
+/// place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Field {
+    /// Instance +60: the bottom level's address, only ever the base of the
+    /// triangle loads. 0.
+    InstanceBase,
+    /// Instance +112, its low 16 bits: the instance's index in the top
+    /// level.
+    InstanceIndex,
+    /// Instance +52: the instance's contribution to the hit group index.
+    InstanceContribution,
+    /// Instance +48: the instance's ID.
+    InstanceId,
+    /// Triangle +48: the geometry's index, shifted left 8.
+    TriangleGeometry,
+    /// Triangle +52 or +56 by the pointer's kind: the primitive's index.
+    TrianglePrimitive,
 }
 
 /// What a walk leaves in a result register, read from where the values the
@@ -98,8 +133,9 @@ pub enum Role {
     /// t, or the ray's t max on a miss.
     Extent,
     /// A copy of the node pointer a node test was given: the committed
-    /// triangle's or instance's pointer (0 or the value on entry on a miss).
-    Pointer,
+    /// instance's (the top level's) or triangle's (the bottom level's)
+    /// pointer (0 or the value on entry on a miss).
+    Pointer(Level),
     /// A t the loop computed from a triangle test.
     T,
     BaryI,
@@ -296,7 +332,7 @@ pub fn sites(p: &Program) -> Vec<Site> {
             exits.extend(p.blocks[b].exit.successors().into_iter().filter(|s| !body.contains(s)));
         }
         let ray = ray(p, &flow, *head, body, &mine[0]);
-        let (results, leaves) = results(p, &flow, *head, body, &mine, ray.as_ref());
+        let (results, leaves, fields) = results(p, &flow, *head, body, &mine, ray.as_ref());
         out.push(Site {
             entry: *head,
             blocks: body.iter().copied().collect(),
@@ -305,6 +341,7 @@ pub fn sites(p: &Program) -> Vec<Site> {
             ray,
             results,
             leaves,
+            fields,
         });
     }
     out
@@ -538,7 +575,7 @@ fn results(
     body: &BTreeSet<usize>,
     tests: &[Test],
     ray: Option<&[Word; 10]>,
-) -> (Vec<(Reg, Role)>, Vec<(Reg, Vec<(usize, Role)>)>) {
+) -> (Vec<(Reg, Role)>, Vec<(Reg, Vec<(usize, Role)>)>, Vec<(usize, Field)>) {
     // The loop's values something outside it uses: read as an operand there,
     // or passed into a value that is used.
     let mut out: BTreeSet<Value> = BTreeSet::new();
@@ -581,15 +618,23 @@ fn results(
         matches!(ray?.first()?, Word::Carried { .. }).then_some(reg)
     });
     // The node pointers the tests are given, and the tests' result dwords.
-    let mut pointers = BTreeSet::new();
+    let mut pointers: HashMap<Value, Level> = HashMap::new();
     let mut dwords: HashMap<Value, u8> = HashMap::new();
-    for t in tests {
+    // A walk of two node tests has the top level's first; a walk of one
+    // tests both levels there.
+    let two = tests.len() > 1;
+    for (n, t) in tests.iter().enumerate() {
+        let level = match (two, n) {
+            (false, _) => Level::Either,
+            (true, 0) => Level::Top,
+            (true, _) => Level::Bottom,
+        };
         let inst = &p.blocks[t.block].insts[t.inst];
         let Fields::Image { data, addr, .. } = &inst.fields else { continue };
         if let Some(Operand::Vector { reg, .. }) = addr.first()
             && let Some(v) = inst.read(Reg::V(*reg))
         {
-            pointers.insert(v);
+            pointers.insert(v, level);
             // A walk that takes the top level with the whole wave keeps
             // its node pointer in a scalar and moves it into the test's
             // operand: the scalar is the pointer.
@@ -597,7 +642,12 @@ fn results(
                 && p.blocks[b].insts[i].name() == "v_mov_b32"
             {
                 let mov = &p.blocks[b].insts[i];
-                pointers.extend(mov.reads.iter().filter(|(r, x)| matches!(r, Reg::S(c) if *c < 104) && flow.operands[&(b, i)].contains(x)).map(|r| r.1));
+                pointers.extend(
+                    mov.reads
+                        .iter()
+                        .filter(|(r, x)| matches!(r, Reg::S(c) if *c < 104) && flow.operands[&(b, i)].contains(x))
+                        .map(|r| (r.1, level)),
+                );
             }
             // A 64-bit test is given the node's address: the structure's,
             // shifted into place, plus the node pointer, which is what a
@@ -607,7 +657,12 @@ fn results(
                 && p.blocks[b].insts[i].name() == "v_add_co_u32"
             {
                 let add = &p.blocks[b].insts[i];
-                pointers.extend(add.reads.iter().filter(|(r, x)| matches!(r, Reg::V(_)) && flow.operands[&(b, i)].contains(x)).map(|r| r.1));
+                pointers.extend(
+                    add.reads
+                        .iter()
+                        .filter(|(r, x)| matches!(r, Reg::V(_)) && flow.operands[&(b, i)].contains(x))
+                        .map(|r| (r.1, level)),
+                );
             }
         }
         if let Operand::Vector { reg, .. } = *data {
@@ -643,8 +698,8 @@ fn results(
             if !seen.insert((x, kept)) {
                 continue;
             }
-            if pointers.contains(&x) {
-                if kept { weak.insert(Role::Pointer) } else { roles.insert(Role::Pointer) };
+            if let Some(&level) = pointers.get(&x) {
+                if kept { weak.insert(Role::Pointer(level)) } else { roles.insert(Role::Pointer(level)) };
                 continue;
             }
             match flow.made.get(&x) {
@@ -701,53 +756,26 @@ fn results(
             roles.insert(Role::Kept);
         }
     }
-    // A node pointer the walk leaves stands for "a hit" only where the code
-    // after tests it. Code that reads the node through it (the committed
-    // instance's or triangle's fields) needs the query's own fields, which
-    // this reading does not give yet.
-    let only_tested = |start: Value| -> bool {
-        let mut seen = BTreeSet::new();
-        let mut work = vec![start];
-        while let Some(v) = work.pop() {
-            if !seen.insert(v) || seen.len() > 2048 {
-                continue;
-            }
-            for &(b, k) in flow.joined.get(&v).map_or(&[][..], |j| j) {
-                let phi = &p.blocks[b].phis[k];
-                if !body.contains(&b) && flow.live.contains(&phi.value) {
-                    work.push(phi.value);
-                }
-            }
-            for &(b, i) in flow.readers.get(&v).map_or(&[][..], |r| r) {
-                if body.contains(&b) {
-                    continue;
-                }
-                let inst = &p.blocks[b].insts[i];
-                let name = inst.name();
-                // A test of it: a compare, or its type bits taken.
-                if name.starts_with("v_cmp") || name.starts_with("s_cmp") || matches!(name, "v_and_b32" | "s_and_b32") {
-                    continue;
-                }
-                // A copy of it is it still. Not what an instruction keeps
-                // of it in the lanes outside its EXEC: that is the old
-                // value of a register the code has gone on to use for
-                // something else.
-                if matches!(name, "v_mov_b32" | "v_cndmask_b32" | "s_mov_b32" | "v_readfirstlane_b32") {
-                    work.extend(inst.writes.iter().map(|w| w.1).filter(|w| flow.live.contains(w)));
-                    continue;
-                }
-                return false;
-            }
-        }
-        true
-    };
+    // The node pointers the walk leaves, and what the code after it does
+    // with them: tests them, or loads the committed hit's fields through
+    // them ([`node_reads`]). Anything else is not explained.
+    let mut left: HashMap<Value, Level> = HashMap::new();
     for &v in &out {
-        if by_reg.get(&reg_of(v)).is_some_and(|r| r.contains(&Role::Pointer)) {
-            if !only_tested(v) {
-                by_reg.entry(reg_of(v)).or_default().insert(Role::Other);
-            }
+        if let Some(roles) = by_reg.get(&reg_of(v))
+            && let (Some(&Role::Pointer(level)), 1) = (roles.iter().next(), roles.len())
+        {
+            left.insert(v, level);
         }
     }
+    let fields = match node_reads(p, flow, body, &left) {
+        Some(fields) => fields,
+        None => {
+            for &v in left.keys() {
+                by_reg.entry(reg_of(v)).or_default().insert(Role::Other);
+            }
+            Vec::new()
+        }
+    };
     let read_regs: BTreeSet<Reg> = read.iter().map(|&v| reg_of(v)).collect();
     let results: Vec<(Reg, Role)> = by_reg
         .into_iter()
@@ -762,7 +790,7 @@ fn results(
         .filter(|r| r.1 == Role::Other)
         .map(|r| (r.0, leaves.get(&r.0).map(|l| l.iter().copied().collect()).unwrap_or_default()))
         .collect();
-    (results, leaves)
+    (results, leaves, fields)
 }
 
 /// Whether `reg` is the lane mask `v_cndmask_b32` chooses by: its last
@@ -929,6 +957,9 @@ pub struct Query {
     pub t_min: TMin,
     pub opaque: Opaque,
     pub results: Vec<Out>,
+    /// The loads after the walk of the committed hit's fields, by code
+    /// offset: each is the query's own field in the lowering.
+    pub fields: Vec<(usize, Field)>,
     /// The scalar load whose first two dwords are the structure view's
     /// address (the view's descriptor in a table), by its code offset.
     pub view: Option<usize>,
@@ -1055,7 +1086,7 @@ pub fn substitute(p: &Program, site: &Site) -> Result<(Program, Query), &'static
             None => Role::Other,
         };
         let entry = entry_of(reg);
-        if entry.is_none() && matches!(role, Role::Extent | Role::Pointer | Role::Count | Role::Kept) {
+        if entry.is_none() && matches!(role, Role::Extent | Role::Pointer(_) | Role::Count | Role::Kept) {
             why = Some("a walk's result with no value on entry");
         }
         let value = Value(next);
@@ -1416,7 +1447,7 @@ pub fn substitute(p: &Program, site: &Site) -> Result<(Program, Query), &'static
         _ => return Err("a walk with more than one cull"),
     };
     let program = Program { wave64: p.wave64, blocks, inputs: p.inputs.clone(), thread_counts: p.thread_counts };
-    let query = Query { at: first.offset, ray, mask, cull, t_min, opaque, results, view, root, replaced };
+    let query = Query { at: first.offset, ray, mask, cull, t_min, opaque, results, fields: site.fields.clone(), view, root, replaced };
     Ok((program, query))
 }
 
@@ -1778,4 +1809,223 @@ fn flag(p: &Program, flow: &Flow, head: usize, body: &BTreeSet<usize>, v: Value,
         "v_cmp_ne_u32" | "s_cmp_lg_u32" | "s_cmp_lg_i32" => Some(known(&first)? != known(&second)?),
         _ => None,
     }
+}
+
+/// What an address after a walk is made of, as far as a node's field needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Abs {
+    /// One of these constants.
+    Const(Vec<u32>),
+    /// A node pointer the walk left.
+    Ptr(Level),
+    /// It over 8: the node's number.
+    Index(Level),
+    /// Its low three bits: the node's kind.
+    Kind(Level),
+    /// A sum: a node's offset in its structure (its number times 64), one
+    /// of the constants `off`, and bases that are not told (the structure's
+    /// address). `kinded`: the constant was picked by the node's kind.
+    Sum { node: Option<Level>, off: Vec<u32>, kinded: bool },
+    /// Anything else: taken as a base.
+    Base,
+}
+
+impl Abs {
+    fn sum(&self) -> Option<(Option<Level>, Vec<u32>, bool)> {
+        match self {
+            Abs::Const(k) => Some((None, k.clone(), false)),
+            Abs::Base => Some((None, vec![0], false)),
+            Abs::Sum { node, off, kinded } => Some((*node, off.clone(), *kinded)),
+            Abs::Ptr(_) | Abs::Index(_) | Abs::Kind(_) => None,
+        }
+    }
+}
+
+fn plus(a: &Abs, b: &Abs) -> Abs {
+    let (Some((an, ao, ak)), Some((bn, bo, bk))) = (a.sum(), b.sum()) else {
+        return Abs::Base;
+    };
+    if an.is_some() && bn.is_some() || ao.len() * bo.len() > 16 {
+        return Abs::Base;
+    }
+    let mut off: Vec<u32> = ao.iter().flat_map(|x| bo.iter().map(move |y| x.wrapping_add(*y))).collect();
+    off.sort_unstable();
+    off.dedup();
+    Abs::Sum { node: an.or(bn), off, kinded: ak || bk }
+}
+
+/// The loads after the walk `body` of the committed hit's fields, through
+/// the node pointers `left` it leaves, by code offset; `None` where code
+/// after the walk does anything with a pointer but test it, copy it, make
+/// such an address of it and load one dword there.
+///
+/// A node is 64 bytes at its number (the pointer over 8) times 64 from its
+/// structure's address; the fields are at +48 on. The top level's address
+/// is the view's; the bottom level's is the committed instance's +60,
+/// which the code loads first.
+fn node_reads(p: &Program, flow: &Flow, body: &BTreeSet<usize>, left: &HashMap<Value, Level>) -> Option<Vec<(usize, Field)>> {
+    fn eval(p: &Program, flow: &Flow, body: &BTreeSet<usize>, left: &HashMap<Value, Level>, memo: &mut HashMap<Value, Abs>, v: Value, depth: u32) -> Abs {
+        if let Some(&level) = left.get(&v) {
+            return Abs::Ptr(level);
+        }
+        if let Some(a) = memo.get(&v) {
+            return a.clone();
+        }
+        if depth > 24 {
+            return Abs::Base;
+        }
+        memo.insert(v, Abs::Base);
+        let made = match flow.made.get(&v) {
+            // A join: the one thing it brings that is not a base or 0 (the
+            // other ways into it are a miss's).
+            Some(&Made::Phi(b, k)) if !body.contains(&b) => {
+                let mut told: Vec<Abs> = Vec::new();
+                for &a in &p.blocks[b].phis[k].args {
+                    let x = eval(p, flow, body, left, memo, a, depth + 1);
+                    if x != Abs::Base && x != Abs::Const(vec![0]) && !told.contains(&x) {
+                        told.push(x);
+                    }
+                }
+                if told.len() == 1 { told.remove(0) } else { Abs::Base }
+            }
+            Some(&Made::Inst(b, i)) if !body.contains(&b) => {
+                let inst = &p.blocks[b].insts[i];
+                let src: &[Operand] = match &inst.fields {
+                    Fields::Valu(valu) => &valu.src,
+                    Fields::Sop { src, .. } => src,
+                    _ => &[],
+                };
+                let of = |o: &Operand, memo: &mut HashMap<Value, Abs>| -> Abs {
+                    if let Some(k) = constant(o) {
+                        return Abs::Const(vec![k]);
+                    }
+                    let x = match *o {
+                        Operand::Vector { reg, .. } => inst.read(Reg::V(reg)),
+                        Operand::Scalar { code, .. } => inst.read(Reg::S(code)),
+                        _ => None,
+                    };
+                    x.map_or(Abs::Base, |x| eval(p, flow, body, left, memo, x, depth + 1))
+                };
+                let low = inst.writes.first().is_some_and(|w| w.1 == v);
+                let a = src.first().map(|o| of(o, memo));
+                let b2 = src.get(1).map(|o| of(o, memo));
+                match (inst.name(), a, b2) {
+                    ("v_mov_b32" | "s_mov_b32" | "v_readfirstlane_b32", Some(a), _) => a,
+                    ("v_lshrrev_b32", Some(Abs::Const(k)), Some(Abs::Ptr(l))) if k == [3] => Abs::Index(l),
+                    ("v_and_b32", Some(Abs::Const(k)), Some(Abs::Ptr(l))) | ("v_and_b32", Some(Abs::Ptr(l)), Some(Abs::Const(k))) if k == [7] => Abs::Kind(l),
+                    ("v_lshlrev_b64", Some(Abs::Const(k)), Some(Abs::Index(l))) if k == [6] && low => {
+                        Abs::Sum { node: Some(l), off: vec![0], kinded: false }
+                    }
+                    // `kind * 4 + c`: the field's offset by the node's kind.
+                    ("v_lshl_add_u32", Some(Abs::Kind(_)), Some(Abs::Const(k))) if k == [2] => match src.get(2).map(|o| of(o, memo)) {
+                        Some(Abs::Const(c)) if c.len() == 1 => Abs::Sum { node: None, off: vec![c[0], c[0] + 4], kinded: true },
+                        _ => Abs::Base,
+                    },
+                    ("v_cndmask_b32", Some(a), Some(b2)) => match (a.sum(), b2.sum()) {
+                        (Some((None, ao, ak)), Some((None, bo, bk))) if a != Abs::Base && b2 != Abs::Base => {
+                            let mut off = [ao, bo].concat();
+                            off.sort_unstable();
+                            off.dedup();
+                            Abs::Sum { node: None, off, kinded: ak || bk }
+                        }
+                        _ if a == b2 => a,
+                        _ => Abs::Base,
+                    },
+                    // A constant or-ed into an aligned address is added.
+                    ("v_or_b32" | "s_or_b32" | "v_add_co_u32" | "v_add_nc_u32" | "s_add_u32", Some(a), Some(b2)) if low => plus(&a, &b2),
+                    _ => Abs::Base,
+                }
+            }
+            _ => Abs::Base,
+        };
+        memo.insert(v, made.clone());
+        made
+    }
+    let mut memo: HashMap<Value, Abs> = HashMap::new();
+    let mut fields: std::collections::BTreeMap<usize, Field> = Default::default();
+    let mut derived: BTreeSet<Value> = left.keys().copied().collect();
+    let mut work: Vec<Value> = derived.iter().copied().collect();
+    while let Some(v) = work.pop() {
+        if derived.len() > 4096 {
+            return None;
+        }
+        for &(b, k) in flow.joined.get(&v).map_or(&[][..], |j| j) {
+            let phi = &p.blocks[b].phis[k];
+            if !body.contains(&b) && flow.live.contains(&phi.value) && derived.insert(phi.value) {
+                work.push(phi.value);
+            }
+        }
+        for &(b, i) in flow.readers.get(&v).map_or(&[][..], |r| r) {
+            if body.contains(&b) {
+                continue;
+            }
+            let inst = &p.blocks[b].insts[i];
+            let name = inst.name();
+            // A test of it.
+            if name.starts_with("v_cmp") || name.starts_with("s_cmp") {
+                continue;
+            }
+            if name.starts_with("global_load_") {
+                let Fields::Flat { addr: Some(Operand::Vector { reg, .. }), saddr, offset, .. } = &inst.fields else {
+                    return None;
+                };
+                let based = matches!(saddr, Some(Operand::Scalar { code, .. }) if *code != crate::gfx10::NULL);
+                if name != "global_load_dword" || based {
+                    return None;
+                }
+                let at = eval(p, flow, body, left, &mut memo, inst.read(Reg::V(*reg))?, 0);
+                let (node, off, kinded) = plus(&at, &Abs::Const(vec![*offset as i32 as u32])).sum()?;
+                let field = match (node?, &off[..], kinded) {
+                    (Level::Top, [60], false) => Field::InstanceBase,
+                    (Level::Top, [112], false) => Field::InstanceIndex,
+                    (Level::Top, [52], false) => Field::InstanceContribution,
+                    (Level::Top, [48], false) => Field::InstanceId,
+                    (Level::Bottom, [48], false) => Field::TriangleGeometry,
+                    (Level::Bottom, [52, 56], true) => Field::TrianglePrimitive,
+                    _ => return None,
+                };
+                fields.insert(inst.machine.offset, field);
+                // The bottom level's address goes on into the triangle
+                // loads' addresses; a field read is the program's to use.
+                if field == Field::InstanceBase {
+                    for w in &inst.writes {
+                        if derived.insert(w.1) {
+                            work.push(w.1);
+                        }
+                    }
+                }
+                continue;
+            }
+            // A copy of it, its kind or flag bits, or an address made of it.
+            if matches!(
+                name,
+                "v_mov_b32"
+                    | "v_cndmask_b32"
+                    | "s_mov_b32"
+                    | "v_readfirstlane_b32"
+                    | "v_and_b32"
+                    | "s_and_b32"
+                    | "v_lshrrev_b32"
+                    | "v_lshlrev_b64"
+                    | "v_lshl_add_u32"
+                    | "v_or_b32"
+                    | "v_add_co_u32"
+                    | "v_add_co_ci_u32"
+                    | "v_add_nc_u32"
+            ) {
+                for w in &inst.writes {
+                    if flow.live.contains(&w.1) && matches!(w.0, Reg::V(_)) && derived.insert(w.1) {
+                        work.push(w.1);
+                    }
+                }
+                continue;
+            }
+            #[cfg(test)]
+            if std::env::var("SITES_DEBUG").is_ok() {
+                eprintln!("pointer read at {:#x} by {name}", inst.machine.offset);
+            }
+            return None;
+        }
+    }
+    Some(fields.into_iter().collect())
 }

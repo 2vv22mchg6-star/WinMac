@@ -246,8 +246,10 @@ impl Lower<'_> {
     ///   winding into account);
     /// * a node pointer: 1 on a hit (the code tests it against 0), the
     ///   value on entry on a miss;
-    /// * a pass count: the value on entry plus 1 (the code takes a count
-    ///   past a cap as a hit; one pass stands for the query);
+    /// * a pass count: the value on entry. The count is of the console
+    ///   walk's node tests against the title's cap on them, past which the
+    ///   code takes the ray as a hit; the host's structure is another tree
+    ///   whose traversal is not counted and not capped;
     /// * a flag that the walk reached its cap on passes: the constant it is
     ///   under the cap;
     /// * a register nothing reads, or one the walk leaves as it was: its
@@ -306,6 +308,7 @@ impl Lower<'_> {
         let (i32t, f32t, i1t, void) = (self.s.t.i32, self.s.t.f32, self.s.t.i1, self.s.t.void);
         let top = self.s.entry;
         let rq = self.s.op(top, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+        self.query_handles.push((q.query.at, rq));
         let at = self.begin_guarded(guard);
         let c = self.cur;
         let zero = self.s.m.i32(0);
@@ -352,8 +355,7 @@ impl Lower<'_> {
                 Role::BaryI => self.s.m.select(done, hit, bary[0].unwrap(), entry),
                 Role::BaryJ => self.s.m.select(done, hit, bary[1].unwrap(), entry),
                 Role::HitKind => self.s.m.select(done, hit, kind.unwrap(), entry),
-                Role::Pointer => self.s.m.select(done, hit, one, entry),
-                Role::Count => self.s.m.bin(done, Bin::Add, entry, one),
+                Role::Pointer(_) => self.s.m.select(done, hit, one, entry),
                 Role::Fixed(k) => self.s.m.i32(k),
                 _ => entry,
             };
@@ -363,6 +365,49 @@ impl Lower<'_> {
         for (out, x) in q.query.results.iter().zip(values) {
             self.write(inst, out.reg, x, guard);
         }
+        Ok(())
+    }
+
+    /// A load, after a walk taken as a query, of a field of the committed
+    /// hit (`ir::sites::Field`): the query's committed field. The load ran
+    /// where the walk left a node pointer, a hit; on a miss the code does
+    /// not use what it reads.
+    pub(super) fn query_field(&mut self, inst: &Inst, at: usize, field: crate::ir::sites::Field, b: usize, i: usize) -> Result<(), Why> {
+        use crate::emit::bitcode::Attr;
+        use crate::ir::sites::Field;
+        let Some(&(_, rq)) = self.query_handles.iter().find(|h| h.0 == at) else {
+            return Err("a committed field read before its ray query");
+        };
+        let Fields::Flat { dst: Some(Operand::Vector { reg, .. }), .. } = inst.fields else {
+            return Err("a global load result");
+        };
+        let guard = self.guard(b, i)?;
+        // Only in the lanes the load ran in: a query that was not traced,
+        // or committed nothing, has no field to read.
+        let guarded = self.begin_guarded(guard);
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let state = |l: &mut Self, opcode: u32| l.s.op(c, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, opcode, &[rq]);
+        let x = match field {
+            Field::InstanceBase => self.s.m.i32(0),
+            // CommittedInstanceIndex.
+            Field::InstanceIndex => state(self, 207),
+            // CommittedInstanceID.
+            Field::InstanceId => state(self, 208),
+            // CommittedInstanceContributionToHitGroupIndex.
+            Field::InstanceContribution => state(self, 215),
+            // CommittedGeometryIndex, in the node's place: above its low byte.
+            Field::TriangleGeometry => {
+                let g = state(self, 209);
+                let eight = self.s.m.i32(8);
+                self.s.m.bin(c, Bin::Shl, g, eight)
+            }
+            // CommittedPrimitiveIndex.
+            Field::TrianglePrimitive => state(self, 210),
+        };
+        let zero = self.s.m.i32(0);
+        let x = self.end_guarded(guarded, &[(x, zero)])[0];
+        self.write(inst, Reg::V(reg), x, guard);
         Ok(())
     }
 
