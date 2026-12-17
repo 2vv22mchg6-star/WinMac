@@ -6291,7 +6291,7 @@ static NTSTATUS submit(void *p)
         u64 cur_raster[7] = {0}, cur_blend[2] = {0}, cur_sref[2] = {0};
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
         const int profile_cpu = ct_on();
-        int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0;
+        int compute_dirty = 0, compute_need_barrier = 0, render_dirty = 0, render_need_barrier = 0, rect_expanded_next = 0;
         int compute_conc = 0, want_conc = 0;
         // Serial compute encoders match D3DMetal (`[commands computeCommandEncoder]`)
         // and prevent races when a title dispatches back-to-back compute passes
@@ -6346,9 +6346,11 @@ static NTSTATUS submit(void *p)
 #define RESET_COMPUTE_CACHE() do { previous_indirect_buffer = 0; cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
 #define RESET_RENDER_CACHE() do { if (reuse_args) { has_info = object_scratch = false; memset(vertex_slots, 0, sizeof vertex_slots); } \
     cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; } while (0)
-#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; rt_run.buffer = 0; enc_is_decode = 0; compute_dirty = 0; compute_conc = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; RESET_COMPUTE_CACHE(); }
+#define END_COMPUTE if (compute) { if (compute_need_barrier && profile_cpu) atomic_fetch_add(&bar_skipped, 1); [compute updateFence:fence]; [compute endEncoding]; compute = nil; rt_run.buffer = 0; enc_is_decode = 0; compute_dirty = 0; compute_need_barrier = 0; compute_conc = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; }
-#define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
+#define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; render_need_barrier = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
+#define FLUSH_COMPUTE_BARRIER() do { if (compute_need_barrier) { [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]; if (profile_cpu) atomic_fetch_add(&bar_sent, 1); compute_need_barrier = 0; compute_dirty = 0; } } while (0)
+#define FLUSH_RENDER_BARRIER() do { if (render_need_barrier) { [render memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures afterStages:ALL_RENDER beforeStages:ALL_RENDER]; render_need_barrier = 0; render_dirty = 0; } } while (0)
 #define COMPUTE if (compute && compute_conc != want_conc) { END_COMPUTE } \
         if (!compute) { END_BLIT END_RENDER compute_conc = want_conc; if (profile_cpu) atomic_fetch_add(&enc_compute, 1); \
             if (gt_sb && gt_n < GT_MAX) { \
@@ -6653,6 +6655,7 @@ static NTSTATUS submit(void *p)
                             }
                             if (compute_dirty) {
                                 [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+                                compute_need_barrier = 0;
                                 compute_dirty = 0;
                             }
                             dispatch_clamp_batch(compute, scratch, jobs_off, ji);
@@ -6682,6 +6685,7 @@ static NTSTATUS submit(void *p)
                         } else if (gt_cur->last_pipe != o[8]) { gt_cur->pipes++; gt_cur->last_pipe = o[8]; }
                         gt_cur->calls += (uint32_t)records;
                     }
+                    FLUSH_COMPUTE_BARRIER();
                     if (compute_dirty && (serial_compute == 2 || (direct && direct_ind_c >= 3)) && cur_cpipe && cur_cpipe != o[8]) {
                         [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                         if (profile_cpu) atomic_fetch_add(&bar_auto, 1);
@@ -6710,6 +6714,7 @@ static NTSTATUS submit(void *p)
                 if (!render) { ok = 0; break; }
                 off = clamped_at ? clamped_at[k] : 0;
                 if (!off || off == ~0ull) break;
+                FLUSH_RENDER_BARRIER();
                 render_dirty = 1;
                 if (o[0] == 4 || o[0] == 5) {
                     uint32_t vertices = (uint32_t)o[8], prims = (uint32_t)o[9];
@@ -6785,6 +6790,7 @@ static NTSTATUS submit(void *p)
                   if (gt_split && compute && gt_cur && gt_cur->calls > 0 && gt_cur->last_pipe != o[0]) { END_COMPUTE } }
                 COMPUTE
                 want_conc = 0;
+                FLUSH_COMPUTE_BARRIER();
                 if (compute_dirty && serial_compute >= 2 && cur_cpipe && cur_cpipe != o[0]) {
                     [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                     if (profile_cpu) atomic_fetch_add(&bar_auto, 1);
@@ -6831,18 +6837,17 @@ static NTSTATUS submit(void *p)
                     if (no_bar < 0) { const char *e = getenv("WINMAC_METAL_SERIAL_NO_BARRIER"); no_bar = e && strcmp(e, "0") != 0; }
                     if (no_bar && serial_compute == 1 && !compute_conc) {
                         if (profile_cpu) atomic_fetch_add(&bar_skipped, 1);
+                        compute_dirty = 0;
                     } else {
-                        [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-                        if (profile_cpu) atomic_fetch_add(&bar_sent, 1);
+                        // Defer the barrier until another dispatch stays in this compute encoder;
+                        // if END_COMPUTE runs next, updateFence/endEncoding supersedes it.
+                        compute_need_barrier = 1;
                     }
-                    compute_dirty = 0;
                 }
                 if (compute) ind_c_saw_barrier = 1;
                 if (render && render_dirty) {
-                    [render memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures
-                                       afterStages:ALL_RENDER
-                                      beforeStages:ALL_RENDER];
-                    render_dirty = 0;
+                    // Defer until another draw stays in this render pass; END_RENDER supersedes it.
+                    render_need_barrier = 1;
                 }
                 END_BLIT
                 break;
@@ -7719,6 +7724,7 @@ static NTSTATUS submit(void *p)
             }
             case K_DRAW:
                 if (len != 6 || !render) { ok = 0; break; }
+                FLUSH_RENDER_BARRIER();
                 render_dirty = 1;
                 FP_COUNT(fp_rp);
                 FP_ADD(fp_rp, o[3]);
@@ -7726,6 +7732,7 @@ static NTSTATUS submit(void *p)
                 break;
             case K_DRAW_INDEXED:
                 if (len != 9 || !render) { ok = 0; break; }
+                FLUSH_RENDER_BARRIER();
                 render_dirty = 1;
                 FP_COUNT(fp_rp);
                 FP_ADD(fp_rp, o[5]);
@@ -7871,6 +7878,7 @@ static NTSTATUS submit(void *p)
                     last_info = info;
                     has_info = true;
                 }
+                FLUSH_RENDER_BARRIER();
                 render_dirty = 1;
                 [render drawMeshThreadgroups:MTLSizeMake((count + vertices - 1) / vertices, instances, 1)
                  threadsPerObjectThreadgroup:MTLSizeMake(vertices, 1, 1)
@@ -7881,6 +7889,7 @@ static NTSTATUS submit(void *p)
                 if (len != 7 || !render) { ok = 0; break; }
                 FP_COUNT(fp_rp);
                 FP_ADD(fp_rp, o[0] * o[1] * o[2]);
+                FLUSH_RENDER_BARRIER();
                 render_dirty = 1;
                 [render drawMeshThreadgroups:MTLSizeMake(o[0], o[1], o[2])
                  threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1)
