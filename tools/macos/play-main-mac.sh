@@ -184,14 +184,6 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # half its wired limit the driver unwires and rewires 8 to 12 GiB at submissions, 100 to 240 ms with the GPU idle
   # (frames over 100 ms from 140 to 18, 21.3 -> 25.2 fps; 0.4 to 1.7 GiB more stays wired). 0 turns it off.
   d WINMAC_METAL_RESIDENCY_DETACH 1
-  # Series X profile (--console series-x): 64 MiB+ commits span 32 MiB step
-  # boundaries under lazy residency (causing missing-meshlet flicker) and the
-  # larger stream pool can cross pager-arena step boundaries; default both off
-  # on Series X while still honoring explicit overrides.
-  case " $* " in *series-x*)
-    d WINMAC_METAL_LAZY_RESIDENCY 0
-    d WINMAC_PAGER_ARENA 0
-  ;; esac
   # Title commits of 64 MiB or more are wrapped as 32 MiB steps made resident only once used, so memory the title
   # commits and never writes is not wired (wired memory 15.9 -> 14.3 GiB, far fewer memory-pressure warnings). 0 turns it off.
   d WINMAC_METAL_LAZY_RESIDENCY 1
