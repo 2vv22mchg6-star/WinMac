@@ -162,9 +162,14 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # moves, in place of being made again for every use. 0 turns it off.
   d WINMAC_METAL_BUFFER_CACHE 1
   # Route lookups and GPU page-table entries inside multi-wrap owned spans through the canonical owned MTLBuffer
-  # so sub-allocations inside a coalesced span do not see stale single-wrap addresses (fixes close-up foliage and
-  # geometry popping in and out). Uses a lock-free 2 MiB region bitmap and batched wrap drain. 0 turns it off.
-  d WINMAC_METAL_CANONICAL_SPANS 1
+  # (WINMAC_METAL_CANONICAL_SPANS=1, #235, meant to fix close-up foliage and geometry popping in and out) is left
+  # off: with it, the water shows sharp black squares for a frame at a time (64x64 render pixels each, one 64 KiB
+  # page of a 16-byte format; at the first view of open water, swimming and on boats). 18 Dec 2026, M5 Pro 24 GB,
+  # standard settings, one switch per run: still there at Quality render size, with WINMAC_FSR4=0, with RAYS=0, with
+  # WINMAC_METAL_SERIAL_COMPUTE=1, with WINMAC_METAL_ALIAS_SHARE=0, and with every lazy step resident from the start;
+  # gone with WINMAC_METAL_LAZY_RESIDENCY=0 (no 32 MiB steps, so no multi-wrap spans) and gone with this off alone.
+  # =1 puts it back for testing.
+  # d WINMAC_METAL_CANONICAL_SPANS 1
   # Commit before meshlet culling reads the indirect group count. Waiting as well can
   # stop distant scenery blinking on M3 Max, but costs frame time on M5 Pro.
   # An explicit WINMAC_DRAIN_BEFORE (including empty) takes precedence.
