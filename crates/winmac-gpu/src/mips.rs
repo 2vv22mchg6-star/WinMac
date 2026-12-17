@@ -1615,7 +1615,14 @@ impl Store {
             return;
         }
         let frame = crate::frame::current();
-        if self.looked != Some(frame) {
+        #[cfg(not(windows))]
+        let over = false;
+        #[cfg(windows)]
+        let over = crate::metal::governor::over() > 0;
+        if over {
+            self.looked = Some(frame);
+            self.limit = 0;
+        } else if self.looked != Some(frame) {
             self.looked = Some(frame);
             #[cfg(not(windows))]
             let target = 0;
@@ -1709,6 +1716,27 @@ fn trim_on_submission(store: &RwLock<Option<Mips>>, misses: &AtomicU64) {
     let m = guard.get_or_insert_with(Mips::default);
     m.store.trim();
     if std::ptr::eq(store, &MIPS) {
+        sync_kept_bytes(m);
+    }
+}
+
+/// Drops kept mip textures immediately when the Metal memory governor is over
+/// target. Non-blocking on the presenting thread (`try_write`).
+#[cfg(windows)]
+pub(crate) fn trim_for_pressure() {
+    if KEPT_BYTES.load(Relaxed) == 0 {
+        return;
+    }
+    let mut guard = match MIPS.try_write() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    if let Some(m) = guard.as_mut() {
+        let frame = crate::frame::current();
+        m.store.looked = Some(frame);
+        m.store.limit = 0;
+        m.store.trim_to_limit(frame);
         sync_kept_bytes(m);
     }
 }
