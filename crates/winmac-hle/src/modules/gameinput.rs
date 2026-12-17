@@ -34,6 +34,8 @@ mod mac;
 mod dualsense;
 #[path = "gameinput_prompts.rs"]
 pub mod prompts;
+#[path = "gameinput_sticks.rs"]
+pub(crate) mod sticks;
 
 #[cfg(windows)]
 pub fn stop_dualsense() {
@@ -825,6 +827,8 @@ struct State {
     last_steer_us: u64,
     /// The PC layout's bindings and state.
     play: play::Play,
+    /// Debounced `controls.ini` hot-reload watcher.
+    controls_watcher: bind::Watcher,
 }
 
 pub struct Hub {
@@ -876,6 +880,7 @@ impl Hub {
                 steer_x: 0.0,
                 last_steer_us: 0,
                 play: play::Play::default(),
+                controls_watcher: bind::Watcher::default(),
             }),
             returned: Condvar::new(),
         }));
@@ -937,8 +942,11 @@ impl Hub {
         // While the panel takes the input the title gets pads at rest and no keys.
         let taken = panel(menu_actions(&pads, &keys));
         #[cfg(windows)]
-        if dualsense::enabled() {
-            winmac_gpu::dualsense::menu_active(taken);
+        {
+            if dualsense::enabled() {
+                winmac_gpu::dualsense::menu_active(taken);
+            }
+            winmac_loader::ps5_rumble::set_active(connection != 0);
         }
         let events = {
             let mut state = self.state();
@@ -961,6 +969,12 @@ impl Hub {
             }
             state.menu_release.filter(taken, connection, &mut pads, &mut keys, &mut mouse);
             if !taken {
+                if let Some(reloaded) = state.controls_watcher.poll() {
+                    state.play.bindings = reloaded;
+                }
+                for pad in pads.iter_mut().flatten() {
+                    *pad = sticks::shape_pad(*pad, || true);
+                }
                 state.prompts.poll(pads, &keys, mouse, connection, &script_keys);
             }
             state.poll(&self.devices, self.one_pad, pads, keys, &script_keys, mouse, scripted)

@@ -704,6 +704,15 @@ pub fn run(
     // `WINMAC_CROWD_DENSITY`, `WINMAC_TRAFFIC_DENSITY`, `WINMAC_DRAW_SCALE`: nothing is placed with none set.
     crate::hooks::population(image.base());
     crate::hooks::draw_scale(image.base());
+    // PS5 single-strength rumble split curve (stands by until a PlayStation pad is active).
+    // SAFETY: mapped title image, no title thread runs yet.
+    unsafe {
+        winmac_loader::ps5_rumble::install(
+            image.base(),
+            image.info().size_of_image as usize,
+            false,
+        );
+    }
     winmac_loader::report_crashes();
     winmac_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     winmac_hle::runtime::use_console_timers();

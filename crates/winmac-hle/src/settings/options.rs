@@ -30,9 +30,20 @@ pub enum Target {
     /// One of the mouse controls (`crate::modules::gameinput`, its
     /// `controls`; the Controls page).
     Control(Control),
+    /// Physical gamepad stick radial sensitivity (percent / 100.0).
+    StickSensitivity(Stick),
+    /// Physical gamepad stick response curve (0 linear, 1 quadratic).
+    StickCurve(Stick),
     /// Options for the native Apple GameController route.
     DualSense(Feedback),
     TestSpeaker,
+}
+
+/// Which physical thumbstick a response curve setting applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stick {
+    Left,
+    Right,
 }
 
 /// The controls the Controls page sets (`crate::modules::gameinput`).
@@ -102,6 +113,11 @@ const fn c(text: &'static str, value: f64) -> Choice {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+const STICK_SENSITIVITY: &[Choice] = &[
+    c("25%", 0.25), c("50%", 0.5), c("75%", 0.75), c("100%", 1.0),
+    c("125%", 1.25), c("150%", 1.5), c("200%", 2.0),
+];
+const STICK_CURVE: &[Choice] = &[c("linear", 0.0), c("quadratic", 1.0)];
 const STRENGTH: &[Choice] = &[
     c("off", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0), c("5", 5.0),
     c("6", 6.0), c("7", 7.0), c("8", 8.0), c("9", 9.0), c("10", 10.0),
@@ -233,6 +249,42 @@ pub const SETTINGS: &[Setting] = &[
         about: "With no weapon out, the left button also presses X, the fight button.",
         target: Target::Control(Control::ClickFights),
         choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "left_stick_sensitivity",
+        page: Page::Controls,
+        label: "Left stick sensitivity",
+        about: "Radial sensitivity multiplier for the physical left thumbstick during gameplay.",
+        target: Target::StickSensitivity(Stick::Left),
+        choices: STICK_SENSITIVITY,
+        when: When::Now,
+    },
+    Setting {
+        key: "left_stick_curve",
+        page: Page::Controls,
+        label: "Left stick curve",
+        about: "Response curve for the physical left thumbstick: linear or quadratic (finer control near center).",
+        target: Target::StickCurve(Stick::Left),
+        choices: STICK_CURVE,
+        when: When::Now,
+    },
+    Setting {
+        key: "right_stick_sensitivity",
+        page: Page::Controls,
+        label: "Right stick sensitivity",
+        about: "Radial sensitivity multiplier for the physical right thumbstick during gameplay.",
+        target: Target::StickSensitivity(Stick::Right),
+        choices: STICK_SENSITIVITY,
+        when: When::Now,
+    },
+    Setting {
+        key: "right_stick_curve",
+        page: Page::Controls,
+        label: "Right stick curve",
+        about: "Response curve for the physical right thumbstick: linear or quadratic (finer aim near center).",
+        target: Target::StickCurve(Stick::Right),
+        choices: STICK_CURVE,
         when: When::Now,
     },
     Setting {
