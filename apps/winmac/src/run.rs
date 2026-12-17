@@ -678,9 +678,18 @@ pub fn run(
         return Ok(0);
     }
     // The supported build's range allocator and rain height range races
-    // (`WINMAC_RANGE_FIX`, `WINMAC_RAIN_RANGE_FIX`).
+    // (`WINMAC_RANGE_FIX`, `WINMAC_RAIN_RANGE_FIX`), plus opt-in dynamic
+    // weather progression (`WINMAC_WEATHER_FIX=1`) and free-roam rain
+    // (`WINMAC_RAIN_FIX=1`).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { crate::title_fixes::install(build_hash.as_str(), image.base()) };
+    crate::weather::install(build_hash.as_str(), image.base());
+    crate::rain::install(
+        build_hash.as_str(),
+        image.base(),
+        image.info().size_of_image as usize,
+        crate::weather::installed(),
+    );
     // mac (`WINMAC_METAL_RT=1`): the title's calls into its ray-tracing structure
     // builder are observed.
     if winmac_hle::bvh::wanted() {

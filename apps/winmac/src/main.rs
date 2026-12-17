@@ -12,6 +12,8 @@ mod inspect;
 mod mips;
 #[cfg(windows)]
 mod prebuild;
+#[cfg(windows)]
+mod rain;
 mod replay;
 mod run;
 mod shader;
@@ -24,6 +26,8 @@ mod tables;
 #[cfg(windows)]
 mod translate;
 mod title_fixes;
+#[cfg(windows)]
+mod weather;
 
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
