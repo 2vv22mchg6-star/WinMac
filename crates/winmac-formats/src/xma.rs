@@ -696,6 +696,12 @@ mod kernels {
     }
 
     impl Kernels {
+        /// Whether synthesis runs the AVX2+FMA kernels (tests only).
+        #[cfg(all(test, target_arch = "x86_64"))]
+        pub(super) fn synthesis_simd(self) -> bool {
+            self.avx2_fma
+        }
+
         pub(super) fn configured() -> Self {
             static KERNELS: OnceLock<Kernels> = OnceLock::new();
             *KERNELS.get_or_init(|| Self::select(std::env::var("WINMAC_XMA_SIMD").ok().as_deref()))
@@ -2323,11 +2329,17 @@ mod tests {
         let auto = Kernels::select(None);
         assert_eq!(auto, Kernels::select(Some("1")));
         assert_eq!(scalar, Kernels::select(Some(" 0 ")));
+        // Synthesis needs AVX2 and FMA; PCM packing is SSE2 at least on x86-64, so the
+        // automatic choice always differs from the scalar opt-out there.
         #[cfg(target_arch = "x86_64")]
-        assert_eq!(
-            auto != scalar,
-            is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
-        );
+        {
+            assert!(!scalar.synthesis_simd());
+            assert_eq!(
+                auto.synthesis_simd(),
+                is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")
+            );
+            assert_ne!(auto, scalar);
+        }
         #[cfg(not(target_arch = "x86_64"))]
         assert_eq!(auto, scalar);
         assert_eq!(
