@@ -275,11 +275,53 @@ pub(crate) fn step(key: &str, by: isize) -> bool {
     true
 }
 
-/// Writes the file's text, through a new file put in its place.
-fn save(path: &Path, text: &str) -> std::io::Result<()> {
-    let new = path.with_extension("ini.new");
-    std::fs::write(&new, text)?;
-    std::fs::rename(&new, path)
+fn read_settings(path: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) if text.contains('\0') => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "settings.ini contains NUL bytes (expected UTF-8)",
+        )),
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Flush a private sibling file, then check that the source has not changed
+/// while writing. Never truncate a different writer's pending `.ini.new` file.
+fn save(path: &Path, previous: Option<&str>, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let new = path.with_extension(format!("ini.{}.{id}.new", std::process::id()));
+    let mut file = std::fs::File::create_new(&new)?;
+    let result = (|| {
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        if read_settings(path)?.as_deref() != previous {
+            return Err(std::io::Error::other("settings.ini changed while saving"));
+        }
+        std::fs::rename(&new, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(new);
+    }
+    result
+}
+
+/// A launcher edit or concurrent write can make the in-memory file stale.
+/// Apply only the changed F10 choice to the latest readable text on disk.
+fn save_choice(path: &Path, file: &mut file::File, def: &Setting, value: &str) -> std::io::Result<()> {
+    let previous = read_settings(path)?;
+    let mut pending = match &previous {
+        Some(text) => file::File::parse(text),
+        None => file::File::parse(&file.text()),
+    };
+    pending.set(def.key, value, def.page);
+    save(path, previous.as_deref(), &pending.text())?;
+    *file = pending;
+    Ok(())
 }
 
 /// Reads the settings file at `path`, writing it with its defaults first
@@ -288,11 +330,11 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
 /// panel (the native Metal one does, `winmac_gpu::overlay`); where none is
 /// drawn the menu's key does nothing, and the file alone sets the options.
 pub fn load(path: PathBuf, drawn: bool) {
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+    let text = match read_settings(&path) {
+        Ok(Some(text)) => text,
+        Ok(None) => {
             let text = file::default_text();
-            match save(&path, &text) {
+            match save(&path, None, &text) {
                 Ok(()) => println!("settings       {} written with its defaults", path.display()),
                 Err(e) => tracing::warn!("settings: {} not written ({e}), the defaults are used", path.display()),
             }
@@ -349,4 +391,63 @@ pub fn load(path: PathBuf, drawn: bool) {
     );
     opts.push(Opt { def: &options::TEST_SPEAKER, wanted: None });
     *state() = Some(State { path, file, opts, menu: menu::Menu::default(), drawn });
+}
+
+#[cfg(test)]
+mod persist_tests {
+    use super::*;
+
+    fn temp_settings_path(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("winmac-settings-test-{}-{tag}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("settings.ini")
+    }
+
+    #[test]
+    fn read_settings_rejects_nul_bytes_and_handles_missing() {
+        let path = temp_settings_path("nul");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(read_settings(&path).unwrap(), None);
+
+        std::fs::write(&path, b"frame_counter = on\0").unwrap();
+        let err = read_settings(&path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_rejects_stale_previous_snapshot() {
+        let path = temp_settings_path("stale");
+        std::fs::write(&path, "frame_counter = on\n").unwrap();
+        let err = save(&path, Some("frame_counter = off\n"), "frame_counter = default\n").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "frame_counter = on\n");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_choice_preserves_concurrent_disk_edits() {
+        let path = temp_settings_path("merge");
+        let initial = file::default_text();
+        std::fs::write(&path, &initial).unwrap();
+        let mut stale_in_mem = file::File::parse(&initial);
+
+        // Simulate an external editor (e.g. WinMac.app) changing another key on disk.
+        let mut disk = file::File::parse(&initial);
+        let other = &SETTINGS[0];
+        let target = &SETTINGS[1];
+        disk.set(other.key, other.choices[0].text, other.page);
+        std::fs::write(&path, disk.text()).unwrap();
+
+        // Now save an F10 choice for `target` using the stale in-memory file.
+        save_choice(&path, &mut stale_in_mem, target, target.choices[0].text).unwrap();
+
+        let final_text = std::fs::read_to_string(&path).unwrap();
+        let parsed = file::File::parse(&final_text);
+        let other_val = parsed.entries().find(|e| e.key == other.key).map(|e| e.value);
+        let target_val = parsed.entries().find(|e| e.key == target.key).map(|e| e.value);
+        assert_eq!(other_val, Some(other.choices[0].text));
+        assert_eq!(target_val, Some(target.choices[0].text));
+        let _ = std::fs::remove_file(&path);
+    }
 }
