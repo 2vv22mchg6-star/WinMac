@@ -136,6 +136,16 @@ pub struct SettingsManager {
     pub set_slot: usize,
 }
 
+/// Bounded append guard for the 47,500-entry instance array (`WINMAC_INSTANCE_LIST_GUARD=1`).
+#[derive(Debug, Clone, Copy)]
+pub struct InstanceList {
+    pub add: Function,
+    /// Start of the 32-byte records, relative to the image.
+    pub first: usize,
+    /// RVA of the next-record pointer immediately after the array.
+    pub end_at: usize,
+}
+
 /// The hooks in the title's code.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -171,6 +181,8 @@ pub struct Hooks {
     pub aim_vignette: Option<AimVignette>,
     /// The title's frame settings manager (for `motion_blur`, `motion_blur_limit`, `motion_blur_scale`).
     pub settings: Option<SettingsManager>,
+    /// Bounded append guard for the 47,500-entry instance array (`WINMAC_INSTANCE_LIST_GUARD=1`).
+    pub instance_list: Option<InstanceList>,
 }
 
 /// The title's density getters. Each returns a `f32` multiplier in `xmm0`; a detour runs the
@@ -396,6 +408,15 @@ const HOOKS: Hooks = Hooks {
         current_at: 0x848,
         pending_flag_at: 0x2488,
         set_slot: 0x40,
+    }),
+    instance_list: Some(InstanceList {
+        add: Function {
+            rva: 0x25E_6310,
+            entry: &[0x56, 0x57, 0x53, 0xB8, 0x20, 0x00, 0x00, 0x00],
+            rip_relative: &[],
+        },
+        first: 0x940_BFF0,
+        end_at: 0x957_F170,
     }),
 };
 

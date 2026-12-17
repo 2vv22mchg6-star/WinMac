@@ -716,6 +716,20 @@ pub fn run(
     crate::hooks::first_person(build_hash.as_str(), image.base());
     crate::hooks::aim_vignette(image.base());
     crate::hooks::title_settings(image.base());
+    crate::gi_ultra::install(build_hash.as_str(), image.base(), image.info().size_of_image as usize);
+    crate::hooks::install_instance_list_guard(
+        build_hash.as_str(),
+        image.base(),
+        image.info().size_of_image as usize,
+    );
+    if std::env::var("WINMAC_PARACHUTE_GUARD").as_deref() == Ok("1") {
+        if winmac_loader::enable_parachute_guard(build_hash.as_str(), image.base()) {
+            println!("parachute guard on (WINMAC_PARACHUTE_GUARD=1)");
+        } else {
+            println!("parachute guard not applied (unexpected build or bytes)");
+        }
+    }
+    crate::mods::load_mods();
     winmac_loader::report_crashes();
     winmac_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     winmac_hle::runtime::use_console_timers();
