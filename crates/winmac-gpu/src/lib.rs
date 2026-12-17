@@ -217,6 +217,7 @@ mod shader_replace;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod postfx;
+pub mod photo;
 #[cfg(windows)]
 mod shadow;
 #[cfg(any(windows, test))]
