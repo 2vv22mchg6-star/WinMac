@@ -276,7 +276,9 @@ pub(crate) fn present(
         note_present_on_submit(frame);
         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
+        let t0 = std::time::Instant::now();
         m.present(frame, size, tex_h, ov_h);
+        crate::advisor::record_frame(frame, t0.elapsed().as_secs_f64() * 1000.0);
         return;
     }
     {
@@ -894,7 +896,9 @@ fn workers() {
                         note_present_on_submit(frame);
                         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
                         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
+                        let t0 = std::time::Instant::now();
                         m.present(frame, size, tex_h, ov_h);
+                        crate::advisor::record_frame(frame, t0.elapsed().as_secs_f64() * 1000.0);
                         drop(texture);
                         drop(overlay);
                         let mut pending = PENDING_PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
