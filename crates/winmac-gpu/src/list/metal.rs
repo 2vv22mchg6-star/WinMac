@@ -476,46 +476,111 @@ fn root_view_note(hash: &str, why: usize, address: u64, len: u64, left: u64) {
     }
 }
 
+/// Per-list Metal recording storage: lock-free while the list is open
+/// (single exclusive recorder thread), with closed segments published under
+/// a `Mutex` for cross-thread queue submission (`segments()`).
+///
+/// See `NOTICE` for earlier GPL-3.0-or-later sources.
+///
+/// Soundness invariant:
+/// - `recording` (`UnsafeCell<Option<Recording>>`) is only ever accessed by
+///   the exclusive recording thread while the list is open (`Create` / `Reset`
+///   -> recording calls -> `Close`) and in `Drop` (when the COM refcount hits
+///   zero).
+/// - `segments()` never touches `recording`; it only locks `published`.
+/// - `close()` publishes `r.done.clone()` into `published` after closing, and
+///   `reset()` clears `published` before opening the next recording.
+pub(crate) struct MetalSlot {
+    recording: std::cell::UnsafeCell<Option<Recording>>,
+    published: std::sync::Mutex<Vec<Arc<Segment>>>,
+}
+
+// SAFETY: D3D12 guarantees an open command list has one exclusive recording
+// thread between `Create`/`Reset` and `Close`; `published` is synchronized by
+// a `Mutex` for cross-thread queue submission (`segments()`).
+unsafe impl Sync for MetalSlot {}
+
+impl MetalSlot {
+    pub(crate) fn new() -> Self {
+        Self {
+            recording: std::cell::UnsafeCell::new(None),
+            published: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Runs `f` on the list's `Recording` without locking.
+    ///
+    /// # Safety
+    /// Caller must be the single exclusive recording thread for this open list
+    /// and must not re-enter `with_recording_mut` on the same list.
+    #[inline]
+    unsafe fn with_recording_mut<R>(&self, f: impl FnOnce(&mut Recording) -> R) -> R {
+        // SAFETY: exclusive open-list recorder invariant upheld by caller.
+        let slot = unsafe { &mut *self.recording.get() };
+        let r = slot.get_or_insert_with(Recording::default);
+        f(r)
+    }
+
+    fn publish(&self, segments: Vec<Arc<Segment>>) {
+        *self.published.lock().unwrap_or_else(|e| e.into_inner()) = segments;
+    }
+
+    fn clear_published(&self) {
+        self.published
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    fn segments(&self) -> Vec<Arc<Segment>> {
+        self.published
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
 /// Runs `f` with list `this`'s recording for state-only methods (never calls
 /// `memory::translate`, so skips `collecting_into` and timing overhead).
 #[inline]
-fn with_state(this: This, f: impl FnOnce(&mut Recording)) {
-    // SAFETY: called from the list's own methods.
+fn with_state<R>(this: This, f: impl FnOnce(&mut Recording) -> R) -> R {
+    // SAFETY: called from the list's own methods on the exclusive recording
+    // thread while the list is open.
     let list = unsafe { &*this.cast::<List>() };
-    let mut r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
-    let r = r.get_or_insert_with(Recording::default);
-    f(&mut *r);
+    unsafe { list.metal.with_recording_mut(f) }
 }
 
 /// Runs `f` with list `this`'s recording for command methods that may resolve
 /// title memory, pinning wraps directly into the current segment's `Pins`.
 fn with(this: This, f: impl FnOnce(&mut Recording)) {
-    // SAFETY: called from the list's own methods.
+    // SAFETY: called from the list's own methods on the exclusive recording
+    // thread while the list is open.
     let list = unsafe { &*this.cast::<List>() };
-    let mut r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
-    let r = r.get_or_insert_with(Recording::default);
-    let epoch = crate::metal::memory::move_epoch();
-    if r.current.move_epoch == 0 {
-        r.current.move_epoch = epoch;
-        r.cache_epoch = epoch;
-    } else if r.cache_epoch != epoch {
-        r.wrap_cache = [None; 8];
-        r.root_cache = [None; 16];
-        r.cache_epoch = epoch;
+    unsafe {
+        list.metal.with_recording_mut(|r| {
+            let epoch = crate::metal::memory::move_epoch();
+            if r.current.move_epoch == 0 {
+                r.current.move_epoch = epoch;
+                r.cache_epoch = epoch;
+            } else if r.cache_epoch != epoch {
+                r.wrap_cache = [None; 8];
+                r.root_cache = [None; 16];
+                r.cache_epoch = epoch;
+            }
+            // Pin directly into `r.current.pins` so wraps already pinned by this
+            // segment never touch `PIN_STATE` again.
+            let mut pins = std::mem::take(&mut r.current.pins);
+            crate::metal::memory::collecting_into(&mut pins, || f(r));
+            r.current.pins = pins;
+        });
     }
-    // Pin directly into `r.current.pins` so wraps already pinned by this
-    // segment never touch `PIN_STATE` again.
-    let mut pins = std::mem::take(&mut r.current.pins);
-    crate::metal::memory::collecting_into(&mut pins, || f(&mut *r));
-    r.current.pins = pins;
 }
 
 /// The list's segments to submit: those it closed, in order.
 pub(crate) fn segments(this: This) -> Vec<Arc<Segment>> {
-    // SAFETY: the queue passes lists the title submits.
+    // SAFETY: the queue passes lists the title submits; reads only `published`.
     let list = unsafe { &*this.cast::<List>() };
-    let r = list.metal.lock().unwrap_or_else(|e| e.into_inner());
-    r.as_ref().map(|r| r.done.clone()).unwrap_or_default()
+    list.metal.segments()
 }
 
 impl Recording {
@@ -1927,7 +1992,13 @@ fn list_uploads(this: This) -> Vec<Arc<super::Upload>> {
 
 extern "system" fn close(this: This) -> crate::object::HRESULT {
     let uploads = list_uploads(this);
-    with_state(this, |r| r.close_with(uploads));
+    let done = with_state(this, |r| {
+        r.close_with(uploads);
+        r.done.clone()
+    });
+    // SAFETY: called from the list's own methods; publishes closed segments
+    // under the mutex for cross-thread queue submission (`segments()`).
+    unsafe { &*this.cast::<List>() }.metal.publish(done);
     crate::object::S_OK
 }
 
@@ -1935,8 +2006,9 @@ extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate:
     // Drop the list's upload references; any segments already submitted retain
     // their own `Arc<Upload>` clones until the GPU finishes running them.
     // SAFETY: called from the list's own methods.
-    let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    let old = std::mem::take(&mut *uploads.lock().unwrap_or_else(|e| e.into_inner()));
+    let list = unsafe { &*this.cast::<List>() };
+    let old = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+    list.metal.clear_published();
     with_state(this, |r| {
         let arg_buf = std::mem::take(&mut r.arg_buf);
         let stage_args = std::mem::take(&mut r.stage_args);
@@ -4518,5 +4590,93 @@ mod tests {
             as_floats(format::mtl::R32_FLOAT, [0, 2, 5, 10]),
             [0.0, 2.0, 5.0, 10.0]
         );
+    }
+
+    #[test]
+    fn metal_slot_reset_record_close_segments_reuse() {
+        let slot = MetalSlot::new();
+        assert!(slot.segments().is_empty());
+
+        // First recording: open -> record -> close -> publish.
+        let done = unsafe {
+            slot.with_recording_mut(|r| {
+                r.pipeline = 0x1234;
+                r.arg_buf.reserve(64);
+                r.current.stream.barrier();
+                r.close_with(Vec::new());
+                r.done.clone()
+            })
+        };
+        assert_eq!(done.len(), 1);
+        assert!(slot.segments().is_empty(), "not visible until publish");
+        slot.publish(done);
+        let first = slot.segments();
+        assert_eq!(first.len(), 1);
+
+        // Reset clears published segments while retaining scratch capacity.
+        slot.clear_published();
+        assert!(slot.segments().is_empty());
+        let cap_after_reset = unsafe {
+            slot.with_recording_mut(|r| {
+                let arg_buf = std::mem::take(&mut r.arg_buf);
+                let stage_args = std::mem::take(&mut r.stage_args);
+                let mut arg_places = std::mem::take(&mut r.arg_places);
+                arg_places.clear();
+                *r = Recording {
+                    pipeline: 0x5678,
+                    arg_buf,
+                    arg_places,
+                    stage_args,
+                    ..Default::default()
+                };
+                r.arg_buf.capacity()
+            })
+        };
+        assert!(cap_after_reset >= 64);
+
+        // Second recording publishes fresh segments without affecting `first`.
+        let done2 = unsafe {
+            slot.with_recording_mut(|r| {
+                assert_eq!(r.pipeline, 0x5678);
+                r.current.stream.barrier();
+                r.close_with(Vec::new());
+                r.done.clone()
+            })
+        };
+        slot.publish(done2);
+        let second = slot.segments();
+        assert_eq!(second.len(), 1);
+        assert!(!Arc::ptr_eq(&first[0], &second[0]));
+    }
+
+    #[test]
+    fn metal_slot_concurrent_segments_reads_after_close() {
+        let slot = MetalSlot::new();
+        let done = unsafe {
+            slot.with_recording_mut(|r| {
+                r.current.stream.barrier();
+                r.close_with(Vec::new());
+                r.done.clone()
+            })
+        };
+        let expected = Arc::as_ptr(&done[0]) as usize;
+        slot.publish(done);
+
+        std::thread::scope(|scope| {
+            let slot = &slot;
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                handles.push(scope.spawn(move || {
+                    for _ in 0..64 {
+                        let segs = slot.segments();
+                        assert_eq!(segs.len(), 1);
+                        assert_eq!(Arc::as_ptr(&segs[0]) as usize, expected);
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
     }
 }
