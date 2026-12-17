@@ -443,21 +443,67 @@ pub fn run(
             Err(why) => println!("time step      not applied: {why}"),
         }
     }
-    // The title's output size, one of its display modes (winmac_loader::resolution); off unless asked
-    // for.
-    if let Ok(asked) = std::env::var(winmac_loader::resolution::SWITCH) {
-        let series_s = matches!(console, Console::SeriesS);
-        match crate::tables::resolution(None) {
-            Ok((table, origin)) => match winmac_loader::resolution::wanted(&asked, &table, series_s)
-                .and_then(|(w, h)| winmac_loader::resolution::patch(image.base() as u64, w, h, &table).map(|()| (w, h)))
-            {
-                Ok((w, h)) => println!(
+    // The title's output size: standard 16:9 display modes use winmac_loader::resolution
+    // (unless WINMAC_ULTRAWIDE is set); arbitrary 16:10 / ultrawide / non-standard sizes
+    // (or WINMAC_ULTRAWIDE=1) use winmac_ultrawide instead so their code caves at 0x05F4_0966
+    // never collide.
+    let ultrawide_env = std::env::var("WINMAC_ULTRAWIDE")
+        .is_ok_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false" | "no"));
+    let output_env = std::env::var(winmac_loader::resolution::SWITCH).ok();
+    let series_s = matches!(console, Console::SeriesS);
+    if let Some(asked) = output_env {
+        let standard = if ultrawide_env {
+            None
+        } else {
+            crate::tables::resolution(None).ok().and_then(|(table, origin)| {
+                winmac_loader::resolution::wanted(&asked, &table, series_s).ok().map(|size| (table, origin, size))
+            })
+        };
+        if let Some((table, origin, (w, h))) = standard {
+            match winmac_loader::resolution::patch(image.base() as u64, w, h, &table) {
+                Ok(()) => println!(
                     "resolution     on: the title's output is {w}x{h} ({}, {origin})",
                     winmac_loader::resolution::SWITCH
                 ),
                 Err(why) => println!("resolution     not applied: {why} ({origin})"),
-            },
-            Err(why) => println!("resolution     not applied: {why}"),
+            }
+        } else if let Some((w, h)) = winmac_ultrawide::parse_res(&asked) {
+            match winmac_ultrawide::apply_to_image(
+                image.base() as usize,
+                cfg.data_dir.clone(),
+                Some(title_dir.to_path_buf()),
+                Some((w, h)),
+            ) {
+                Ok(applied) => println!(
+                    "resolution     on: the title's output is {w}x{h} via ultrawide/16:10 ({} patches, {})",
+                    applied.patch_count,
+                    winmac_loader::resolution::SWITCH
+                ),
+                Err(why) => println!("resolution     not applied: {why}"),
+            }
+        } else {
+            match crate::tables::resolution(None) {
+                Ok((table, origin)) => match winmac_loader::resolution::wanted(&asked, &table, series_s) {
+                    Ok(_) => unreachable!(),
+                    Err(why) => println!("resolution     not applied: {why} ({origin})"),
+                },
+                Err(why) => println!("resolution     not applied: {why}"),
+            }
+        }
+    } else if ultrawide_env {
+        match winmac_ultrawide::apply_to_image(
+            image.base() as usize,
+            cfg.data_dir.clone(),
+            Some(title_dir.to_path_buf()),
+            None,
+        ) {
+            Ok(applied) => println!(
+                "ultrawide      on: {:?} ({} patches, {})",
+                applied.res,
+                applied.patch_count,
+                applied.ini.display()
+            ),
+            Err(why) => println!("ultrawide      not applied: {why}"),
         }
     }
     let resolver = HleResolver::new(if strict {
