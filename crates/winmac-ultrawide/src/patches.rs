@@ -1427,4 +1427,3 @@ mod pool_tests {
         assert!(hosted.iter().any(|p| p.0 == 0x224352b) && hosted.iter().any(|p| p.0 == super::FALLBACK));
     }
 }
-

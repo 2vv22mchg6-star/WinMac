@@ -1018,6 +1018,7 @@ dependencies = [
 name = "winmac-hle"
 version = "0.1.9"
 dependencies = [
+ "fast-bcpack",
  "miniz_oxide",
  "opus-pure",
  "tempfile",

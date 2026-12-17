@@ -2847,13 +2847,13 @@ mod tests {
     #[test]
     fn zlib_then_bcpack() {
         with_test_tables();
-        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&BC4_STREAM, 6);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(bc4_stream(), 6);
         let (_dir, file) = file_with(&packed);
         let (queue, array) = (new_queue(0), status_array(1));
         let mut out = [0u8; 16];
         let options = ZLIB | 4 << 1;
         let mut r = request(options, out.as_mut_ptr().cast(), 16, file, 0, packed.len());
-        r.intermediate_size = BC4_STREAM.len() as u32;
+        r.intermediate_size = bc4_stream().len() as u32;
         enqueue(queue, &r);
         enqueue_status(queue, array, 0);
         void(queue, 0x30);
@@ -2864,7 +2864,7 @@ mod tests {
     #[test]
     fn staging_bounds_zlib_bcpack_intermediates_from_memory() {
         with_test_tables();
-        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&BC4_STREAM, 6);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(bc4_stream(), 6);
         let mut outputs = [[0u8; 16]; 2];
         let mut l = lanes(STAGING);
         l.lanes.insert(0, Lane::new(0, 64));
@@ -2896,47 +2896,32 @@ mod tests {
         assert_eq!(outputs[1], bc4_blocks());
     }
 
-    /// BCPack tables we made (uniform models; BC4 index pairs: low 3 bits,
-    /// next 3 bits), in a folder kept for the test process.
+    /// A BCPack table file with the console's rANS models (the only ones the
+    /// decoder takes) and random tables of the right shapes, in a folder kept
+    /// for the test process.
     fn with_test_tables() {
         static DIR: OnceLock<()> = OnceLock::new();
         DIR.get_or_init(|| {
-            let mut t = Vec::new();
-            for m in 0..128 {
-                let g = m / 16;
-                for b in 0..9 {
-                    let f: u16 = if b < g + 2 { 1 << (15 - g) } else { 0 };
-                    t.extend_from_slice(&f.to_le_bytes());
-                }
-            }
-            t.extend([0; 256 + 64 + 256]);
-            t.extend((0..64u8).map(|v| (v & 7) | (v >> 3) << 4));
-            t.resize(bcpack::TABLES_SIZE, 0);
             let dir = tempfile::tempdir().unwrap().keep();
-            std::fs::write(dir.join("tables.bin"), t).unwrap();
+            std::fs::write(dir.join("tables.bin"), fast_bcpack::encode::synthetic_tables(1)).unwrap();
             use_bcpack_tables(dir);
         });
     }
 
-    /// Two BC4 blocks from the format's test encoder: endpoints 10, -3 with
-    /// indices p -> p & 7, then the same block plus 1 everywhere.
-    const BC4_STREAM: [u8; 88] = [
-        0, 0, 0, 0, 0, 0, 0, 0, 5, 5, 5, 5, 4, 4, 4, 4, 1, 1, 1, 1, 0x10, 0x10, 0x10, 0x10, 2, 1,
-        0, 0, 0, 0, 0, 0, 0, 0, 0x14, 5, 0x20, 0x68, 0xb0, 0xf8, 3, 3, 2, 2, 0x24, 0x24, 0x24,
-        0x24, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 0x10, 0x10, 0x10, 0x10, 0, 0, 0, 0,
-        0x20, 0x68, 0xb0, 0xf8, 0x24, 0x24, 0x24, 0x24, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
+    /// Two BC4 blocks from the BCPack crate's encoder, for the test tables.
+    fn bc4_stream() -> &'static [u8] {
+        static STREAM: OnceLock<Vec<u8>> = OnceLock::new();
+        STREAM.get_or_init(|| {
+            let tables = fast_bcpack::Tables::parse(&fast_bcpack::encode::synthetic_tables(1)).unwrap();
+            fast_bcpack::encode::synthetic(fast_bcpack::format::Mode::Bc4, 7, 2, 4, &tables).0
+        })
+    }
 
-    /// What `BC4_STREAM` unpacks to.
+    /// What `bc4_stream` unpacks to, decoded directly.
     fn bc4_blocks() -> [u8; 16] {
-        let code = [0u64, 2, 3, 4, 5, 6, 7, 1];
-        let block = |e0: u64, e1: u64, add: usize| {
-            let bits = (0..16).fold(0, |a, p| a | code[(p + add) & 7] << (16 + 3 * p));
-            (e0 | e1 << 8 | bits).to_le_bytes()
-        };
+        let tables = bcpack::Tables::parse(&fast_bcpack::encode::synthetic_tables(1)).unwrap();
         let mut out = [0; 16];
-        out[..8].copy_from_slice(&block(138, 125, 0));
-        out[8..].copy_from_slice(&block(139, 126, 1));
+        bcpack::decode(4, bc4_stream(), &mut out, &tables).unwrap();
         out
     }
 
@@ -2944,13 +2929,13 @@ mod tests {
     fn bcpack_requests_unpack_into_the_destination() {
         with_test_tables();
         let mut contents = pattern(100);
-        contents.extend_from_slice(&BC4_STREAM);
+        contents.extend_from_slice(bc4_stream());
         let (_dir, file) = file_with(&contents);
         let (queue, array) = (new_queue(0), status_array(1));
         let mut out = [0u8; 16];
         enqueue(
             queue,
-            &request(4 << 1, out.as_mut_ptr().cast(), 16, file, 100, 88),
+            &request(4 << 1, out.as_mut_ptr().cast(), 16, file, 100, bc4_stream().len() as _),
         );
         enqueue_status(queue, array, 0);
         void(queue, 0x30);

@@ -1167,11 +1167,12 @@ mod tests {
         let other_mgr = managers[1].as_ptr() as usize;
         let mut state = State::default();
 
-        // Back just the span between the first and last fixed RVAs. Keep the
-        // installed SITE and process-wide settings untouched during tests.
-        let mut image = vec![0u64; (INTERP - RAIN_FX_OVERRIDE) / 8 + 1];
+        // Back the image from its base up to the last fixed RVA (zeroed pages, taken lazily), so
+        // the base is a real address: a heap pointer less RAIN_FX_OVERRIDE can wrap below zero.
+        // Keep the installed SITE and process-wide settings untouched during tests.
+        let mut image = vec![0u64; INTERP / 8 + 1];
         let site = Site {
-            base: image.as_mut_ptr() as usize - RAIN_FX_OVERRIDE,
+            base: image.as_mut_ptr() as usize,
             globals: WeatherGlobals {
                 on_mission_flag: RAIN_FX_OVERRIDE + 4,
                 atmos_preset_mgr_ptr: RAIN_FX_OVERRIDE + 8,
