@@ -4,9 +4,11 @@
 //! the user's cache directory (outside the repository).
 
 mod census;
+mod gi_ultra;
 #[cfg(windows)]
 mod hooks;
 mod inspect;
+mod mods;
 // The title's mip streaming replaced whole (`WINMAC_MIPS_ON_CARD`).
 #[cfg(windows)]
 mod mips;
