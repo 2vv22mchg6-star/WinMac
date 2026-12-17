@@ -38,6 +38,17 @@ pub const STRUCTURES: u8 = 4;
 /// translation's the same way.
 pub const USER_STRUCTURE: u32 = 0x4c41_0105;
 
+/// The root UAVs of a program that reads its hits' vertices
+/// (`ir::sites::Field::TriangleVertex`), as the host binds them for a
+/// replacement whose structure view is declared with `positions`
+/// (`winmac_gpu::shader_replace`): `u<SLOT_INSTANCES + k> space1`, the
+/// instance array of the top level at `t<SLOT_STRUCTURE + k>` (per instance
+/// index, the pool offset of the copy of its bottom level's triangles, or
+/// [`NO_COPY`]), and `u<SLOT_POOL> space1`, the pool of the copies.
+pub const SLOT_INSTANCES: u8 = 248;
+pub const SLOT_POOL: u8 = 254;
+pub const NO_COPY: u32 = 0xffff_ffff;
+
 /// A query and the structure it traces.
 pub(crate) struct Planned {
     pub query: Query,
@@ -55,7 +66,9 @@ pub(crate) struct Planned {
 }
 
 /// The node pointer a query of number `id` leaves: a triangle's (kind 1),
-/// not 0, with the query's number in the node's index.
+/// not 0, with the query's number in the node's index. (The kind is what
+/// places a hit's vertices in the node's slots: `lower::bvh`,
+/// `Field::TriangleVertex`.)
 pub(crate) fn pointer(id: u32) -> u32 {
     1 + 8 * id
 }

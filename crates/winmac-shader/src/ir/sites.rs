@@ -122,7 +122,33 @@ pub enum Field {
     TriangleGeometry,
     /// Triangle +52 or +56 by the pointer's kind: the primitive's index.
     TrianglePrimitive,
+    /// Instance +0, +16 or +32, four dwords: row 0, 1 or 2 of the
+    /// instance's transform from its bottom level's space to the world
+    /// (as a D3D12 instance has it).
+    InstanceTransform(u8),
+    /// Triangle +60: an order byte per triangle of the node, which picks
+    /// the three of the node's vertex slots the triangle's vertices are in.
+    /// The same byte for every triangle of a query's node
+    /// ([`TRIANGLE_ORDER`]).
+    TriangleOrder,
+    /// The bottom level's own +60: how its vertices are scaled and turned.
+    /// Neither ([`BOTTOM_FRAME`]): the host's copy holds them as they are.
+    BottomFrame,
+    /// Triangle + 12 x slot, three dwords: the vertex in that slot of the
+    /// node (the slot is in the address, which the code makes of the order
+    /// byte and the pointer's kind).
+    TriangleVertex,
 }
+
+/// What [`Field::TriangleOrder`] reads: the order byte `0x09` for each of
+/// the node's triangles. Its bits 1:0 (1) and 3:2 (2) name the second and
+/// third vertex among the three slots of the triangle's kind, and the first
+/// is the one left (0): the kind's slots hold the triangle's vertices in the
+/// order of its indices.
+pub const TRIANGLE_ORDER: u32 = 0x0909_0909;
+/// What [`Field::BottomFrame`] reads: no scale (the three exponent bytes
+/// 0x7F, with bit 31 clear nothing is scaled) and no frame (bits 29:24 0).
+pub const BOTTOM_FRAME: u32 = 0x007f_7f7f;
 
 /// What a walk leaves in a result register, read from where the values the
 /// loop puts there come from. A node test's four result dwords are, for a
@@ -2095,6 +2121,11 @@ enum Abs {
     /// of the constants `off`, and bases that are not told (the structure's
     /// address). `kinded`: the constant was picked by the node's kind.
     Sum { node: Option<Level>, off: Vec<u32>, kinded: bool },
+    /// The bottom level's address: what the committed instance's +60
+    /// holds, or that shifted left 8.
+    Root,
+    /// It plus one of these constants: a field of the bottom level's own.
+    Header(Vec<u32>),
     /// Anything else: taken as a base.
     Base,
 }
@@ -2103,9 +2134,9 @@ impl Abs {
     fn sum(&self) -> Option<(Option<Level>, Vec<u32>, bool)> {
         match self {
             Abs::Const(k) => Some((None, k.clone(), false)),
-            Abs::Base => Some((None, vec![0], false)),
+            Abs::Base | Abs::Root => Some((None, vec![0], false)),
             Abs::Sum { node, off, kinded } => Some((*node, off.clone(), *kinded)),
-            Abs::Ptr(_) | Abs::Index(_) | Abs::Kind(_) => None,
+            Abs::Ptr(_) | Abs::Index(_) | Abs::Kind(_) | Abs::Header(_) => None,
         }
     }
 }
@@ -2116,6 +2147,16 @@ fn scalar_address(name: &str) -> bool {
 }
 
 fn plus(a: &Abs, b: &Abs) -> Abs {
+    match (a, b) {
+        (Abs::Root, Abs::Const(k)) | (Abs::Const(k), Abs::Root) => return Abs::Header(k.clone()),
+        (Abs::Header(h), Abs::Const(k)) | (Abs::Const(k), Abs::Header(h)) if h.len() * k.len() <= 16 => {
+            let mut off: Vec<u32> = h.iter().flat_map(|x| k.iter().map(move |y| x.wrapping_add(*y))).collect();
+            off.sort_unstable();
+            off.dedup();
+            return Abs::Header(off);
+        }
+        _ => {}
+    }
     let (Some((an, ao, ak)), Some((bn, bo, bk))) = (a.sum(), b.sum()) else {
         return Abs::Base;
     };
@@ -2175,6 +2216,22 @@ fn node_reads(
                 }
                 if told.len() == 1 { told.remove(0) } else { Abs::Base }
             }
+            // The bottom level's address: the dword at the instance's +60.
+            Some(&Made::Inst(b, i)) if !body.contains(&b) && p.blocks[b].insts[i].name() == "global_load_dword" => {
+                let inst = &p.blocks[b].insts[i];
+                let at = match &inst.fields {
+                    Fields::Flat { addr: Some(Operand::Vector { reg, .. }), saddr, offset, .. }
+                        if !matches!(saddr, Some(Operand::Scalar { code, .. }) if *code != crate::gfx10::NULL) =>
+                    {
+                        inst.read(Reg::V(*reg)).map(|x| (eval(p, flow, body, left, memo, x, depth + 1), *offset as i32 as u32))
+                    }
+                    _ => None,
+                };
+                match at.map(|(at, offset)| plus(&at, &Abs::Const(vec![offset]))) {
+                    Some(Abs::Sum { node: Some(Level::Top), off, kinded: false }) if off == [60] => Abs::Root,
+                    _ => Abs::Base,
+                }
+            }
             // (Also in the walk's lost code where the instruction is scalar
             // arithmetic: a walk of two node tests makes the instance
             // node's address there, for the whole wave.)
@@ -2210,6 +2267,7 @@ fn node_reads(
                     ("v_lshlrev_b64", Some(Abs::Const(k)), Some(Abs::Index(l))) if k == [6] && low => {
                         Abs::Sum { node: Some(l), off: vec![0], kinded: false }
                     }
+                    ("v_lshlrev_b64", Some(Abs::Const(k)), Some(Abs::Root)) if k == [8] && low => Abs::Root,
                     // `kind * 4 + c`: the field's offset by the node's kind.
                     ("v_lshl_add_u32", Some(Abs::Kind(_)), Some(Abs::Const(k))) if k == [2] => match src.get(2).map(|o| of(o, memo)) {
                         Some(Abs::Const(c)) if c.len() == 1 => Abs::Sum { node: None, off: vec![c[0], c[0] + 4], kinded: true },
@@ -2323,28 +2381,34 @@ fn node_reads(
                     return None;
                 };
                 let based = matches!(saddr, Some(Operand::Scalar { code, .. }) if *code != crate::gfx10::NULL);
-                if name != "global_load_dword" || based {
-                    #[cfg(test)]
-                    if std::env::var("SITES_DEBUG").is_ok() {
-                        let at = eval(p, flow, body, left, &mut memo, inst.read(Reg::V(*reg))?, 0);
-                        eprintln!("node load at {:#x}: {name} of {:?} + {}", inst.machine.offset, at, offset);
-                    }
-                    return None;
-                }
                 let at = eval(p, flow, body, left, &mut memo, inst.read(Reg::V(*reg))?, 0);
                 #[cfg(test)]
                 if std::env::var("SITES_DEBUG").is_ok() {
-                    eprintln!("node load at {:#x}: {:?} + {}", inst.machine.offset, at, offset);
+                    eprintln!("node load at {:#x}: {name} of {:?} + {}", inst.machine.offset, at, offset);
                 }
-                let (node, off, kinded) = plus(&at, &Abs::Const(vec![*offset as i32 as u32])).sum()?;
-                let field = match (node?, &off[..], kinded) {
-                    (Level::Top, [60], false) => Field::InstanceBase,
-                    (Level::Top, [112], false) => Field::InstanceIndex,
-                    (Level::Top, [52], false) => Field::InstanceContribution,
-                    (Level::Top, [48], false) => Field::InstanceId,
-                    (Level::Bottom, [48], false) => Field::TriangleGeometry,
-                    (Level::Bottom, [52, 56], true) => Field::TrianglePrimitive,
-                    _ => return None,
+                if based {
+                    return None;
+                }
+                let at = plus(&at, &Abs::Const(vec![*offset as i32 as u32]));
+                let field = match (name, &at) {
+                    ("global_load_dword", Abs::Header(off)) if off[..] == [60] => Field::BottomFrame,
+                    _ => {
+                        let (node, off, kinded) = at.sum()?;
+                        match (name, node?, &off[..], kinded) {
+                            ("global_load_dword", Level::Top, [60], false) => Field::InstanceBase,
+                            ("global_load_dword", Level::Top, [112], false) => Field::InstanceIndex,
+                            ("global_load_dword", Level::Top, [52], false) => Field::InstanceContribution,
+                            ("global_load_dword", Level::Top, [48], false) => Field::InstanceId,
+                            ("global_load_dword", Level::Bottom, [48], false) => Field::TriangleGeometry,
+                            ("global_load_dword", Level::Bottom, [52, 56], true) => Field::TrianglePrimitive,
+                            ("global_load_dword", Level::Bottom, [60], false) => Field::TriangleOrder,
+                            ("global_load_dwordx4", Level::Top, &[row @ (0 | 16 | 32)], false) => Field::InstanceTransform((row / 16) as u8),
+                            // (The slot's 12 bytes times its number are not
+                            // told: a base, as the bottom level's address.)
+                            ("global_load_dwordx3", Level::Bottom, [0], false) => Field::TriangleVertex,
+                            _ => return None,
+                        }
+                    }
                 };
                 fields.insert(inst.machine.offset, field);
                 // The bottom level's address goes on into the triangle
@@ -2356,6 +2420,12 @@ fn node_reads(
                         }
                     }
                 }
+                continue;
+            }
+            // A number made of the node's kind (a shift count, an index
+            // into a table of the kinds' vertex slots): nothing of the
+            // node's address, and not followed.
+            if name == "v_lshlrev_b32" && matches!(eval(p, flow, body, left, &mut memo, v, 0), Abs::Kind(_)) {
                 continue;
             }
             // A copy of it, its kind or flag bits, or an address made of it.

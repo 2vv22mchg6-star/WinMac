@@ -604,7 +604,7 @@ impl Lower<'_> {
         let eight = self.s.m.i32(8);
         let word = self.s.m.bin(join, Bin::Shl, geometry, eight);
         let word = self.s.m.bin(join, Bin::Or, word, opaque);
-        let order = self.s.m.i32(0x0909_0909);
+        let order = self.s.m.i32(crate::ir::sites::TRIANGLE_ORDER);
         // A node pointer: 1 while there is a triangle, 0 when the walk is
         // over (it ends at the top level, in no instance).
         let pointer = self.s.m.i32(crate::emit::queries::pointer(q.id));
@@ -710,35 +710,140 @@ impl Lower<'_> {
             handles.push((rq, id));
         }
         let rq = handles[0].0;
-        let Fields::Flat { dst: Some(Operand::Vector { reg, .. }), .. } = inst.fields else {
+        let Fields::Flat { dst: Some(Operand::Vector { reg, .. }), addr, .. } = inst.fields else {
             return Err("a global load result");
         };
         let guard = self.guard(b, i)?;
+        // A vertex: the slot's bytes in the node are the low bits of the
+        // address (a node is 64 bytes, at a multiple of 64 from its
+        // structure's address, which is 0).
+        let vertex = if field == Field::TriangleVertex {
+            let Some(Operand::Vector { reg: at, .. }) = addr else {
+                return Err("a vertex load's address");
+            };
+            let at = inst.read(Reg::V(at)).ok_or("a vertex load's address")?;
+            let at = self.i32_of(at)?;
+            let low = self.s.m.i32(63);
+            Some(self.s.m.bin(self.cur, Bin::And, at, low))
+        } else {
+            None
+        };
         // Only in the lanes the load ran in: a query that was not traced,
         // or committed nothing, has no field to read.
         let guarded = self.begin_guarded(guard);
         let i32t = self.s.t.i32;
-        // The field of the committed hit (`false`) or of the candidate.
-        let of = |l: &mut Self, candidate: bool, rq: V| -> V {
+        let f32t = self.s.t.f32;
+        // The dwords of the field of the committed hit (`false`) or of the
+        // candidate, of the query `rq` whose structure is view `k`.
+        let of = |l: &mut Self, candidate: bool, rq: V, k: u8| -> Vec<V> {
             let c = l.cur;
-            let state = |l: &mut Self, opcode: u32| l.s.op(c, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, opcode, &[rq]);
+            let state = |l: &mut Self, opcode: u32| l.s.op(l.cur, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, opcode, &[rq]);
             match field {
-                Field::InstanceBase => l.s.m.i32(0),
+                Field::InstanceBase => vec![l.s.m.i32(0)],
                 // CommittedInstanceIndex / CandidateInstanceIndex.
-                Field::InstanceIndex => state(l, if candidate { 201 } else { 207 }),
+                Field::InstanceIndex => vec![state(l, if candidate { 201 } else { 207 })],
                 // InstanceID.
-                Field::InstanceId => state(l, if candidate { 202 } else { 208 }),
+                Field::InstanceId => vec![state(l, if candidate { 202 } else { 208 })],
                 // InstanceContributionToHitGroupIndex.
-                Field::InstanceContribution => state(l, if candidate { 214 } else { 215 }),
+                Field::InstanceContribution => vec![state(l, if candidate { 214 } else { 215 })],
                 // GeometryIndex, in the node's place: above its low byte.
                 Field::TriangleGeometry => {
                     let g = state(l, if candidate { 203 } else { 209 });
                     let eight = l.s.m.i32(8);
-                    l.s.m.bin(c, Bin::Shl, g, eight)
+                    vec![l.s.m.bin(c, Bin::Shl, g, eight)]
                 }
                 // PrimitiveIndex.
-                Field::TrianglePrimitive => state(l, if candidate { 204 } else { 210 }),
+                Field::TrianglePrimitive => vec![state(l, if candidate { 204 } else { 210 })],
+                // A row of CommittedObjectToWorld3x4 /
+                // CandidateObjectToWorld3x4.
+                Field::InstanceTransform(row) => {
+                    let opcode = if candidate { 186 } else { 188 };
+                    let row = l.s.m.i32(u32::from(row));
+                    (0..4)
+                        .map(|col| {
+                            let col = l.s.m.i8(col);
+                            let x = l.s.op(c, "rayQuery_StateMatrix.f32", Attr::ReadOnly, f32t, opcode, &[rq, row, col]);
+                            l.as_int(x)
+                        })
+                        .collect()
+                }
+                Field::TriangleOrder => vec![l.s.m.i32(crate::ir::sites::TRIANGLE_ORDER)],
+                Field::BottomFrame => vec![l.s.m.i32(crate::ir::sites::BOTTOM_FRAME)],
+                // The vertex in the slot, from the host's copy of the
+                // bottom level's triangles (`winmac_gpu::rt`, `Range`; the
+                // host binds the top level's instance array and the pool
+                // as for a replacement that declares the view with
+                // `positions`). A copy: dword 0 the geometries G, dwords 1
+                // to G each geometry's first triangle, dword G + 1 the
+                // triangles, then 36 bytes a triangle, its vertices in the
+                // order of its indices. A query's triangle is of kind 1,
+                // whose vertices 0, 1 and 2 are in the node's slots 1, 3
+                // and 2. A hit whose bottom level has no copy, or whose
+                // triangle is not in it, reads zeros.
+                Field::TriangleVertex => {
+                    use crate::emit::queries::{NO_COPY, SLOT_INSTANCES, SLOT_POOL};
+                    let slot = vertex.expect("made above");
+                    let instances = l.s.root_uav_handle(SLOT_INSTANCES + k, false);
+                    let pool = l.s.root_uav_handle(SLOT_POOL, false);
+                    let instance = state(l, if candidate { 201 } else { 207 });
+                    let geometry = state(l, if candidate { 203 } else { 209 });
+                    let primitive = state(l, if candidate { 204 } else { 210 });
+                    let (zero, four) = (l.s.m.i32(0), l.s.m.i32(4));
+                    let at = l.s.m.bin(l.cur, Bin::Mul, instance, four);
+                    let copy = l.raw_dword(instances, at);
+                    let none = l.s.m.i32(NO_COPY);
+                    let has = l.s.m.cmp(l.cur, pred::NE, copy, none);
+                    let with_copy = l.begin_guarded(Some(has));
+                    let geometries = l.raw_dword(pool, copy);
+                    let in_copy = l.s.m.cmp(l.cur, pred::IULT, geometry, geometries);
+                    let with_geometry = l.begin_guarded(Some(in_copy));
+                    let c = l.cur;
+                    let g4 = l.s.m.bin(c, Bin::Mul, geometry, four);
+                    let g4 = l.s.m.bin(c, Bin::Add, g4, four);
+                    let firsts = l.s.m.bin(c, Bin::Add, copy, g4);
+                    let (first, next) = l.raw_pair(pool, firsts);
+                    let count = l.s.m.bin(c, Bin::Sub, next, first);
+                    let in_geometry = l.s.m.cmp(c, pred::IULT, primitive, count);
+                    let with_triangle = l.begin_guarded(Some(in_geometry));
+                    let c = l.cur;
+                    // Slot 1 (byte 12) vertex 0, slot 3 (36) vertex 1,
+                    // slot 2 (24) vertex 2.
+                    let (b12, b24, b36) = (l.s.m.i32(12), l.s.m.i32(24), l.s.m.i32(36));
+                    let is0 = l.s.m.cmp(c, pred::EQ, slot, b12);
+                    let is1 = l.s.m.cmp(c, pred::EQ, slot, b36);
+                    let v = l.s.m.select(c, is1, b12, b24);
+                    let v = l.s.m.select(c, is0, zero, v);
+                    let two = l.s.m.i32(2);
+                    let header = l.s.m.bin(c, Bin::Add, geometries, two);
+                    let header = l.s.m.bin(c, Bin::Mul, header, four);
+                    let n = l.s.m.bin(c, Bin::Add, first, primitive);
+                    let n = l.s.m.bin(c, Bin::Mul, n, b36);
+                    let at = l.s.m.bin(c, Bin::Add, copy, header);
+                    let at = l.s.m.bin(c, Bin::Add, at, n);
+                    let at = l.s.m.bin(c, Bin::Add, at, v);
+                    let (u, mask, al) = (l.s.m.undef(i32t), l.s.m.i8(7), four);
+                    let r = l.raw_buffer_load(c, &[pool, at, u, mask, al]);
+                    let mut xyz = Vec::new();
+                    for d in 0..3 {
+                        let x = l.s.m.extract(c, r, d);
+                        xyz.push(l.as_int(x));
+                    }
+                    for at in [with_triangle, with_geometry, with_copy] {
+                        let pairs: Vec<(V, V)> = xyz.iter().map(|&x| (x, zero)).collect();
+                        xyz = l.end_guarded(at, &pairs);
+                    }
+                    xyz
+                }
             }
+        };
+        // The structure view of each query.
+        let view = |at: usize| -> u8 {
+            crate::emit::queries::current().and_then(|plan| plan.queries.iter().find(|q| q.query.at == at).map(|q| q.k)).unwrap_or(0)
+        };
+        let views: Vec<u8> = queries.iter().map(|q| view(q.0)).collect();
+        let zeros = |l: &mut Self, xs: &[V]| -> Vec<(V, V)> {
+            let zero = l.s.m.i32(0);
+            xs.iter().map(|&x| (x, zero)).collect()
         };
         let x = if candidate {
             // Inside the loop of a walk whose candidate code stays: the
@@ -746,39 +851,46 @@ impl Lower<'_> {
             // hit (the query has no candidate then), the committed hit's.
             let pass = inst.read(crate::ir::sites::SCRATCH).ok_or("a candidate's field read with no pass")?;
             let pass = self.i32_of(pass)?;
-            let (zero, two) = (self.s.m.i32(0), self.s.m.i32(2));
+            // (0 before 2, as the constants were first numbered.)
+            let (_, two) = (self.s.m.i32(0), self.s.m.i32(2));
             let last = self.s.m.cmp(self.cur, pred::EQ, pass, two);
             let one = self.s.m.i32(1);
             let stepping = self.s.m.cmp(self.cur, pred::EQ, pass, one);
             let at_last = self.begin_guarded(Some(last));
-            let committed = of(self, false, rq);
-            let committed = self.end_guarded(at_last, &[(committed, zero)])[0];
+            let committed = of(self, false, rq, views[0]);
+            let pairs = zeros(self, &committed);
+            let committed = self.end_guarded(at_last, &pairs);
             let at_candidate = self.begin_guarded(Some(stepping));
-            let candidate = of(self, true, rq);
-            let candidate = self.end_guarded(at_candidate, &[(candidate, zero)])[0];
-            self.s.m.select(self.cur, last, committed, candidate)
+            let candidate = of(self, true, rq, views[0]);
+            let pairs = zeros(self, &candidate);
+            let candidate = self.end_guarded(at_candidate, &pairs);
+            committed.iter().zip(&candidate).map(|(&a, &b)| self.s.m.select(self.cur, last, a, b)).collect()
         } else if let (Some(pointer), true) = (pointer, handles.len() > 1) {
             // Of the query whose number the lane's node pointer holds.
             let pointer = self.i32_of(pointer)?;
             let three = self.s.m.i32(3);
             let number = self.s.m.bin(self.cur, Bin::LShr, pointer, three);
-            let mut x = self.s.m.i32(0);
-            for &(rq, id) in &handles {
+            let mut x: Vec<V> = Vec::new();
+            let zero = self.s.m.i32(0);
+            for (n, &(rq, id)) in handles.iter().enumerate() {
                 let id = self.s.m.i32(id);
                 let this = self.s.m.cmp(self.cur, pred::EQ, number, id);
                 let at = self.begin_guarded(Some(this));
-                let y = of(self, false, rq);
-                let zero = self.s.m.i32(0);
-                let y = self.end_guarded(at, &[(y, zero)])[0];
-                x = self.s.m.select(self.cur, this, y, x);
+                let y = of(self, false, rq, views[n]);
+                let pairs = zeros(self, &y);
+                let y = self.end_guarded(at, &pairs);
+                x.resize(y.len(), zero);
+                x = y.iter().zip(&x).map(|(&y, &x)| self.s.m.select(self.cur, this, y, x)).collect();
             }
             x
         } else {
-            of(self, false, rq)
+            of(self, false, rq, views[0])
         };
-        let zero = self.s.m.i32(0);
-        let x = self.end_guarded(guarded, &[(x, zero)])[0];
-        self.write(inst, Reg::V(reg), x, guard);
+        let pairs = zeros(self, &x);
+        let x = self.end_guarded(guarded, &pairs);
+        for (d, &x) in x.iter().enumerate() {
+            self.write(inst, Reg::V(reg + d as u8), x, guard);
+        }
         Ok(())
     }
 

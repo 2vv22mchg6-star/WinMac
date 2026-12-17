@@ -1276,8 +1276,11 @@ impl<'a> Lower<'a> {
                 }
                 let queries: Vec<(usize, u32)> = of.iter().map(|o| (o.0, o.1)).collect();
                 let pointer = plan.pointers.iter().find(|x| x.0 == at).map(|x| x.1);
-                // (The bottom level's address is 0 whichever query.)
-                if queries.len() > 1 && pointer.is_none() && field != crate::ir::sites::Field::InstanceBase {
+                // (The bottom level's address is 0 whichever query, and so
+                // are a node's order bytes and a bottom level's frame.)
+                use crate::ir::sites::Field;
+                let fixed = matches!(field, Field::InstanceBase | Field::TriangleOrder | Field::BottomFrame);
+                if queries.len() > 1 && pointer.is_none() && !fixed {
                     #[cfg(test)]
                     eprintln!("field {:?} at {:#x} is of queries {:x?} with no pointer", field, at, queries);
                     return Err("a committed field of more than one query with no pointer to tell them by");

@@ -852,7 +852,8 @@ pub(crate) enum Positions {
 }
 
 /// [`Positions`] of root UAV `slot` of `host`; `None` for a program with no structure view
-/// (only a replacement has one) and for any other slot.
+/// (a replacement has one, and a translation with its walks as host ray queries, which declares
+/// these as a replacement does: `winmac_shader::emit::queries::SLOT_POOL`) and for any other slot.
 pub(crate) fn positions_view(host: &HostShader, slot: u8) -> Option<Positions> {
     let traces = host.user_data.iter().any(|u| matches!(u.root, RootType::Other(kind) if kind.wrapping_sub(USER_RTAS) < u32::from(RTAS_VIEWS)));
     if !traces || !host.root_uavs.contains(&slot) {

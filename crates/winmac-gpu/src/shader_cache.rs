@@ -475,6 +475,10 @@ pub(crate) fn translation_build(options: winmac_shader::emit::Options) -> &'stat
         let mut h = blake3::Hasher::new();
         h.update(&key);
         h.update(b"ray queries 1");
+        // (Without the positions' pool a program that reads its hits' vertices keeps its walks.)
+        if !positions_pool() {
+            h.update(b"no positions");
+        }
         *h.finalize().as_bytes()
     } else {
         key
@@ -786,6 +790,15 @@ fn conservative_hiz(container: &[u8]) -> bool {
         && blake3::hash(container).to_hex().starts_with(BUILD)
 }
 
+/// Whether the positions' pool is on (`WINMAC_METAL_RT_POSITIONS_MB`, `crate::metal::rt`): a translation that
+/// reads its hits' vertices from it is used only then.
+fn positions_pool() -> bool {
+    #[cfg(windows)]
+    return crate::metal::rt::positions_on();
+    #[cfg(not(windows))]
+    false
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one, and whether it came from there.
 pub fn host_shader(container: &[u8]) -> (Result<HostShader, String>, bool) {
@@ -826,6 +839,20 @@ pub(crate) fn host_shader_with(
     let strips = crate::postfx::strips(container);
     let translate = |c: &[u8]| {
         let made = winmac_shader::emit::with_postfx_strips(strips, || winmac_shader::emit::translate_with(c, options));
+        // A translation that reads its hits' vertices reads them from the positions' pool
+        // (`winmac_shader::emit::queries::SLOT_POOL`, bound as for a replacement that declares
+        // `positions`): with no pool the program's walks stay as they are.
+        let reads_pool = |h: &HostShader| h.root_uavs.contains(&winmac_shader::emit::queries::SLOT_POOL);
+        let made = match made {
+            Ok(h) if options.ray_queries && reads_pool(&h) && !positions_pool() => {
+                let hash = blake3::hash(c).to_hex()[..16].to_owned();
+                tracing::info!(hash = %hash, "ray queries: not used for this program: it reads its hits' vertices and there is no positions' pool (WINMAC_METAL_RT_POSITIONS_MB)");
+                let _ = winmac_shader::emit::queries::last_why();
+                let plain = winmac_shader::emit::Options { ray_queries: false, ..options };
+                winmac_shader::emit::with_postfx_strips(strips, || winmac_shader::emit::translate_with(c, plain))
+            }
+            made => made,
+        };
         // `WINMAC_RAY_QUERIES=1`: which programs trace by their own translation, and why another does not.
         if options.ray_queries {
             let hash = blake3::hash(c).to_hex()[..16].to_owned();
