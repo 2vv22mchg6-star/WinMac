@@ -1254,11 +1254,14 @@ impl<'a> Lower<'a> {
         // walk committed, through the node pointer it left: the query's
         // own field.
         if let Some(plan) = super::queries::current()
-            && let Some((q, field)) = plan.queries.iter().find_map(|q| {
-                q.query.fields.iter().find(|f| f.0 == inst.machine.offset).map(|f| (q.query.at, f.1))
+            && let Some((q, field, candidate)) = plan.queries.iter().find_map(|q| {
+                let at = inst.machine.offset;
+                let committed = q.query.fields.iter().find(|f| f.0 == at).map(|f| (q.query.at, f.1, false));
+                let inside = q.query.candidates.as_ref().and_then(|c| c.fields.iter().find(|f| f.0 == at));
+                committed.or(inside.map(|f| (q.query.at, f.1, true)))
             })
         {
-            return self.query_field(inst, q, field, b, i);
+            return self.query_field(inst, q, field, candidate, b, i);
         }
         let coherent = cache.glc || self.device_sync;
         let rest = &name["global_load_".len()..];

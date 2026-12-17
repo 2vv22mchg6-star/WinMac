@@ -98,10 +98,17 @@ impl Lower<'_> {
         };
         // Mac (`Options::ray_queries`): the instruction stands for a whole
         // walk, taken out of the program: a host ray query.
-        if let Some(plan) = crate::emit::queries::current()
-            && let Some(q) = plan.queries.iter().find(|q| q.query.at == inst.machine.offset)
-        {
-            return self.query(inst, q, b, i);
+        if let Some(plan) = crate::emit::queries::current() {
+            let at = inst.machine.offset;
+            for q in &plan.queries {
+                match &q.query.candidates {
+                    None if q.query.at == at => return self.query(inst, q, b, i),
+                    Some(c) if c.trace == at => return self.query_trace(inst, q, c, b, i),
+                    Some(c) if q.query.at == at => return self.query_step(inst, q, c, b, i),
+                    Some(c) if c.commit == at => return self.query_commit(inst, q, c, b, i),
+                    _ => {}
+                }
+            }
         }
         if *a16 {
             return Err("a BVH intersection with 16-bit directions");
@@ -298,6 +305,8 @@ impl Lower<'_> {
         let flags = match q.query.opaque {
             Opaque::Force => FORCE_OPAQUE,
             Opaque::Only => CULL_NON_OPAQUE,
+            Opaque::Found => 0,
+            Opaque::ForceNon => 0x02,
         } | SKIP_PROCEDURAL
             | match q.query.cull {
                 Cull::None => 0,
@@ -368,11 +377,242 @@ impl Lower<'_> {
         Ok(())
     }
 
+    /// The tracing instruction of a walk whose candidate code stays
+    /// (`ir::sites::feed`): allocates the query and traces it with the ray
+    /// in the walk's registers.
+    fn query_trace(
+        &mut self,
+        inst: &Inst,
+        q: &crate::emit::queries::Planned,
+        c: &crate::ir::sites::Candidates,
+        b: usize,
+        i: usize,
+    ) -> Result<(), Why> {
+        use crate::emit::bitcode::Attr;
+        use crate::emit::queries::{SLOT_STRUCTURE, USER_STRUCTURE};
+        use crate::ir::sites::{Cull, Mask, Opaque};
+        let guard = self.guard(b, i)?;
+        let read = |l: &mut Self, reg: Reg| -> Result<V, Why> {
+            let v = inst.read(reg).ok_or("a query's register that is not read")?;
+            l.i32_of(v)
+        };
+        let mut ray = Vec::new();
+        for reg in c.ray {
+            let x = read(self, reg)?;
+            ray.push(self.as_float(x));
+        }
+        let t_min = match c.t_min {
+            None => self.s.m.f32(0),
+            Some(reg) => {
+                let x = read(self, reg)?;
+                self.as_float(x)
+            }
+        };
+        let mask = match c.mask {
+            Mask::Fixed(m) => self.s.m.i32(u32::from(m)),
+            Mask::Register(reg) => {
+                let x = read(self, reg)?;
+                let low = self.s.m.i32(0xFF);
+                self.s.m.bin(self.cur, Bin::And, x, low)
+            }
+        };
+        let free = self.x.native.layout.iter().map(|rp| u32::from(rp.user_data) + rp.sgprs).max().unwrap_or(0);
+        let index = free + 4 + u32::from(q.k);
+        self.user_reads.insert(
+            index,
+            UserData { index, slot: q.slot, root: RootType::Other(USER_STRUCTURE + u32::from(q.k)), dword: q.dword },
+        );
+        self.s.user_data = self.s.user_data.max(index + 1);
+        let structure = self.s.structure_handle(SLOT_STRUCTURE + q.k);
+        let flags = match q.query.opaque {
+            Opaque::Force => 0x01,
+            Opaque::Only => 0x80,
+            Opaque::Found => 0,
+            Opaque::ForceNon => 0x02,
+        } | 0x200
+            | match q.query.cull {
+                Cull::None => 0,
+                Cull::Back => 0x10,
+                Cull::Front => 0x20,
+            };
+        let flags = self.s.m.i32(flags);
+        let (i32t, void) = (self.s.t.i32, self.s.t.void);
+        let top = self.s.entry;
+        let rq = self.s.op(top, "allocateRayQuery", Attr::NoUnwind, i32t, 178, &[flags]);
+        self.query_handles.push((q.query.at, rq));
+        let at = self.begin_guarded(guard);
+        let zero = self.s.m.i32(0);
+        self.s.op(
+            self.cur,
+            "rayQuery_TraceRayInline",
+            Attr::NoUnwind,
+            void,
+            179,
+            &[rq, structure, zero, mask, ray[1], ray[2], ray[3], t_min, ray[4], ray[5], ray[6], ray[0]],
+        );
+        self.end_guarded(at, &[]);
+        for &(reg, k) in &c.fixed {
+            let x = self.s.m.i32(k);
+            self.write(inst, reg, x, None);
+        }
+        Ok(())
+    }
+
+    /// The stepping instruction: the query's next candidate, or once its
+    /// committed hit where the walk has not seen it, as what the walk's
+    /// triangle code reads of a triangle node (`ir::sites::Fed`).
+    fn query_step(
+        &mut self,
+        inst: &Inst,
+        q: &crate::emit::queries::Planned,
+        c: &crate::ir::sites::Candidates,
+        b: usize,
+        i: usize,
+    ) -> Result<(), Why> {
+        use crate::emit::bitcode::Attr;
+        use crate::ir::sites::{Fed, SCRATCH};
+        let Some(&(_, rq)) = self.query_handles.iter().find(|h| h.0 == q.query.at) else {
+            return Err("a ray query stepped before it is traced");
+        };
+        let guard = self.guard(b, i)?;
+        let extent = inst.read(c.ray[0]).ok_or("a query's extent that is not read")?;
+        let extent = self.i32_of(extent)?;
+        let extent = self.as_float(extent);
+        let (i32t, f32t, i1t) = (self.s.t.i32, self.s.t.f32, self.s.t.i1);
+        let at = self.begin_guarded(guard);
+        let c0 = self.cur;
+        let more = self.s.op(c0, "rayQuery_Proceed.i1", Attr::NoUnwind, i1t, 180, &[rq]);
+        let (cand, last, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c0, Term::CondBr(more, cand, last));
+        let (x0, x1) = (self.s.m.i8(0), self.s.m.i8(1));
+        // The candidate: t, the facing, the barycentrics, the instance's
+        // contribution.
+        let t_c = self.s.op(cand, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 199, &[rq]);
+        let front_c = self.s.op(cand, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1t, 191, &[rq]);
+        let u_c = self.s.op(cand, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 193, &[rq, x0]);
+        let v_c = self.s.op(cand, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 193, &[rq, x1]);
+        let n_c = self.s.op(cand, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 214, &[rq]);
+        self.s.m.terminate(cand, Term::Br(join));
+        // No candidate: the committed hit, where it is nearer than the
+        // walk's extent (an opaque triangle the host committed itself).
+        let status = self.s.op(last, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 184, &[rq]);
+        let one = self.s.m.i32(1);
+        let hit = self.s.m.cmp(last, pred::EQ, status, one);
+        let t_l = self.s.op(last, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
+        let front_l = self.s.op(last, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1t, 192, &[rq]);
+        let u_l = self.s.op(last, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 194, &[rq, x0]);
+        let v_l = self.s.op(last, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, 194, &[rq, x1]);
+        let n_l = self.s.op(last, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 215, &[rq]);
+        let nearer = self.s.m.cmp(last, pred::OLT, t_l, extent);
+        let unseen = self.s.m.bin(last, Bin::And, hit, nearer);
+        let (zero, two) = (self.s.m.i32(0), self.s.m.i32(2));
+        let pass_l = self.s.m.select(last, unseen, two, zero);
+        self.s.m.terminate(last, Term::Br(join));
+        self.cur = join;
+        let joined = |l: &mut Self, ty, a: V, b2: V| {
+            let phi = l.s.m.phi(join, ty);
+            l.s.m.set_phi(phi, vec![(a, cand), (b2, last)]);
+            phi
+        };
+        let t = joined(self, f32t, t_c, t_l);
+        let front = joined(self, i1t, front_c, front_l);
+        let u = joined(self, f32t, u_c, u_l);
+        let v = joined(self, f32t, v_c, v_l);
+        let n = joined(self, i32t, n_c, n_l);
+        let pass = joined(self, i32t, one, pass_l);
+        // The node test's dwords: the sign 1.0 for a front face and -1.0
+        // for a back face, and the others times it, so the walk's own
+        // division by it gives them back exactly.
+        let (plus, minus, sign) = (self.s.m.i32(0x3F80_0000), self.s.m.i32(0xBF80_0000), self.s.m.i32(0x8000_0000));
+        let flip = self.s.m.select(join, front, zero, sign);
+        let den = self.s.m.select(join, front, plus, minus);
+        let signed = |l: &mut Self, f: V| {
+            let x = l.as_int(f);
+            l.s.m.bin(l.cur, Bin::Xor, x, flip)
+        };
+        let dwords = [signed(self, t), den, signed(self, u), signed(self, v)];
+        let none = self.s.m.cmp(join, pred::EQ, pass, zero);
+        let seven = self.s.m.i32(7);
+        let kind = self.s.m.select(join, none, seven, zero);
+        let is_last = self.s.m.cmp(join, pred::EQ, pass, two);
+        let opaque = self.s.m.select(join, is_last, one, zero);
+        let low = self.s.m.i32(0x00FF_FFFF);
+        let n = self.s.m.bin(join, Bin::And, n, low);
+        let instance = self.s.m.bin(join, Bin::Shl, n, seven);
+        let mut values: Vec<(V, V)> = Vec::new();
+        for &(_, fed) in &c.fed {
+            values.push(match fed {
+                Fed::Dword(k) => (dwords[usize::from(k)], zero),
+                Fed::Kind => (kind, seven),
+                Fed::Pointer => (one, zero),
+                Fed::Node(0) => (opaque, zero),
+                Fed::Node(_) => (zero, zero),
+                Fed::Instance => (instance, zero),
+            });
+        }
+        values.push((pass, zero));
+        let values = self.end_guarded(at, &values);
+        for (&reg, &x) in c.fed.iter().map(|f| &f.0).chain([&SCRATCH]).zip(&values) {
+            self.write(inst, reg, x, None);
+        }
+        Ok(())
+    }
+
+    /// The committing instruction: where the walk's triangle code
+    /// shortened its extent to the candidate's t, the candidate is
+    /// committed on the host. The lane goes round again after a candidate.
+    fn query_commit(
+        &mut self,
+        inst: &Inst,
+        q: &crate::emit::queries::Planned,
+        c: &crate::ir::sites::Candidates,
+        b: usize,
+        i: usize,
+    ) -> Result<(), Why> {
+        use crate::emit::bitcode::Attr;
+        use crate::ir::sites::SCRATCH;
+        let Some(&(_, rq)) = self.query_handles.iter().find(|h| h.0 == q.query.at) else {
+            return Err("a ray query committed before it is traced");
+        };
+        let guard = self.guard(b, i)?;
+        let extent = inst.read(c.ray[0]).ok_or("a query's extent that is not read")?;
+        let extent = self.i32_of(extent)?;
+        let pass = inst.read(SCRATCH).ok_or("a query's pass that is not read")?;
+        let pass = self.i32_of(pass)?;
+        let (f32t, void) = (self.s.t.f32, self.s.t.void);
+        let (zero, one) = (self.s.m.i32(0), self.s.m.i32(1));
+        let candidate = self.s.m.cmp(self.cur, pred::EQ, pass, one);
+        let ran = match guard {
+            Some(g) => self.s.m.bin(self.cur, Bin::And, g, candidate),
+            None => candidate,
+        };
+        let at = self.begin_guarded(Some(ran));
+        let t = self.s.op(self.cur, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 199, &[rq]);
+        let t = self.as_int(t);
+        let taken = self.s.m.cmp(self.cur, pred::EQ, t, extent);
+        let inner = self.begin_guarded(Some(taken));
+        self.s.op(self.cur, "rayQuery_CommitNonOpaqueTriangleHit", Attr::NoUnwind, void, 182, &[rq]);
+        self.end_guarded(inner, &[]);
+        self.end_guarded(at, &[]);
+        let go = self.s.m.i32(c.state.1);
+        let x = self.s.m.select(self.cur, ran, go, zero);
+        self.write(inst, c.state.0, x, None);
+        Ok(())
+    }
+
     /// A load, after a walk taken as a query, of a field of the committed
     /// hit (`ir::sites::Field`): the query's committed field. The load ran
     /// where the walk left a node pointer, a hit; on a miss the code does
     /// not use what it reads.
-    pub(super) fn query_field(&mut self, inst: &Inst, at: usize, field: crate::ir::sites::Field, b: usize, i: usize) -> Result<(), Why> {
+    pub(super) fn query_field(
+        &mut self,
+        inst: &Inst,
+        at: usize,
+        field: crate::ir::sites::Field,
+        candidate: bool,
+        b: usize,
+        i: usize,
+    ) -> Result<(), Why> {
         use crate::emit::bitcode::Attr;
         use crate::ir::sites::Field;
         let Some(&(_, rq)) = self.query_handles.iter().find(|h| h.0 == at) else {
@@ -391,19 +631,21 @@ impl Lower<'_> {
         let x = match field {
             Field::InstanceBase => self.s.m.i32(0),
             // CommittedInstanceIndex.
-            Field::InstanceIndex => state(self, 207),
+            // (Inside the loop of a walk whose candidate code stays: the
+            // candidate's.)
+            Field::InstanceIndex => state(self, if candidate { 201 } else { 207 }),
             // CommittedInstanceID.
-            Field::InstanceId => state(self, 208),
+            Field::InstanceId => state(self, if candidate { 202 } else { 208 }),
             // CommittedInstanceContributionToHitGroupIndex.
-            Field::InstanceContribution => state(self, 215),
+            Field::InstanceContribution => state(self, if candidate { 214 } else { 215 }),
             // CommittedGeometryIndex, in the node's place: above its low byte.
             Field::TriangleGeometry => {
-                let g = state(self, 209);
+                let g = state(self, if candidate { 203 } else { 209 });
                 let eight = self.s.m.i32(8);
                 self.s.m.bin(c, Bin::Shl, g, eight)
             }
             // CommittedPrimitiveIndex.
-            Field::TrianglePrimitive => state(self, 210),
+            Field::TrianglePrimitive => state(self, if candidate { 204 } else { 210 }),
         };
         let zero = self.s.m.i32(0);
         let x = self.end_guarded(guarded, &[(x, zero)])[0];

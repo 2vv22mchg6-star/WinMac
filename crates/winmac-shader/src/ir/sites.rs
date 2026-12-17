@@ -37,6 +37,9 @@
 use std::collections::{BTreeSet, HashMap};
 
 use super::{Program, Reg, Value};
+
+mod feed;
+pub use feed::{Candidates, Fed, Mask, SCRATCH, fed, feed};
 use crate::gfx10::{Fields, Operand};
 
 /// One word of the ray a site's first node test is given.
@@ -567,56 +570,9 @@ fn copies(name: &str) -> bool {
     matches!(name, "v_mov_b32" | "s_mov_b32" | "v_cndmask_b32" | "v_readfirstlane_b32" | "s_cselect_b32")
 }
 
-/// The result registers of the loop `body` and what the walk leaves in each.
-fn results(
-    p: &Program,
-    flow: &Flow,
-    head: usize,
-    body: &BTreeSet<usize>,
-    tests: &[Test],
-    ray: Option<&[Word; 10]>,
-) -> (Vec<(Reg, Role)>, Vec<(Reg, Vec<(usize, Role)>)>, Vec<(usize, Field)>) {
-    // The loop's values something outside it uses: read as an operand there,
-    // or passed into a value that is used.
-    let mut out: BTreeSet<Value> = BTreeSet::new();
-    // Of them, those read as an operand outside (through joins).
-    let mut read: BTreeSet<Value> = BTreeSet::new();
-    let inside = |v: Value| flow.block_of(v).is_some_and(|b| body.contains(&b));
-    for (b, block) in p.blocks.iter().enumerate() {
-        if body.contains(&b) {
-            continue;
-        }
-        for phi in &block.phis {
-            if flow.live.contains(&phi.value) {
-                out.extend(phi.args.iter().copied().filter(|&v| inside(v)));
-            }
-            if flow.direct.contains(&phi.value) {
-                read.extend(phi.args.iter().copied().filter(|&v| inside(v)));
-            }
-        }
-        for i in 0..block.insts.len() {
-            out.extend(flow.operands[&(b, i)].iter().copied().filter(|&v| inside(v)));
-            read.extend(flow.operands[&(b, i)].iter().copied().filter(|&v| inside(v)));
-            out.extend(flow.passes[&(b, i)].iter().filter(|(v, into)| inside(*v) && flow.live.contains(into)).map(|p| p.0));
-        }
-    }
-    let reg_of = |v: Value| match flow.made[&v] {
-        Made::Phi(b, k) => p.blocks[b].phis[k].reg,
-        Made::Inst(b, i) => p.blocks[b].insts[i].writes.iter().find(|w| w.1 == v).map(|w| w.0).unwrap(),
-    };
-    // The extent's register: the head's phi the first test's extent reads.
-    let extent = tests.first().and_then(|t| {
-        let inst = &p.blocks[t.block].insts[t.inst];
-        let Fields::Image { addr, .. } = &inst.fields else { return None };
-        let mut regs = Vec::new();
-        for a in addr {
-            if let Operand::Vector { reg, dwords } = *a {
-                regs.extend((0..dwords).map(|k| reg + k));
-            }
-        }
-        let reg = Reg::V(*regs.get(1 + usize::from(t.wide))?);
-        matches!(ray?.first()?, Word::Carried { .. }).then_some(reg)
-    });
+/// The node pointers the tests are given, each with its level, and the
+/// tests' result dwords.
+fn node_pointers(p: &Program, flow: &Flow, tests: &[Test]) -> (HashMap<Value, Level>, HashMap<Value, u8>) {
     // The node pointers the tests are given, and the tests' result dwords.
     let mut pointers: HashMap<Value, Level> = HashMap::new();
     let mut dwords: HashMap<Value, u8> = HashMap::new();
@@ -673,6 +629,60 @@ fn results(
             }
         }
     }
+    (pointers, dwords)
+}
+
+/// The result registers of the loop `body` and what the walk leaves in each.
+fn results(
+    p: &Program,
+    flow: &Flow,
+    head: usize,
+    body: &BTreeSet<usize>,
+    tests: &[Test],
+    ray: Option<&[Word; 10]>,
+) -> (Vec<(Reg, Role)>, Vec<(Reg, Vec<(usize, Role)>)>, Vec<(usize, Field)>) {
+    // The loop's values something outside it uses: read as an operand there,
+    // or passed into a value that is used.
+    let mut out: BTreeSet<Value> = BTreeSet::new();
+    // Of them, those read as an operand outside (through joins).
+    let mut read: BTreeSet<Value> = BTreeSet::new();
+    let inside = |v: Value| flow.block_of(v).is_some_and(|b| body.contains(&b));
+    for (b, block) in p.blocks.iter().enumerate() {
+        if body.contains(&b) {
+            continue;
+        }
+        for phi in &block.phis {
+            if flow.live.contains(&phi.value) {
+                out.extend(phi.args.iter().copied().filter(|&v| inside(v)));
+            }
+            if flow.direct.contains(&phi.value) {
+                read.extend(phi.args.iter().copied().filter(|&v| inside(v)));
+            }
+        }
+        for i in 0..block.insts.len() {
+            out.extend(flow.operands[&(b, i)].iter().copied().filter(|&v| inside(v)));
+            read.extend(flow.operands[&(b, i)].iter().copied().filter(|&v| inside(v)));
+            out.extend(flow.passes[&(b, i)].iter().filter(|(v, into)| inside(*v) && flow.live.contains(into)).map(|p| p.0));
+        }
+    }
+    let reg_of = |v: Value| match flow.made[&v] {
+        Made::Phi(b, k) => p.blocks[b].phis[k].reg,
+        Made::Inst(b, i) => p.blocks[b].insts[i].writes.iter().find(|w| w.1 == v).map(|w| w.0).unwrap(),
+    };
+    // The extent's register: the head's phi the first test's extent reads.
+    let extent = tests.first().and_then(|t| {
+        let inst = &p.blocks[t.block].insts[t.inst];
+        let Fields::Image { addr, .. } = &inst.fields else { return None };
+        let mut regs = Vec::new();
+        for a in addr {
+            if let Operand::Vector { reg, dwords } = *a {
+                regs.extend((0..dwords).map(|k| reg + k));
+            }
+        }
+        let reg = Reg::V(*regs.get(1 + usize::from(t.wide))?);
+        matches!(ray?.first()?, Word::Carried { .. }).then_some(reg)
+    });
+    let (pointers, dwords) = node_pointers(p, flow, tests);
     let mut by_reg: std::collections::BTreeMap<Reg, BTreeSet<Role>> = Default::default();
     let mut leaves: std::collections::BTreeMap<Reg, BTreeSet<(usize, Role)>> = Default::default();
     let mut nulls: BTreeSet<Reg> = BTreeSet::new();
@@ -798,7 +808,7 @@ fn results(
             left.insert(v, level);
         }
     }
-    let fields = match node_reads(p, flow, body, &left) {
+    let fields = match node_reads(p, flow, body, &left, false) {
         Some(fields) => fields,
         None => {
             for &v in left.keys() {
@@ -1005,6 +1015,19 @@ pub enum Opaque {
     /// It takes only triangles that are opaque (the triangle's own flag,
     /// with the instance's overrides) and has no code for the others.
     Only,
+    /// It takes each triangle as the triangle's flag and the instance's
+    /// overrides say, with code of its own for the others ([`feed`]).
+    Found,
+    /// It takes every triangle as not opaque (the walk's own override).
+    ForceNon,
+}
+
+/// The instance mask a walk tests with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Masked {
+    Fixed(u8),
+    /// A scalar register's low byte, which nothing in the walk writes.
+    Register(Reg),
 }
 
 /// A result of a [`Query`]: the register, the value the query's instruction
@@ -1048,6 +1071,11 @@ pub struct Query {
     /// for it now: for a query taken earlier whose ray or values on entry
     /// were this walk's results ([`Query::renamed`]).
     pub replaced: Vec<(Value, Value)>,
+    /// For a walk whose own code of a candidate stays ([`feed`]): the
+    /// instructions and registers of the loop left. Then `at` is the
+    /// stepping instruction, and `ray`, `t_min`, `results` and `replaced`
+    /// say nothing.
+    pub candidates: Option<Candidates>,
 }
 
 impl Query {
@@ -1070,6 +1098,321 @@ impl Query {
             }
         }
     }
+}
+
+/// What a walk's query is traced with, read from the walk's code.
+struct Traced {
+    view: Option<usize>,
+    root: Option<usize>,
+    mask: Masked,
+    cull: Cull,
+    /// `None`: 0. Else the register the walk compares a t with and its
+    /// value, made before the walk.
+    t_min: Option<(Reg, Value)>,
+    opaque: Opaque,
+}
+
+/// `candidates`: for a walk whose own code of a candidate stays
+/// ([`feed`]), which may hold code of the program's own.
+fn traced(p: &Program, flow: &Flow, site: &Site, pre_at: usize, candidates: bool, tested: Option<usize>) -> Result<Traced, &'static str> {
+    let body_set: BTreeSet<usize> = site.blocks.iter().copied().collect();
+    let body = &body_set;
+    let head = site.entry;
+    let first = site.tests[0];
+    // The loads before the walk it depends on.
+    let before = |v: Value, load: &str| -> Option<usize> {
+        // Back through copies and shifts into place to a scalar load.
+        let mut x = v;
+        for _ in 0..32 {
+            let &Made::Inst(b, i) = flow.made.get(&x)? else {
+                // A join: the head's, from before the walk.
+                let &Made::Phi(pb, k) = flow.made.get(&x)? else { return None };
+                if pb != head {
+                    return None;
+                }
+                x = p.blocks[pb].phis[k].args[pre_at];
+                continue;
+            };
+            let inst = &p.blocks[b].insts[i];
+            if inst.name().starts_with(load) {
+                return (!body.contains(&b)).then_some(inst.machine.offset);
+            }
+            if !matches!(inst.name(), "s_mov_b32" | "v_mov_b32" | "s_lshr_b64" | "v_readfirstlane_b32" | "v_readlane_b32") {
+                return None;
+            }
+            // A lane read of a register every lane of which is the value
+            // (a scalar moved into it): the register, not the lane's number.
+            let lane_read = inst.name().starts_with("v_read");
+            x = inst
+                .reads
+                .iter()
+                .find(|(r, _)| {
+                    !matches!(r, Reg::S(super::EXEC) | Reg::S(127) | Reg::Scc)
+                        && inst.write(*r).is_none()
+                        && (!lane_read || matches!(r, Reg::V(_)))
+                })?
+                .1;
+        }
+        None
+    };
+    let test = &p.blocks[first.block].insts[first.inst];
+    let Fields::Image { addr, .. } = &test.fields else {
+        return Err("a node test that is not an image instruction");
+    };
+    let mut regs = Vec::new();
+    for a in addr {
+        if let Operand::Vector { reg, dwords } = *a {
+            regs.extend((0..dwords).map(|k| reg + k));
+        }
+    }
+    let Fields::Image { rsrc: Operand::Scalar { code, .. }, .. } = &test.fields else {
+        return Err("a node test with no descriptor");
+    };
+    let (view, root) = if first.wide {
+        // A 64-bit node test is given the node's address, made in the loop
+        // from the structure's own (the view's, shifted into place before
+        // the loop) and the node pointer: the view is the one load of a
+        // descriptor before the loop that address is made of. The root
+        // pointer is loaded per lane and read only by the walk.
+        let mut loads = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut work: Vec<Value> = (0..2).filter_map(|k| test.read(Reg::V(regs[k]))).collect();
+        while let Some(x) = work.pop() {
+            if !seen.insert(x) || seen.len() > 4096 {
+                continue;
+            }
+            match flow.made.get(&x) {
+                Some(&Made::Phi(b, k)) => work.extend(p.blocks[b].phis[k].args.iter().copied()),
+                Some(&Made::Inst(b, i)) => {
+                    let inst = &p.blocks[b].insts[i];
+                    if inst.name().starts_with("s_load_dwordx") {
+                        if !body.contains(&b) {
+                            loads.insert(inst.machine.offset);
+                        }
+                        continue;
+                    }
+                    if matches!(
+                        inst.name(),
+                        "v_mov_b32" | "s_mov_b32" | "v_cndmask_b32" | "v_add_co_u32" | "v_add_co_ci_u32" | "v_lshlrev_b64" | "s_lshr_b64" | "s_and_b32"
+                    ) {
+                        // Its operands: not the old value of a register it
+                        // writes, which an earlier walk's base may be.
+                        let ops = &flow.operands[&(b, i)];
+                        work.extend(
+                            inst.reads
+                                .iter()
+                                .filter(|(r, v)| ops.contains(v) && !matches!(r, Reg::S(super::EXEC) | Reg::S(127) | Reg::Scc))
+                                .map(|r| r.1),
+                        );
+                    }
+                }
+                None => {}
+            }
+        }
+        #[cfg(test)]
+        if loads.len() != 1 {
+            eprintln!("view loads of the walk at {:#x}: {:x?}", p.blocks[head].offset, loads);
+        }
+        let mut loads = loads.into_iter();
+        match (loads.next(), loads.next()) {
+            (Some(view), None) => (Some(view), None),
+            _ => (None, None),
+        }
+    } else {
+        (
+            test.read(Reg::S(*code)).and_then(|v| before(v, "s_load_dwordx")),
+            test.read(Reg::V(regs[0])).and_then(|v| before(v, "s_load_dword")),
+        )
+    };
+    // The cull's multiplier of the triangle's facing: 1 leaves out back
+    // faces, -1 front faces.
+    let mut culls = BTreeSet::new();
+    for &b in body {
+        for inst in &p.blocks[b].insts {
+            if let (Fields::Valu(v), "v_mul_i32_i24") = (&inst.fields, inst.name()) {
+                culls.extend(v.src.iter().filter_map(|o| match o {
+                    Operand::Const(129) => Some(Cull::Back as u8),
+                    Operand::Const(193) => Some(Cull::Front as u8),
+                    _ => None,
+                }));
+            }
+        }
+    }
+    // A walk that chooses by the hit kind it made (0xFE a front face, 0xFF a
+    // back face) does not commit the nearest triangle it meets: it keeps
+    // one thing of the front faces and another of the back faces. One
+    // query's committed hit is neither.
+    for &b in body.iter().filter(|_| !candidates) {
+        for inst in &p.blocks[b].insts {
+            if let Fields::Valu(v) = &inst.fields
+                && inst.name().starts_with("v_cmp")
+                && v.src.iter().any(|o| matches!(constant(o), Some(0xFE | 0xFF)))
+            {
+                return Err("a walk that commits by the face it met");
+            }
+        }
+    }
+    // Code of the program's own inside the walk (a candidate's alpha test:
+    // samples, buffer and image loads) is not a walk this reading takes.
+    for &b in body.iter().filter(|_| !candidates) {
+        for inst in &p.blocks[b].insts {
+            let own = match &inst.fields {
+                Fields::Image { .. } => !is_test(inst.name()),
+                Fields::Buffer { .. } => true,
+                _ => false,
+            };
+            if own {
+                return Err("a walk with code of the program's own in it");
+            }
+        }
+    }
+    // Whether the walk tests a triangle's opacity: the node's flag bit and
+    // the instance's two override bits made one number, compared with 1.
+    let mut opaque = Opaque::Force;
+    for &b in body {
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            let Fields::Valu(valu) = &inst.fields else { continue };
+            if inst.name() != "v_and_or_b32" || valu.src.get(1).and_then(constant) != Some(1) {
+                continue;
+            }
+            let Some(made) = inst.writes.first().map(|w| w.1) else { continue };
+            let compared = flow.readers.get(&made).is_some_and(|r| {
+                r.iter().any(|&(rb, ri)| {
+                    let cmp = &p.blocks[rb].insts[ri];
+                    let Fields::Valu(c) = &cmp.fields else { return false };
+                    cmp.name() == "v_cmp_eq_u32" && c.src.iter().any(|o| constant(o) == Some(1))
+                })
+            });
+            let _ = i;
+            if compared {
+                opaque = Opaque::Only;
+            }
+        }
+    }
+    // Where the ray begins: the walk's compare of a triangle's t with
+    // something other than the extent.
+    let first_test = site.tests[0];
+    let extent_reg = {
+        let t = &p.blocks[first_test.block].insts[first_test.inst];
+        let Fields::Image { addr, .. } = &t.fields else { return Err("a node test that is not an image instruction") };
+        let mut regs = Vec::new();
+        for a in addr {
+            if let Operand::Vector { reg, dwords } = *a {
+                regs.extend((0..dwords).map(|k| reg + k));
+            }
+        }
+        Reg::V(regs[1 + usize::from(first_test.wide)])
+    };
+    let mut dwords: HashMap<Value, u8> = HashMap::new();
+    for t in &site.tests {
+        let inst = &p.blocks[t.block].insts[t.inst];
+        if let Fields::Image { data: Operand::Vector { reg, .. }, .. } = &inst.fields {
+            for k in 0..4 {
+                if let Some(v) = inst.write(Reg::V(reg + k)) {
+                    dwords.insert(v, k);
+                }
+            }
+        }
+    }
+    let is_t = |v: Value| match flow.made.get(&v) {
+        Some(&Made::Inst(b, i)) if body.contains(&b) => {
+            let inst = &p.blocks[b].insts[i];
+            inst.name().starts_with("v_mul")
+                && inst.writes.first().is_some_and(|w| computed(p, flow, head, body, &dwords, w.0, (b, i)) == Role::T)
+        }
+        _ => false,
+    };
+    let mut starts: BTreeSet<Option<(Reg, Value)>> = BTreeSet::new();
+    // (`tested`: of a walk whose triangle code stays, only its first
+    // block's compares, the walk's own test of t; those after are the
+    // program's.)
+    for &b in body.iter().filter(|b| tested.is_none_or(|t| t == **b)) {
+        for inst in &p.blocks[b].insts {
+            let Fields::Valu(valu) = &inst.fields else { continue };
+            if !(inst.name().starts_with("v_cmp") && inst.name().ends_with("_f32")) || valu.src.len() < 2 {
+                continue;
+            }
+            let side = |o: &Operand| match o {
+                Operand::Vector { reg, .. } => inst.read(Reg::V(*reg)).map(|v| (Reg::V(*reg), v)),
+                _ => None,
+            };
+            let (a, b2) = (side(&valu.src[0]), side(&valu.src[1]));
+            #[cfg(test)]
+            if std::env::var("SITES_DEBUG").is_ok() {
+                eprintln!(
+                    "tmin cmp {:#x} {} src={:?} a_t={:?} b_t={:?}",
+                    inst.machine.offset,
+                    inst.name(),
+                    valu.src,
+                    a.map(|x| is_t(x.1)),
+                    b2.map(|x| is_t(x.1))
+                );
+            }
+            let other = match (a, b2) {
+                (Some((_, t)), None) if is_t(t) => constant(&valu.src[1]).map(|k| (k, None)),
+                (None, Some((_, t))) if is_t(t) => constant(&valu.src[0]).map(|k| (k, None)),
+                (Some((_, t)), Some((reg, v))) if is_t(t) => Some((1, Some((reg, v)))),
+                (Some((reg, v)), Some((_, t))) if is_t(t) => Some((1, Some((reg, v)))),
+                _ => None,
+            };
+            match other {
+                // Against the constant 0.
+                Some((0, None)) => {
+                    starts.insert(None);
+                }
+                Some((_, None)) => return Err("a walk whose t min is not read"),
+                // Against the extent: the far end. Against another
+                // register: the near end, a value from before the walk.
+                Some((_, Some((reg, v)))) if reg != extent_reg => match word(p, flow, head, body, v) {
+                    Word::Before(x) | Word::Carried { entry: x } => {
+                        starts.insert(Some((reg, x)));
+                    }
+                    Word::Inside => return Err("a walk whose t min is not read"),
+                },
+                _ => {}
+            }
+        }
+    }
+    let mut starts = starts.into_iter();
+    let t_min = match (starts.next(), starts.next()) {
+        (Some(None), None) => None,
+        (Some(Some(v)), None) => Some(v),
+        _ => return Err("a walk whose t min is not read"),
+    };
+    let masks = instance_masks(p, flow, body);
+    let mask = match masks[..] {
+        [one] => Masked::Fixed(one),
+        [] => match mask_register(p, flow, body) {
+            Some(reg) => Masked::Register(reg),
+            None => return Err("a walk whose instance mask is not read"),
+        },
+        _ => return Err("a walk with more than one instance mask"),
+    };
+    // A walk with code of a candidate: the override it gives every
+    // instance (`(flags & 3) | k`, k from bit 2: 1 opaque, 2 not), else
+    // none of its own.
+    if candidates {
+        opaque = Opaque::Found;
+        for &b in body {
+            for inst in &p.blocks[b].insts {
+                let Fields::Valu(valu) = &inst.fields else { continue };
+                if inst.name() == "v_and_or_b32" && valu.src.get(1).and_then(constant) == Some(3) {
+                    match valu.src.get(2).and_then(constant) {
+                        Some(8) => opaque = Opaque::ForceNon,
+                        Some(4) => opaque = Opaque::Force,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    let cull = match culls.into_iter().collect::<Vec<u8>>()[..] {
+        [] => Cull::None,
+        [c] if c == Cull::Back as u8 => Cull::Back,
+        [c] if c == Cull::Front as u8 => Cull::Front,
+        _ => return Err("a walk with more than one cull"),
+    };
+    Ok(Traced { view, root, mask, cull, t_min, opaque })
 }
 
 /// `p` with the walk `site` taken out and one instruction in its place that
@@ -1276,268 +1619,16 @@ pub fn substitute(p: &Program, site: &Site) -> Result<(Program, Query), &'static
     q.phis.clear();
     q.insts = vec![carrier];
     q.exit = super::Exit::Jump(number[kept]);
-    // The loads before the walk it depends on.
-    let before = |v: Value, load: &str| -> Option<usize> {
-        // Back through copies and shifts into place to a scalar load.
-        let mut x = v;
-        for _ in 0..32 {
-            let &Made::Inst(b, i) = flow.made.get(&x)? else {
-                // A join: the head's, from before the walk.
-                let &Made::Phi(pb, k) = flow.made.get(&x)? else { return None };
-                if pb != head {
-                    return None;
-                }
-                x = p.blocks[pb].phis[k].args[pre_at];
-                continue;
-            };
-            let inst = &p.blocks[b].insts[i];
-            if inst.name().starts_with(load) {
-                return (!body.contains(&b) && number[b] != usize::MAX).then_some(inst.machine.offset);
-            }
-            if !matches!(inst.name(), "s_mov_b32" | "v_mov_b32" | "s_lshr_b64" | "v_readfirstlane_b32" | "v_readlane_b32") {
-                return None;
-            }
-            // A lane read of a register every lane of which is the value
-            // (a scalar moved into it): the register, not the lane's number.
-            let lane_read = inst.name().starts_with("v_read");
-            x = inst
-                .reads
-                .iter()
-                .find(|(r, _)| {
-                    !matches!(r, Reg::S(super::EXEC) | Reg::S(127) | Reg::Scc)
-                        && inst.write(*r).is_none()
-                        && (!lane_read || matches!(r, Reg::V(_)))
-                })?
-                .1;
-        }
-        None
+    let Traced { view, root, mask, cull, t_min, opaque } = traced(p, &flow, site, pre_at, false, None)?;
+    let t_min = match t_min {
+        None => TMin::Zero,
+        Some((_, v)) => TMin::Value(v),
     };
-    let test = &p.blocks[first.block].insts[first.inst];
-    let Fields::Image { rsrc: Operand::Scalar { code, .. }, .. } = &test.fields else {
-        return Err("a node test with no descriptor");
-    };
-    let (view, root) = if first.wide {
-        // A 64-bit node test is given the node's address, made in the loop
-        // from the structure's own (the view's, shifted into place before
-        // the loop) and the node pointer: the view is the one load of a
-        // descriptor before the loop that address is made of. The root
-        // pointer is loaded per lane and read only by the walk.
-        let mut loads = BTreeSet::new();
-        let mut seen = BTreeSet::new();
-        let mut work: Vec<Value> = (0..2).filter_map(|k| test.read(Reg::V(regs[k]))).collect();
-        while let Some(x) = work.pop() {
-            if !seen.insert(x) || seen.len() > 4096 {
-                continue;
-            }
-            match flow.made.get(&x) {
-                Some(&Made::Phi(b, k)) => work.extend(p.blocks[b].phis[k].args.iter().copied()),
-                Some(&Made::Inst(b, i)) => {
-                    let inst = &p.blocks[b].insts[i];
-                    if inst.name().starts_with("s_load_dwordx") {
-                        if !body.contains(&b) {
-                            loads.insert(inst.machine.offset);
-                        }
-                        continue;
-                    }
-                    if matches!(
-                        inst.name(),
-                        "v_mov_b32" | "s_mov_b32" | "v_cndmask_b32" | "v_add_co_u32" | "v_add_co_ci_u32" | "v_lshlrev_b64" | "s_lshr_b64" | "s_and_b32"
-                    ) {
-                        // Its operands: not the old value of a register it
-                        // writes, which an earlier walk's base may be.
-                        let ops = &flow.operands[&(b, i)];
-                        work.extend(
-                            inst.reads
-                                .iter()
-                                .filter(|(r, v)| ops.contains(v) && !matches!(r, Reg::S(super::EXEC) | Reg::S(127) | Reg::Scc))
-                                .map(|r| r.1),
-                        );
-                    }
-                }
-                None => {}
-            }
-        }
-        #[cfg(test)]
-        if loads.len() != 1 {
-            eprintln!("view loads of the walk at {:#x}: {:x?}", p.blocks[head].offset, loads);
-        }
-        let mut loads = loads.into_iter();
-        match (loads.next(), loads.next()) {
-            (Some(view), None) => (Some(view), None),
-            _ => (None, None),
-        }
-    } else {
-        (
-            test.read(Reg::S(*code)).and_then(|v| before(v, "s_load_dwordx")),
-            test.read(Reg::V(regs[0])).and_then(|v| before(v, "s_load_dword")),
-        )
-    };
-    // The cull's multiplier of the triangle's facing: 1 leaves out back
-    // faces, -1 front faces.
-    let mut culls = BTreeSet::new();
-    for &b in &body {
-        for inst in &p.blocks[b].insts {
-            if let (Fields::Valu(v), "v_mul_i32_i24") = (&inst.fields, inst.name()) {
-                culls.extend(v.src.iter().filter_map(|o| match o {
-                    Operand::Const(129) => Some(Cull::Back as u8),
-                    Operand::Const(193) => Some(Cull::Front as u8),
-                    _ => None,
-                }));
-            }
-        }
-    }
-    // A walk that chooses by the hit kind it made (0xFE a front face, 0xFF a
-    // back face) does not commit the nearest triangle it meets: it keeps
-    // one thing of the front faces and another of the back faces. One
-    // query's committed hit is neither.
-    for &b in &body {
-        for inst in &p.blocks[b].insts {
-            if let Fields::Valu(v) = &inst.fields
-                && inst.name().starts_with("v_cmp")
-                && v.src.iter().any(|o| matches!(constant(o), Some(0xFE | 0xFF)))
-            {
-                return Err("a walk that commits by the face it met");
-            }
-        }
-    }
-    // Code of the program's own inside the walk (a candidate's alpha test:
-    // samples, buffer and image loads) is not a walk this reading takes.
-    for &b in &body {
-        for inst in &p.blocks[b].insts {
-            let own = match &inst.fields {
-                Fields::Image { .. } => !is_test(inst.name()),
-                Fields::Buffer { .. } => true,
-                _ => false,
-            };
-            if own {
-                return Err("a walk with code of the program's own in it");
-            }
-        }
-    }
-    // Whether the walk tests a triangle's opacity: the node's flag bit and
-    // the instance's two override bits made one number, compared with 1.
-    let mut opaque = Opaque::Force;
-    for &b in &body {
-        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
-            let Fields::Valu(valu) = &inst.fields else { continue };
-            if inst.name() != "v_and_or_b32" || valu.src.get(1).and_then(constant) != Some(1) {
-                continue;
-            }
-            let Some(made) = inst.writes.first().map(|w| w.1) else { continue };
-            let compared = flow.readers.get(&made).is_some_and(|r| {
-                r.iter().any(|&(rb, ri)| {
-                    let cmp = &p.blocks[rb].insts[ri];
-                    let Fields::Valu(c) = &cmp.fields else { return false };
-                    cmp.name() == "v_cmp_eq_u32" && c.src.iter().any(|o| constant(o) == Some(1))
-                })
-            });
-            let _ = i;
-            if compared {
-                opaque = Opaque::Only;
-            }
-        }
-    }
-    // Where the ray begins: the walk's compare of a triangle's t with
-    // something other than the extent.
-    let first_test = site.tests[0];
-    let extent_reg = {
-        let t = &p.blocks[first_test.block].insts[first_test.inst];
-        let Fields::Image { addr, .. } = &t.fields else { return Err("a node test that is not an image instruction") };
-        let mut regs = Vec::new();
-        for a in addr {
-            if let Operand::Vector { reg, dwords } = *a {
-                regs.extend((0..dwords).map(|k| reg + k));
-            }
-        }
-        Reg::V(regs[1 + usize::from(first_test.wide)])
-    };
-    let mut dwords: HashMap<Value, u8> = HashMap::new();
-    for t in &site.tests {
-        let inst = &p.blocks[t.block].insts[t.inst];
-        if let Fields::Image { data: Operand::Vector { reg, .. }, .. } = &inst.fields {
-            for k in 0..4 {
-                if let Some(v) = inst.write(Reg::V(reg + k)) {
-                    dwords.insert(v, k);
-                }
-            }
-        }
-    }
-    let is_t = |v: Value| match flow.made.get(&v) {
-        Some(&Made::Inst(b, i)) if body.contains(&b) => {
-            let inst = &p.blocks[b].insts[i];
-            inst.name().starts_with("v_mul")
-                && inst.writes.first().is_some_and(|w| computed(p, &flow, head, &body, &dwords, w.0, (b, i)) == Role::T)
-        }
-        _ => false,
-    };
-    let mut starts: BTreeSet<Option<Value>> = BTreeSet::new();
-    for &b in &body {
-        for inst in &p.blocks[b].insts {
-            let Fields::Valu(valu) = &inst.fields else { continue };
-            if !(inst.name().starts_with("v_cmp") && inst.name().ends_with("_f32")) || valu.src.len() < 2 {
-                continue;
-            }
-            let side = |o: &Operand| match o {
-                Operand::Vector { reg, .. } => inst.read(Reg::V(*reg)).map(|v| (Reg::V(*reg), v)),
-                _ => None,
-            };
-            let (a, b2) = (side(&valu.src[0]), side(&valu.src[1]));
-            #[cfg(test)]
-            if std::env::var("SITES_DEBUG").is_ok() {
-                eprintln!(
-                    "tmin cmp {:#x} {} src={:?} a_t={:?} b_t={:?}",
-                    inst.machine.offset,
-                    inst.name(),
-                    valu.src,
-                    a.map(|x| is_t(x.1)),
-                    b2.map(|x| is_t(x.1))
-                );
-            }
-            let other = match (a, b2) {
-                (Some((_, t)), None) if is_t(t) => constant(&valu.src[1]).map(|k| (k, None)),
-                (None, Some((_, t))) if is_t(t) => constant(&valu.src[0]).map(|k| (k, None)),
-                (Some((_, t)), Some((reg, v))) if is_t(t) => Some((1, Some((reg, v)))),
-                (Some((reg, v)), Some((_, t))) if is_t(t) => Some((1, Some((reg, v)))),
-                _ => None,
-            };
-            match other {
-                // Against the constant 0.
-                Some((0, None)) => {
-                    starts.insert(None);
-                }
-                Some((_, None)) => return Err("a walk whose t min is not read"),
-                // Against the extent: the far end. Against another
-                // register: the near end, a value from before the walk.
-                Some((_, Some((reg, v)))) if reg != extent_reg => match word(p, &flow, head, &body, v) {
-                    Word::Before(x) | Word::Carried { entry: x } => {
-                        starts.insert(Some(x));
-                    }
-                    Word::Inside => return Err("a walk whose t min is not read"),
-                },
-                _ => {}
-            }
-        }
-    }
-    let mut starts = starts.into_iter();
-    let t_min = match (starts.next(), starts.next()) {
-        (Some(None), None) => TMin::Zero,
-        (Some(Some(v)), None) => TMin::Value(v),
-        _ => return Err("a walk whose t min is not read"),
-    };
-    let masks = instance_masks(p, &flow, &body);
-    let mask = match masks[..] {
-        [one] => one,
-        [] => return Err("a walk whose instance mask is not read"),
-        _ => return Err("a walk with more than one instance mask"),
-    };
-    let cull = match culls.into_iter().collect::<Vec<u8>>()[..] {
-        [] => Cull::None,
-        [c] if c == Cull::Back as u8 => Cull::Back,
-        [c] if c == Cull::Front as u8 => Cull::Front,
-        _ => return Err("a walk with more than one cull"),
+    let Masked::Fixed(mask) = mask else {
+        return Err("a walk whose instance mask is a register's");
     };
     let program = Program { wave64: p.wave64, blocks, inputs: p.inputs.clone(), thread_counts: p.thread_counts };
-    let query = Query { at: first.offset, ray, mask, cull, t_min, opaque, results, fields: site.fields.clone(), view, root, replaced };
+    let query = Query { at: first.offset, ray, mask, cull, t_min, opaque, results, fields: site.fields.clone(), view, root, replaced, candidates: None };
     Ok((program, query))
 }
 
@@ -1549,6 +1640,36 @@ fn constant(o: &Operand) -> Option<u32> {
         Operand::Literal(l) => Some(l),
         _ => None,
     }
+}
+
+/// The register a walk's instance mask is in, where it is not a constant:
+/// `x & (reg << 24) != 0`, the register one nothing in the walk writes.
+fn mask_register(p: &Program, flow: &Flow, body: &BTreeSet<usize>) -> Option<Reg> {
+    let mut found = BTreeSet::new();
+    for &b in body {
+        for and in &p.blocks[b].insts {
+            if and.name() != "v_and_b32" {
+                continue;
+            }
+            let Fields::Valu(valu) = &and.fields else { continue };
+            for o in &valu.src {
+                let Operand::Scalar { code, .. } = o else { continue };
+                let Some(&Made::Inst(sb, si)) = and.read(Reg::S(*code)).and_then(|v| flow.made.get(&v)) else { continue };
+                let shift = &p.blocks[sb].insts[si];
+                let Fields::Sop { src, .. } = &shift.fields else { continue };
+                if shift.name() != "s_lshl_b32" || src.get(1).and_then(constant) != Some(24) {
+                    continue;
+                }
+                if let Some(Operand::Scalar { code, .. }) = src.first() {
+                    found.insert(Reg::S(*code));
+                }
+            }
+        }
+    }
+    let mut found = found.into_iter();
+    let (Some(reg), None) = (found.next(), found.next()) else { return None };
+    let written = body.iter().any(|&b| p.blocks[b].insts.iter().any(|i| i.write(reg).is_some()));
+    (!written).then_some(reg)
 }
 
 /// The instance masks the loop `body` tests: each a query's
@@ -1965,7 +2086,13 @@ fn plus(a: &Abs, b: &Abs) -> Abs {
 /// structure's address; the fields are at +48 on. The top level's address
 /// is the view's; the bottom level's is the committed instance's +60,
 /// which the code loads first.
-fn node_reads(p: &Program, flow: &Flow, body: &BTreeSet<usize>, left: &HashMap<Value, Level>) -> Option<Vec<(usize, Field)>> {
+fn node_reads(
+    p: &Program,
+    flow: &Flow,
+    body: &BTreeSet<usize>,
+    left: &HashMap<Value, Level>,
+    tolerant: bool,
+) -> Option<Vec<(usize, Field)>> {
     fn eval(p: &Program, flow: &Flow, body: &BTreeSet<usize>, left: &HashMap<Value, Level>, memo: &mut HashMap<Value, Abs>, v: Value, depth: u32) -> Abs {
         if let Some(&level) = left.get(&v) {
             return Abs::Ptr(level);
@@ -2076,6 +2203,10 @@ fn node_reads(p: &Program, flow: &Flow, body: &BTreeSet<usize>, left: &HashMap<V
                     return None;
                 }
                 let at = eval(p, flow, body, left, &mut memo, inst.read(Reg::V(*reg))?, 0);
+                #[cfg(test)]
+                if std::env::var("SITES_DEBUG").is_ok() {
+                    eprintln!("node load at {:#x}: {:?} + {}", inst.machine.offset, at, offset);
+                }
                 let (node, off, kinded) = plus(&at, &Abs::Const(vec![*offset as i32 as u32])).sum()?;
                 let field = match (node?, &off[..], kinded) {
                     (Level::Top, [60], false) => Field::InstanceBase,
@@ -2120,6 +2251,12 @@ fn node_reads(p: &Program, flow: &Flow, body: &BTreeSet<usize>, left: &HashMap<V
                         work.push(w.1);
                     }
                 }
+                continue;
+            }
+            // Float arithmetic on it: the register is another value's on
+            // the ways there that lanes take (a join with a value from
+            // outside the walk); no address is made so.
+            if tolerant && (name.ends_with("_f32") || name.ends_with("_f16")) {
                 continue;
             }
             #[cfg(test)]

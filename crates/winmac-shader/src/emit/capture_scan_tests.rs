@@ -949,8 +949,20 @@ fn walk_sites() {
         // Each walk as a query, alone: whether it is taken, and whether the
         // program without it still structures.
         for s in &all {
-            let what = match crate::ir::sites::substitute(&p, s) {
+            let one = if crate::ir::sites::fed(&p, s) {
+                crate::ir::sites::feed(&p, s, &all)
+            } else {
+                crate::ir::sites::substitute(&p, s)
+            };
+            let what = match one {
                 Ok((q, query)) => match crate::structure::structure(&q) {
+                    Ok(_) if query.candidates.is_some() => {
+                        let c = query.candidates.as_ref().unwrap();
+                        format!(
+                            "fed mask={:?} cull={:?} {:?} view={} fed={:?} fixed={:?} inside={:?} after={:?}",
+                            c.mask, query.cull, query.opaque, query.view.is_some(), c.fed, c.fixed, c.fields, query.fields
+                        )
+                    }
                     Ok(_) => format!(
                         "taken mask={:#x} cull={:?} view={} root={} results={}",
                         query.mask,
@@ -963,7 +975,7 @@ fn walk_sites() {
                 },
                 Err(why) => format!("not taken: {why}"),
             };
-            *taken.entry(what.split(" mask=").next().unwrap().to_string()).or_default() += 1usize;
+            *taken.entry(what.split(" mask=").next().unwrap().split(": feed").next().unwrap().to_string()).or_default() += 1usize;
             writeln!(f, "{hash}\tquery entry={:#x}\t{what}", p.blocks[s.entry].offset).unwrap();
         }
         for s in &all {

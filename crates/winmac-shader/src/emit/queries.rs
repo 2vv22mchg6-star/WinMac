@@ -23,7 +23,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::{EmitInput, HostShader, Options, emit_form, walk::Form};
-use crate::ir::sites::{Query, sites, substitute};
+use crate::ir::sites::{Query, fed, feed, sites, substitute};
 use crate::native::HwStage;
 use crate::{RootType, io, resource, structure};
 
@@ -76,6 +76,22 @@ pub(crate) fn current() -> Option<Rc<Plan>> {
 pub(crate) fn take_all(p: &crate::ir::Program) -> Option<(crate::ir::Program, Vec<Query>)> {
     let mut p = p.clone();
     let mut queries: Vec<Query> = Vec::new();
+    // First the walks whose own code of a candidate stays (`feed`): each
+    // numbers the program's values again, which a query taken whole names.
+    loop {
+        let all = sites(&p);
+        let Some(site) = all.iter().rev().find(|site| fed(&p, site)) else { break };
+        match feed(&p, site, &all) {
+            Ok((next, query)) => {
+                p = next;
+                queries.push(query);
+            }
+            Err(e) => {
+                note(format!("a walk at {:#x} is not taken (): {e}", p.blocks[site.entry].offset));
+                return None;
+            }
+        }
+    }
     loop {
         let all = sites(&p);
         if all.is_empty() {
