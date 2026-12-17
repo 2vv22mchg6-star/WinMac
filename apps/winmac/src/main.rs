@@ -4,6 +4,8 @@
 //! the user's cache directory (outside the repository).
 
 mod census;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod discovery;
 #[cfg(windows)]
 mod hooks;
 mod inspect;

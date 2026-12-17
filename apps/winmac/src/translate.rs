@@ -483,6 +483,7 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
     }
     let started = std::time::Instant::now();
     let seen = Mutex::new(HashSet::new());
+    let skipped: Mutex<BTreeMap<String, (usize, String)>> = Mutex::new(BTreeMap::new());
     // Usable cache hits, new translations, and refusals (including cached errors).
     let counts = [const { AtomicUsize::new(0) }; 3];
     for root in &paths {
@@ -493,17 +494,20 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
             if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
                 continue;
             }
-            let Ok(data) = std::fs::read(entry.path()) else {
-                continue;
-            };
-            let jobs = sources(&data);
-            let next = AtomicUsize::new(0);
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(threads.max(1) * 4);
+            let rx = Mutex::new(rx);
+            let taken = AtomicUsize::new(0);
+            let mut discovered = 0usize;
             std::thread::scope(|s| {
-                let workers: Vec<_> = (0..threads.min(jobs.len()))
+                let workers: Vec<_> = (0..threads.max(1))
                     .map(|_| {
                         s.spawn(|| {
-                            while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                                let Some(bytes) = job.bytes() else { continue };
+                            loop {
+                                let bytes = match lock(&rx).recv() {
+                                    Ok(bytes) => bytes,
+                                    Err(_) => break,
+                                };
+                                taken.fetch_add(1, Ordering::Relaxed);
                                 // As the title passes it: the container's own size
                                 // (a raw source runs on to the end of the file).
                                 let size = bytes.get(0x18..0x1c).map_or(0, |b| {
@@ -517,10 +521,17 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                                 let one = std::time::Instant::now();
                                 let (done, cached) =
                                     winmac_gpu::shader_cache::host_shader(container);
-                                let k = match (done.is_ok(), cached) {
-                                    (false, _) => 2,
-                                    (true, true) => 0,
-                                    (true, false) => 1,
+                                let k = match (&done, cached) {
+                                    (Err(reason), _) => {
+                                        let short = hash.to_hex()[..16].to_string();
+                                        lock(&skipped)
+                                            .entry(reason.to_string())
+                                            .and_modify(|(n, _)| *n += 1)
+                                            .or_insert((1, short));
+                                        2
+                                    }
+                                    (Ok(_), true) => 0,
+                                    (Ok(_), false) => 1,
                                 };
                                 counts[k].fetch_add(1, Ordering::Relaxed);
                                 tracing::debug!(
@@ -534,28 +545,36 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
                         })
                     })
                     .collect();
-                let [c, t, r] = &counts;
-                report(
-                    entry.path(),
-                    jobs.len(),
-                    "containers",
-                    &next,
-                    started,
-                    &workers,
-                    || {
-                        let n = |a: &AtomicUsize| a.load(Ordering::Relaxed);
-                        format!(
-                            "; all files so far: {} cached, {} translated, {} refused",
-                            n(c),
-                            n(t),
-                            n(r)
-                        )
-                    },
-                );
+                let _ = crate::discovery::visit(entry.path(), |bytes| {
+                    discovered += 1;
+                    tx.send(bytes.into_owned()).is_ok()
+                });
+                drop(tx);
+                if discovered > 0 {
+                    let [c, t, r] = &counts;
+                    report(
+                        entry.path(),
+                        discovered,
+                        "containers",
+                        &taken,
+                        started,
+                        &workers,
+                        || {
+                            let n = |a: &AtomicUsize| a.load(Ordering::Relaxed);
+                            format!(
+                                "; all files so far: {} cached, {} translated, {} refused",
+                                n(c),
+                                n(t),
+                                n(r)
+                            )
+                        },
+                    );
+                }
             });
         }
     }
     let [cached, translated, refused] = counts.map(AtomicUsize::into_inner);
+    let skipped = skipped.into_inner().unwrap_or_else(|e| e.into_inner());
     let bytes: u64 = walkdir::WalkDir::new(&dir)
         .into_iter()
         .filter_map(Result::ok)
@@ -569,6 +588,13 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>, pipelines: bool) -> Result
         cached + translated + refused,
         started.elapsed().as_secs_f64()
     );
+    if !skipped.is_empty() {
+        let mut by_count: Vec<_> = skipped.into_iter().collect();
+        by_count.sort_by(|a, b| b.1.0.cmp(&a.1.0).then_with(|| a.0.cmp(&b.0)));
+        for (reason, (count, sample)) in by_count {
+            println!("  skipped    {count:>5}  {reason} (e.g. {sample})");
+        }
+    }
     if let Some(path) = stamp.filter(|_| cached + translated > 0 && bytes > 0) {
         std::fs::write(path, b"ok")?;
     }
