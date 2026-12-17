@@ -415,6 +415,7 @@ fn rule() -> Row {
 fn when_text(when: When) -> (&'static str, Tone) {
     match when {
         When::Now => ("now", Tone::Now),
+        When::NextLaunch => ("next run", Tone::Later),
     }
 }
 

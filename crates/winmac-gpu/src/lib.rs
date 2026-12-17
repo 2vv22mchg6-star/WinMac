@@ -215,9 +215,8 @@ pub fn shader_warmup_key() -> &'static [u8; 32] {
 #[cfg(any(windows, test))]
 mod shader_replace;
 /// Screen effects left out at the switches' request (VODKA's screen-effect rows).
-#[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
-mod postfx;
+pub mod postfx;
 pub mod photo;
 #[cfg(windows)]
 mod shadow;

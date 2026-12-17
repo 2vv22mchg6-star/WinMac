@@ -111,6 +111,31 @@ pub struct FirstPerson {
     pub view_mode_at: usize,
 }
 
+/// The darker vignette when aiming or moving fast (`aim_vignette`).
+#[derive(Debug, Clone, Copy)]
+pub struct AimVignette {
+    /// Offsets in the image of the two blocks' guards, each ending in `jne rel8` (`75 xx`).
+    pub guards: [(usize, &'static [u8]); 2],
+}
+
+impl AimVignette {
+    /// Offsets in the image of the two guards' `jne rel8`.
+    pub const fn jumps(&self) -> [usize; 2] {
+        let [(aim, a), (fast, f)] = self.guards;
+        [aim + a.len() - 2, fast + f.len() - 2]
+    }
+}
+
+/// The title's graphics settings manager (`frame_settings_mgr_apply` and `needs_update`).
+#[derive(Debug, Clone, Copy)]
+pub struct SettingsManager {
+    pub apply: Function,
+    pub needs_update: Function,
+    pub current_at: usize,
+    pub pending_flag_at: usize,
+    pub set_slot: usize,
+}
+
 /// The hooks in the title's code.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -142,6 +167,10 @@ pub struct Hooks {
     pub weather: Option<Weather>,
     /// The title's camera selector for first-person view (`winmac_hle::firstperson`).
     pub first_person: Option<FirstPerson>,
+    /// The aim and speed vignette's two guard blocks (`aim_vignette`).
+    pub aim_vignette: Option<AimVignette>,
+    /// The title's frame settings manager (for `motion_blur`, `motion_blur_limit`, `motion_blur_scale`).
+    pub settings: Option<SettingsManager>,
 }
 
 /// The title's density getters. Each returns a `f32` multiplier in `xmm0`; a detour runs the
@@ -344,6 +373,29 @@ const HOOKS: Hooks = Hooks {
         select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
+    }),
+    aim_vignette: Some(AimVignette {
+        guards: [
+            // cmp byte [rip+7700FF6h], 1; jne +27h: SPOTMETER_aiming's block.
+            (0x49_6aaf, &[0x80, 0x3d, 0xf6, 0x0f, 0x70, 0x07, 0x01, 0x75, 0x27]),
+            // test al, 40h; sete cl; or cl, bl; test cl, 1; jne +43h: SPOTMETER_fast's block.
+            (0x49_6b47, &[0xa8, 0x40, 0x0f, 0x94, 0xc1, 0x08, 0xd9, 0xf6, 0xc1, 0x01, 0x75, 0x43]),
+        ],
+    }),
+    settings: Some(SettingsManager {
+        apply: Function {
+            rva: 0x1D7_0C40,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
+            rip_relative: &[],
+        },
+        needs_update: Function {
+            rva: 0x4F_6C90,
+            entry: &[0x8B, 0x91, 0x40, 0x08, 0x00, 0x00, 0xB0, 0x01],
+            rip_relative: &[],
+        },
+        current_at: 0x848,
+        pending_flag_at: 0x2488,
+        set_slot: 0x40,
     }),
 };
 

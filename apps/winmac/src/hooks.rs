@@ -380,6 +380,78 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Leaves out the darker vignette when aiming or moving fast when `aim_vignette`
+/// is off (`WINMAC_AIM_VIGNETTE=0` or F10 `settings.ini`).
+pub fn aim_vignette(base: usize) {
+    use winmac_hle::settings::options::ScreenEffect;
+    if winmac_hle::settings::screen_effect_kept(ScreenEffect::AimVignette) {
+        return;
+    }
+    let Some(p) = winmac_game::hooks::hooks().aim_vignette.as_ref() else {
+        return;
+    };
+    for (rva, bytes) in p.guards {
+        // SAFETY: the image is mapped at `base`; verify bytes before writing.
+        let found = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, bytes.len()) };
+        if found != bytes {
+            tracing::warn!("hook: aim vignette not left out: title+{rva:#x} bytes differ");
+            return;
+        }
+    }
+    let [aim, fast] = p.jumps();
+    let [(_, a), (_, f)] = p.guards;
+    let jne = |g: &[u8]| [g[g.len() - 2], g[g.len() - 1]];
+    let jmp = |g: &[u8]| [0xEB, g[g.len() - 1]];
+    let ok = winmac_loader::patch_code(base as u64, aim as u32, &jne(a), &jmp(a))
+        && (winmac_loader::patch_code(base as u64, fast as u32, &jne(f), &jmp(f)) || {
+            winmac_loader::patch_code(base as u64, aim as u32, &jmp(a), &jne(a));
+            false
+        });
+    if ok {
+        tracing::info!("hook: aim and speed vignette left out (title+{aim:#x}, title+{fast:#x})");
+    } else {
+        tracing::warn!("hook: aim and speed vignette patch failed");
+    }
+}
+
+static SETTINGS_APPLY: AtomicUsize = AtomicUsize::new(0);
+static SETTINGS_ASK: AtomicUsize = AtomicUsize::new(0);
+
+extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) -> u64 {
+    // SAFETY: the title's settings block, writable on the applying thread.
+    unsafe { winmac_hle::settings::applying(settings as *mut u8) };
+    // SAFETY: original function with its own arguments.
+    let original: extern "system" fn(usize, usize, u32) -> u64 =
+        unsafe { std::mem::transmute(SETTINGS_APPLY.load(Ordering::Acquire)) };
+    original(manager, settings, flag)
+}
+
+extern "system" fn settings_asked(manager: usize) -> u64 {
+    // SAFETY: the title's frame settings manager at needs_update entry.
+    unsafe { winmac_hle::settings::asking(manager) };
+    // SAFETY: original function with its own argument.
+    let original: extern "system" fn(usize) -> u64 =
+        unsafe { std::mem::transmute(SETTINGS_ASK.load(Ordering::Acquire)) };
+    original(manager)
+}
+
+/// Detours `frame_settings_mgr_apply` and `frame_settings_mgr_needs_update`
+/// so motion blur settings (`motion_blur`, `motion_blur_limit`, `motion_blur_scale`)
+/// reach the title both at startup and live from F10.
+pub fn title_settings(base: usize) {
+    let Some(m) = winmac_game::hooks::hooks().settings.as_ref() else {
+        return;
+    };
+    let group = [
+        ("frame_settings_mgr_apply", &m.apply, settings_applied as *const () as usize, &SETTINGS_APPLY),
+        ("frame_settings_mgr_needs_update", &m.needs_update, settings_asked as *const () as usize, &SETTINGS_ASK),
+    ];
+    if group_matches(base, &group) && place_group(base, &group) {
+        winmac_hle::settings::hook_manager(m.current_at, m.pending_flag_at);
+        tracing::debug!("hook: title frame settings manager detoured (motion blur)");
+    }
+}
+
 #[test]
 fn balanced_render_dimensions() {
     for (output, expected) in [(1920, 1120), (1080, 624), (1280, 736), (720, 416), (1664, 960), (936, 544)] {
