@@ -25,11 +25,12 @@ check_lighting() {
         exit 1
     }
 }
-check_lighting 'stand-in (default). Use RAYS=1 for bundled hardware rays.'
+check_lighting 'stand-in (default). Use RAYS=1 for hardware rays.'
 check_lighting 'stand-in (RAYS=0)' RAYS=0
 check_lighting 'compute (RAYS=compute)' RAYS=compute
 check_lighting hardware RAYS=1
-check_lighting hybrid RAYS=hybrid
+check_lighting hybrid RAYS=hybrid WINMAC_SHADERS_DIR="$fixture/shaders/replace"
+check_lighting hardware WINMAC_SHADERS_DIR="$fixture/shaders/replace"
 check_lighting hardware WINMAC_SHADER_REPLACE_DIR="$fixture"
 
 check() {
@@ -76,22 +77,44 @@ tracing=$(for source in "$root"/shaders/replace/rt/*.compute.views; do
     printf '%s\n' "${name%%.*}"
 done | sort -u | paste -sd, -)
 test "$(echo "$tracing" | tr ',' '\n' | wc -l)" -eq 64
-check "unset/$tracing,$pack/only" RAYS=1
+# Hardware rays need no folder: the title's ray programs trace by their translation. A folder given is taken.
+given="WINMAC_SHADERS_DIR=$fixture/shaders/replace"
+check "unset/unset/only" RAYS=1
+check "unset/$tracing,$pack/only" RAYS=1 "$given"
 check "unset/0123456789abcdef/only" RAYS=1 WINMAC_SHADER_REPLACE=0123456789abcdef
+cat >"$dir/winmac.sh" <<'STUB'
+#!/bin/sh
+printf '%s/%s\n' "${WINMAC_RAY_QUERIES-unset}" "${WINMAC_SHADER_REPLACE:+some}"
+STUB
+check 1/ RAYS=1
+check 1/some RAYS=1 "$given"
+check 1/some "$given"
+check unset/some RAYS=hybrid "$given"
+check unset/some RAYS=compute
+for needs in RAYS=hybrid 'RAYS=1 WINMAC_RAY_QUERIES=0'; do
+    if env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin $needs bash "$dir/repro-native.sh" test.exe >/dev/null 2>"$fixture/error"; then
+        exit 1
+    fi
+    grep -Fq 'this lighting needs tracing shaders' "$fixture/error"
+done
+cat >"$dir/winmac.sh" <<'STUB'
+#!/bin/sh
+printf '%s/%s/%s\n' "${WINMAC_BVH_BRANCH-unset}" "${WINMAC_SHADER_REPLACE-unset}" "${WINMAC_METAL_RT-unset}"
+STUB
 probe=f22a76fcb967ee59
 hybrid=$(echo "$tracing" | tr ',' '\n' | grep -vx "$probe" | paste -sd, -)
 test "$(echo "$hybrid" | tr ',' '\n' | wc -l)" -eq 63
-check "3/$hybrid,$pack/1" RAYS=hybrid
+check "3/$hybrid,$pack/1" RAYS=hybrid "$given"
 plus=$(echo "$hybrid,$pack" | tr ',' '\n' | sort -u | paste -sd, -)
-check "3/$plus/1" RAYS=hybrid RAYS_PLUS=1
+check "3/$plus/1" RAYS=hybrid RAYS_PLUS=1 "$given"
 check "2/$probe/1" RAYS=hybrid WINMAC_BVH_BRANCH=2 WINMAC_SHADER_REPLACE="$probe"
 cat >"$dir/winmac.sh" <<'STUB'
 #!/bin/sh
 printf '%s/%s/%s/%s/%s\n' "$WINMAC_BVH_BUILDER" "$WINMAC_STRUCTURE_VIEWS" "$WINMAC_RAY_SKIP" "$WINMAC_AMBIENT" "$WINMAC_ALPHA_LIGHT"
 STUB
-check 1/1/0// RAYS=hybrid
+check 1/1/0// RAYS=hybrid "$given"
 for conflict in WINMAC_METAL_RT=only WINMAC_BVH_BUILDER=0 WINMAC_STRUCTURE_VIEWS=0; do
-    if env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin RAYS=hybrid "$conflict" bash "$dir/repro-native.sh" test.exe 2>"$fixture/error"; then
+    if env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin RAYS=hybrid "$given" "$conflict" bash "$dir/repro-native.sh" test.exe 2>"$fixture/error"; then
         exit 1
     fi
     grep -q 'requires both BVH builders' "$fixture/error"
@@ -102,19 +125,19 @@ echo "$WINMAC_UPSCALER_MODE"
 STUB
 check balanced
 for rays in 0 compute 1 hybrid; do
-    check balanced RAYS="$rays"
-    check balanced RAYS="$rays" WINMAC_UPSCALER_MODE=
-    check quality RAYS="$rays" WINMAC_UPSCALER_MODE=quality
-    check 62% RAYS="$rays" WINMAC_UPSCALER_MODE=62%
+    check balanced RAYS="$rays" "$given"
+    check balanced RAYS="$rays" "$given" WINMAC_UPSCALER_MODE=
+    check quality RAYS="$rays" "$given" WINMAC_UPSCALER_MODE=quality
+    check 62% RAYS="$rays" "$given" WINMAC_UPSCALER_MODE=62%
 done
 cat >"$dir/winmac.sh" <<'STUB'
 #!/bin/sh
 echo "$WINMAC_METALFX_FG/$WINMAC_METALFX_FG_CLEAN/$WINMAC_METALFX_FG_PRESERVE/$WINMAC_METALFX_FG_GUARD"
 STUB
 for rays in 0 compute 1 hybrid; do
-    check 1/1/1/1 RAYS="$rays"
-    check 1/1/1/0 RAYS="$rays" WINMAC_METALFX_FG_GUARD=0
-    check 1/1/0/1 RAYS="$rays" WINMAC_METALFX_FG_PRESERVE=0
+    check 1/1/1/1 RAYS="$rays" "$given"
+    check 1/1/1/0 RAYS="$rays" "$given" WINMAC_METALFX_FG_GUARD=0
+    check 1/1/0/1 RAYS="$rays" "$given" WINMAC_METALFX_FG_PRESERVE=0
 done
 echo 'Lighting, render scale and frame generation defaults and overrides passed'
 

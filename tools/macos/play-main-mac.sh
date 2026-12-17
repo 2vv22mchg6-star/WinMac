@@ -20,13 +20,14 @@ d WINEMSYNC 1
 export WINMAC_UPSCALER_MODE="${WINMAC_UPSCALER_MODE:-balanced}"
 # Read the native Metal lighting mode before applying the stand-in defaults.
 # RAYS=0 selects the stand-ins even with local tracing shaders installed.
-# RAYS=1 selects the bundled tracing sources in shaders/replace/rt.
-# RAYS=hybrid uses both builders and leaves one screen-probe pass in compute.
-# Only top-level or external replacements change the launcher's default.
+# RAYS=1 traces by the title's own ray programs, translated as Metal ray queries: no shader files are needed.
+# WINMAC_SHADERS_DIR=<folder> gives replacement shaders of your own (tools/macos/rays.sh).
+# RAYS=hybrid uses both builders and leaves one screen-probe pass in compute; it needs such a folder.
+# A folder given changes the launcher's default to RAYS=1.
 # RAYS=compute needs no tracing replacements (tools/macos/rays-compute.sh): the console's builder
 # and the title's own ray programs run as translated compute, with no Metal ray queries.
 rays_default=0
-if ls "$(dirname "$0")/../../shaders/replace/"*.compute.views > /dev/null 2>&1 || [ -n "${WINMAC_SHADER_REPLACE_DIR:-}" ]; then
+if [ -n "${WINMAC_SHADERS_DIR:-}" ] || [ -n "${WINMAC_SHADER_REPLACE_DIR:-}" ]; then
   rays_default=1
 fi
 if [ "${WINMAC_GPU:-}" = metal ]; then
@@ -34,16 +35,20 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
     0)
       lighting="stand-in (RAYS=0)"
       if [ -z "${RAYS:-}" ]; then
-        lighting="stand-in (default). Use RAYS=1 for bundled hardware rays."
+        lighting="stand-in (default). Use RAYS=1 for hardware rays."
       fi ;;
     compute)
       . "$(dirname "$0")/rays-compute.sh"
       lighting="compute (RAYS=compute)" ;;
     *)
       . "$(dirname "$0")/rays.sh"
+      # With no replacement, the title's ray programs must trace by their translation.
       if [ -z "${WINMAC_SHADER_REPLACE:-}" ]; then
-        echo "play-main-mac.sh: hardware rays require tracing shaders. Use RAYS=compute or install the tracing pack." >&2
-        exit 1
+        case "${RAYS:-}/${WINMAC_RAY_QUERIES:-0}" in
+          hybrid/*|*/0)
+            echo "play-main-mac.sh: this lighting needs tracing shaders: give a folder with WINMAC_SHADERS_DIR=<folder>, or use RAYS=1 or RAYS=compute." >&2
+            exit 1 ;;
+        esac
       fi
       lighting="hardware"
       if [ "${RAYS:-}" = hybrid ]; then lighting="hybrid"; fi ;;

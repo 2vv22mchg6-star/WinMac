@@ -1,6 +1,7 @@
 //! Compiles the replacement shaders.
 //!
-//! The replacement shaders (`shaders/replace/`, its `README.md`) are loaded
+//! The replacement shaders (`shaders/replace/`, its `README.md`, or the folder
+//! `WINMAC_SHADERS_DIR` names in its place) are loaded
 //! by the layer from `target/shader-replace/`, compiled
 //! (`winmac_gpu::shader_replace`). They are compiled here so that no build
 //! of the program leaves them out or behind their sources: each
@@ -99,8 +100,14 @@ fn parallel_jobs() -> usize {
 
 fn replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
-    let shaders = repo.join("shaders");
-    let sources = shaders.join("replace");
+    // The sources: the folder `WINMAC_SHADERS_DIR` names (yours, as the launcher takes it: `tools/macos/rays.sh`),
+    // with its includes; else the repository's `shaders/replace`, where there is one.
+    println!("cargo:rerun-if-env-changed=WINMAC_SHADERS_DIR");
+    let given = std::env::var_os("WINMAC_SHADERS_DIR").filter(|d| !d.is_empty()).map(PathBuf::from);
+    let (shaders, sources) = match given {
+        Some(dir) => (dir.clone(), dir),
+        None => (repo.join("shaders"), repo.join("shaders").join("replace")),
+    };
     let out = repo.join("target").join("shader-replace");
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());

@@ -20,6 +20,8 @@ Run `tools/macos/winmac.sh --version` to build with the D3DMetal compiler. Check
 
 ## Metal tracing shaders
 
+`RAYS=1` does not need these: the title's ray programs trace by their own translation (`WINMAC_RAY_QUERIES`, [tuning](../../docs/tuning.md)). Replacements are taken only from a folder you give, `WINMAC_SHADERS_DIR=<folder>`, laid out as this one. To use this folder: `WINMAC_SHADERS_DIR="$PWD/shaders/replace"`, build, then run with the same setting.
+
 `RAYS=1` loads the [rt](rt/) pack. Its 64 compute shaders use inline ray queries. Each has a `.views` declaration for the acceleration structures it binds. Five shadow programs also have an `.interface` file and share `trace_shadow_rays.hlsli`. The Mac build places the compiled shaders and binding files directly in `target/shader-replace/`. Keep each filename unique across the two source folders.
 
 The tracing pack comes from [skuza-oss](https://github.com/skuza-oss) and upstream contributors at revision [`b41937665944205050d39aca516887a53b2796c9`](https://github.com/search?q=b41937665944205050d39aca516887a53b2796c9&type=commits), [GPL-3.0-or-later](../../LICENSE). This includes upstream translations published as HLSL. On 2026-12-13 WinMac replaced hard-coded heap limits and slots with `NULL_SLOT`, `TITLE_LIMIT` and `HEAP_VIEW_SLOT` from `../view_heap_layout.hlsli`, added source notices and normalized whitespace. Numeric heap limits in upstream comments refer to the original layout.
