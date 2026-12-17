@@ -5,6 +5,8 @@
 
 mod census;
 #[cfg(windows)]
+mod first_person_fov;
+#[cfg(windows)]
 mod hooks;
 mod inspect;
 // The title's mip streaming replaced whole (`WINMAC_MIPS_ON_CARD`).

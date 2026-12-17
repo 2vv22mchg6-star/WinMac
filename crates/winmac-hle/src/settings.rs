@@ -84,6 +84,8 @@ fn launcher_value(def: &options::Setting) -> Option<String> {
         Target::FrameGenerationClean => env("WINMAC_METALFX_FG_CLEAN")?,
         Target::PresentFilter => env("WINMAC_METAL_PRESENT_FILTER")?,
         Target::FrameCounter => env("WINMAC_METAL_FPS_OVERLAY")?,
+        Target::FirstPerson => env("WINMAC_FIRST_PERSON")?,
+        Target::FirstPersonFov => env("WINMAC_FIRST_PERSON_FOV")?,
         Target::Control(C::MouseSpeed) => env("WINMAC_MOUSE_SENS").unwrap_or_else(|| "1".to_owned()),
         Target::Control(control) => {
             let name = match control {
@@ -178,6 +180,26 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGenerationClean => live::ask(Live::FrameGenerationClean, number),
         Target::PresentFilter => live::ask(Live::PresentFilter, number),
         Target::FrameCounter => live::ask(Live::FrameCounter, number),
+        Target::FirstPerson => {
+            let on = match number {
+                Some(v) => v != 0,
+                None => std::env::var("WINMAC_FIRST_PERSON")
+                    .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true")),
+            };
+            crate::firstperson::set(on);
+        }
+        Target::FirstPersonFov => {
+            let parsed = value.or_else(|| {
+                std::env::var("WINMAC_FIRST_PERSON_FOV")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+            });
+            let bits = parsed
+                .filter(|&v| (70.0..=120.0).contains(&v))
+                .map(|v| (v as f32).to_bits())
+                .unwrap_or(0);
+            FIRST_PERSON_FOV.store(bits, Ordering::Relaxed);
+        }
         Target::Control(control) => crate::modules::gameinput::controls::set(control, value),
         Target::StickSensitivity(stick) => {
             crate::modules::gameinput::sticks::set_sensitivity(stick, value.unwrap_or(1.0));
@@ -216,6 +238,15 @@ fn ours_status(target: Target) -> String {
             Some((1, _)) => "Linear.".to_owned(),
             Some((_, _)) => "MetalFX spatial, where the window is larger than the picture.".to_owned(),
             None => String::new(),
+        },
+        Target::FirstPerson => if crate::firstperson::on() {
+            "On (press F7 to toggle).".to_owned()
+        } else {
+            "Off (press F7 to toggle).".to_owned()
+        },
+        Target::FirstPersonFov => match first_person_fov() {
+            Some(deg) => format!("{deg:.0} degrees horizontal (16:9)."),
+            None => "Title's own lens.".to_owned(),
         },
         Target::Control(control) => crate::modules::gameinput::controls::status(control),
         Target::StickSensitivity(_) | Target::StickCurve(_) => {
@@ -458,5 +489,31 @@ mod persist_tests {
         assert_eq!(other_val, Some(other.choices[0].text));
         assert_eq!(target_val, Some(target.choices[0].text));
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// First-person horizontal FOV in degrees (`f32::to_bits`), or 0 for the title's default.
+static FIRST_PERSON_FOV: AtomicU32 = AtomicU32::new(0);
+
+/// Returns the configured first-person horizontal FOV (70..=120 degrees), if set.
+pub fn first_person_fov() -> Option<f32> {
+    let bits = FIRST_PERSON_FOV.load(Ordering::Relaxed);
+    if bits == 0 {
+        std::env::var("WINMAC_FIRST_PERSON_FOV")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| (70.0..=120.0).contains(v))
+    } else {
+        Some(f32::from_bits(bits))
+    }
+}
+
+/// Toggles first-person view (`F7`) and updates the live F10 option if loaded.
+pub fn toggle_first_person() {
+    let on = crate::firstperson::toggle();
+    if let Some(s) = state().as_mut()
+        && let Some(opt) = s.opts.iter_mut().find(|o| o.def.target == Target::FirstPerson)
+    {
+        opt.wanted = Some(usize::from(on));
     }
 }

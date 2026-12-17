@@ -283,6 +283,103 @@ pub fn render_mode(base: usize, hash: &str) {
     }
 }
 
+static FIRST_PERSON_SELECT: AtomicUsize = AtomicUsize::new(0);
+static FIRST_PERSON_STATE: AtomicUsize = AtomicUsize::new(0);
+static FIRST_PERSON_MODE_AT: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn first_person_selecting() {
+    // SAFETY: the title's own accessor, which takes no arguments, called on the camera thread
+    // as the title calls it.
+    let state = unsafe {
+        std::mem::transmute::<usize, extern "C" fn() -> usize>(FIRST_PERSON_STATE.load(Ordering::Acquire))
+    }();
+    if state != 0 {
+        // SAFETY: the live object whose view mode the title's own test reads.
+        unsafe {
+            winmac_hle::firstperson::selecting(
+                (state + FIRST_PERSON_MODE_AT.load(Ordering::Acquire)) as *mut u32,
+            )
+        };
+    }
+}
+
+#[unsafe(naked)]
+extern "C" fn first_person_select() {
+    core::arch::naked_asm!(
+        "pushfq",
+        "push rax",
+        "push rcx",
+        "push rdx",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "sub rsp, 0x88",
+        "movups [rsp + 0x20], xmm0",
+        "movups [rsp + 0x30], xmm1",
+        "movups [rsp + 0x40], xmm2",
+        "movups [rsp + 0x50], xmm3",
+        "movups [rsp + 0x60], xmm4",
+        "movups [rsp + 0x70], xmm5",
+        "call {selecting}",
+        "movups xmm0, [rsp + 0x20]",
+        "movups xmm1, [rsp + 0x30]",
+        "movups xmm2, [rsp + 0x40]",
+        "movups xmm3, [rsp + 0x50]",
+        "movups xmm4, [rsp + 0x60]",
+        "movups xmm5, [rsp + 0x70]",
+        "add rsp, 0x88",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdx",
+        "pop rcx",
+        "pop rax",
+        "popfq",
+        "jmp qword ptr [rip + {original}]",
+        selecting = sym first_person_selecting,
+        original = sym FIRST_PERSON_SELECT,
+    )
+}
+
+/// Detours the title's camera selector in the image at `base`, enabling the
+/// `first_person` option (F10 menu or F7) and the first-person FOV hook.
+pub fn first_person(blake3_hex: &str, base: usize) {
+    let Some(p) = winmac_game::hooks::hooks().first_person.as_ref() else {
+        tracing::warn!("hook: none for this build (camera selector): the first-person option does nothing");
+        return;
+    };
+    let f = &p.select;
+    // SAFETY: the image is mapped at `base`; verify entry bytes before detouring.
+    if unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) } != f.entry {
+        tracing::warn!("hook: camera selector at title+{:#x} does not match expected bytes", f.rva);
+        return;
+    }
+    FIRST_PERSON_STATE.store(base + p.view_state, Ordering::Release);
+    FIRST_PERSON_MODE_AT.store(p.view_mode_at, Ordering::Release);
+    // SAFETY: verified entry bytes, idle image, hook preserves all registers and stack.
+    match unsafe {
+        winmac_loader::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            first_person_select as *const () as usize,
+            &FIRST_PERSON_SELECT,
+        )
+    } {
+        Ok(()) => {
+            tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva);
+            // SAFETY: same idle, hash-identified image as the selector above.
+            unsafe { crate::first_person_fov::install(blake3_hex, base) };
+        }
+        Err(e) => tracing::warn!(
+            "hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing",
+            f.rva
+        ),
+    }
+}
+
 #[test]
 fn balanced_render_dimensions() {
     for (output, expected) in [(1920, 1120), (1080, 624), (1280, 736), (720, 416), (1664, 960), (936, 544)] {

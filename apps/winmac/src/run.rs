@@ -713,6 +713,7 @@ pub fn run(
             false,
         );
     }
+    crate::hooks::first_person(build_hash.as_str(), image.base());
     winmac_loader::report_crashes();
     winmac_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     winmac_hle::runtime::use_console_timers();
