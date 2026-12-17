@@ -941,6 +941,19 @@ impl Hub {
         };
         // While the panel takes the input the title gets pads at rest and no keys.
         let taken = panel(menu_actions(&pads, &keys));
+        if !taken {
+            // F11 (VK_F11 = 0x7A) toggles the Metal Performance Advisor panel.
+            static F11_HELD: AtomicBool = AtomicBool::new(false);
+            let f11 = keys.iter().any(|k| k.virtual_key == 0x7A);
+            if f11 && !F11_HELD.swap(true, Ordering::AcqRel) {
+                winmac_gpu::advisor::toggle();
+            } else if !f11 {
+                F11_HELD.store(false, Ordering::Release);
+            }
+            if f11 {
+                keys.retain(|k| k.virtual_key != 0x7A);
+            }
+        }
         #[cfg(windows)]
         {
             if dualsense::enabled() {
