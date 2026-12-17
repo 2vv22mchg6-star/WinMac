@@ -7,6 +7,8 @@ mod census;
 mod gi_ultra;
 #[cfg(windows)]
 mod first_person_fov;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod discovery;
 #[cfg(windows)]
 mod hooks;
 mod inspect;
