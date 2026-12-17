@@ -90,6 +90,9 @@ pub struct Candidates {
     pub fed: Vec<(Reg, Fed)>,
     /// The constants the tracing instruction writes.
     pub fixed: Vec<(Reg, u32)>,
+    /// The registers it writes a scalar register's value to (a count of
+    /// passes, as on entry): register, scalar.
+    pub copied: Vec<(Reg, Reg)>,
     /// The register the latch reads and the value that goes round again.
     pub state: (Reg, u32),
     /// The loads inside the loop of the candidate's fields, by code offset.
@@ -511,6 +514,30 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
     // What the code after the loop reads of the lost code.
     let role_of: HashMap<Reg, Role> = site.results.iter().copied().collect();
     let mut fixed: BTreeMap<Reg, u32> = BTreeMap::new();
+    let mut copied: BTreeMap<Reg, Reg> = BTreeMap::new();
+    // The scalar register `v` is a copy of, where every lost instruction
+    // that makes it is `v_mov_b32 v, s` of one scalar that the loop only
+    // counts in (`s_add_i32 s, s, 1`).
+    let counter = |v: Value| -> Option<Reg> {
+        let mut from = BTreeSet::new();
+        for (mb, mi) in makers(v) {
+            let inst = &p.blocks[mb].insts[mi];
+            let Fields::Valu(valu) = &inst.fields else { return None };
+            match (inst.name(), valu.src.first()) {
+                ("v_mov_b32", Some(Operand::Scalar { code, .. })) if *code < 104 => from.insert(Reg::S(*code)),
+                _ => return None,
+            };
+        }
+        let mut from = from.into_iter();
+        let (Some(scalar), None) = (from.next(), from.next()) else { return None };
+        let counts = body.iter().all(|&b| {
+            p.blocks[b].insts.iter().filter(|i| i.write(scalar).is_some()).all(|i| {
+                let Fields::Sop { src, .. } = &i.fields else { return false };
+                i.name() == "s_add_i32" && src.iter().any(|o| super::constant(o) == Some(1))
+            })
+        });
+        counts.then_some(scalar)
+    };
     for (b, block) in p.blocks.iter().enumerate() {
         if body.contains(&b) || foreign.contains(&b) {
             continue;
@@ -550,11 +577,25 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
                 // there and the program's back when it leaves the
                 // instance, so after it they hold what they did on entry.
                 Some(_) if regs[2..].iter().any(|&r| Reg::V(r) == reg) => {}
+                // A copy each pass of a scalar the walk counts its passes
+                // in: the count, which the code after tests against the
+                // walk's cap. A query's walk makes no passes: the scalar's
+                // value on entry.
+                Some(_) if counter(v).is_some() => {
+                    copied.insert(reg, counter(v).unwrap());
+                }
                 // Anything else is the lost code's scratch (its stack,
                 // the node it was at, its state): nothing a program's
                 // source can read of a query. Where the code after the walk
                 // names such a register, it is on a way no lane takes.
-                Some(_) => {}
+                Some(_) => {
+                    #[cfg(test)]
+                    if std::env::var("SCRATCH_DEBUG").is_ok() {
+                        let from: Vec<String> =
+                            makers(v).iter().map(|&(mb, mi)| format!("{:#x}:{}", p.blocks[mb].insts[mi].machine.offset, p.blocks[mb].insts[mi].name())).collect();
+                        eprintln!("scratch {:#x}: {:?} read in block {:#x}, made at {}", p.blocks[head].offset, reg, block.offset, from.join(","));
+                    }
+                }
             }
         }
     }
@@ -671,12 +712,18 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
         super::Masked::Fixed(m) => Mask::Fixed(m),
         super::Masked::Register(reg) => Mask::Register(reg),
     };
+    let copied: Vec<(Reg, Reg)> = copied.into_iter().collect();
     let mut trace_reads: Vec<Reg> = ray.to_vec();
+    trace_reads.extend(copied.iter().map(|c| c.1));
     trace_reads.extend(t_min);
     if let Mask::Register(reg) = mask {
         trace_reads.push(reg);
     }
-    let trace = carrier(trace_at, trace_reads, fixed.iter().map(|f| f.0).chain([SCRATCH]).collect());
+    let trace = carrier(
+        trace_at,
+        trace_reads,
+        fixed.iter().map(|f| f.0).chain(copied.iter().map(|c| c.0)).chain([SCRATCH]).collect(),
+    );
     let step = carrier(
         test_inst.machine.offset,
         vec![ray[0], SCRATCH],
@@ -780,7 +827,7 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
         view_also,
         root,
         replaced: Vec::new(),
-        candidates: Some(Candidates { trace: trace_at, commit: commit_at, ray, t_min, mask, fed, fixed, state, fields: candidate }),
+        candidates: Some(Candidates { trace: trace_at, commit: commit_at, ray, t_min, mask, fed, fixed, copied, state, fields: candidate }),
     };
     Ok((program, query))
 }

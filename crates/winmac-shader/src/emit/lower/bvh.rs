@@ -489,6 +489,10 @@ impl Lower<'_> {
             let x = self.s.m.i32(k);
             self.write(inst, reg, x, None);
         }
+        for &(reg, scalar) in &c.copied {
+            let x = read(self, scalar)?;
+            self.write(inst, reg, x, None);
+        }
         Ok(())
     }
 
