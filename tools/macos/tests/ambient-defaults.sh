@@ -5,8 +5,12 @@ root="$(cd "$(dirname "$0")/../../.." && pwd)"
 fixture="$(mktemp -d "${TMPDIR:-/tmp}/winmac-lighting.XXXXXX")"
 trap 'rm -rf "$fixture"' EXIT
 dir="$fixture/tools/macos"
-mkdir -p "$dir" "$fixture/shaders/replace"
-ln -s "$root/shaders/replace/rt" "$fixture/shaders/replace/rt"
+# A folder of replacements as a user gives one: three tracing programs in rt/, and (below) the eight helpers.
+mkdir -p "$dir" "$fixture/shaders/replace/rt"
+for hash in 0873f80dd84a3c5c 3592426e3e9142d8 f22a76fcb967ee59; do
+    echo 'void main() {}' > "$fixture/shaders/replace/rt/$hash.compute.hlsl"
+    echo '0 1 8' > "$fixture/shaders/replace/rt/$hash.compute.views"
+done
 for name in repro-native play-main-mac rays rays-compute; do
     cp "$root/tools/macos/$name.sh" "$dir/"
 done
@@ -59,26 +63,22 @@ printf '%s/%s/%s\n' "${WINMAC_BVH_BRANCH-unset}" "${WINMAC_SHADER_REPLACE-unset}
 STUB
 pack=34fb51b8a0312e82,2dc364df5d3278b8,940c2635dc1312f4,f0c91b4d2578f5bf,0908c3a85098c08c,a25ed0e3d4d521ba,eae3498e6553afa8,b1317a69b11072be
 for hash in $(echo "$pack" | tr ',' ' '); do
-    test -s "$root/shaders/replace/$hash.compute.hlsl"
-    ln -s "$root/shaders/replace/$hash.compute.hlsl" "$fixture/shaders/replace/"
+    echo 'void main() {}' > "$fixture/shaders/replace/$hash.compute.hlsl"
 done
-check "3/$pack/unset" RAYS=compute
-check "2/$pack/unset" RAYS=compute WINMAC_BVH_BRANCH=2
-check "4/$pack/unset" RAYS=compute WINMAC_BVH_BRANCH=4
-check 3/unset/unset RAYS=compute WINMAC_COMPUTE_PACK=0
+given="WINMAC_SHADERS_DIR=$fixture/shaders/replace"
+# The helpers are taken only from a folder given.
+check 3/unset/unset RAYS=compute
+check "3/$pack/unset" RAYS=compute "$given"
+check "2/$pack/unset" RAYS=compute WINMAC_BVH_BRANCH=2 "$given"
+check "4/$pack/unset" RAYS=compute WINMAC_BVH_BRANCH=4 "$given"
+check 3/unset/unset RAYS=compute WINMAC_COMPUTE_PACK=0 "$given"
 check unset/unset/unset
 check unset/unset/unset RAYS=0 WINMAC_COMPUTE_PACK=1
 check 3/0123456789abcdef/unset RAYS=compute WINMAC_SHADER_REPLACE=0123456789abcdef
 check 3/0/unset RAYS=compute WINMAC_SHADER_REPLACE=0
-check "3/$pack/unset" RAYS=compute WINMAC_COMPUTE_PACK=1
-tracing=$(for source in "$root"/shaders/replace/rt/*.compute.views; do
-    test -s "$source" && test -s "${source%.views}.hlsl" || exit 1
-    name=${source##*/}
-    printf '%s\n' "${name%%.*}"
-done | sort -u | paste -sd, -)
-test "$(echo "$tracing" | tr ',' '\n' | wc -l)" -eq 64
+check "3/$pack/unset" RAYS=compute WINMAC_COMPUTE_PACK=1 "$given"
+tracing=0873f80dd84a3c5c,3592426e3e9142d8,f22a76fcb967ee59
 # Hardware rays need no folder: the title's ray programs trace by their translation. A folder given is taken.
-given="WINMAC_SHADERS_DIR=$fixture/shaders/replace"
 check "unset/unset/only" RAYS=1
 check "unset/$tracing,$pack/only" RAYS=1 "$given"
 check "unset/0123456789abcdef/only" RAYS=1 WINMAC_SHADER_REPLACE=0123456789abcdef
@@ -90,7 +90,8 @@ check 1/ RAYS=1
 check 1/some RAYS=1 "$given"
 check 1/some "$given"
 check unset/some RAYS=hybrid "$given"
-check unset/some RAYS=compute
+check unset/ RAYS=compute
+check unset/some RAYS=compute "$given"
 for needs in RAYS=hybrid 'RAYS=1 WINMAC_RAY_QUERIES=0'; do
     if env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin $needs bash "$dir/repro-native.sh" test.exe >/dev/null 2>"$fixture/error"; then
         exit 1
@@ -103,7 +104,7 @@ printf '%s/%s/%s\n' "${WINMAC_BVH_BRANCH-unset}" "${WINMAC_SHADER_REPLACE-unset}
 STUB
 probe=f22a76fcb967ee59
 hybrid=$(echo "$tracing" | tr ',' '\n' | grep -vx "$probe" | paste -sd, -)
-test "$(echo "$hybrid" | tr ',' '\n' | wc -l)" -eq 63
+test "$(echo "$hybrid" | tr ',' '\n' | wc -l)" -eq 2
 check "3/$hybrid,$pack/1" RAYS=hybrid "$given"
 plus=$(echo "$hybrid,$pack" | tr ',' '\n' | sort -u | paste -sd, -)
 check "3/$plus/1" RAYS=hybrid RAYS_PLUS=1 "$given"

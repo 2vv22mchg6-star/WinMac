@@ -664,7 +664,12 @@ pub(crate) fn ray_queries_for(container: &[u8]) -> bool {
         return false;
     }
     let hash = blake3::hash(container).to_hex()[..16].to_owned();
-    (*all || only.contains(&hash)) && !crate::shader_replace::names(&hash)
+    // (The replacements are the Windows build's, and the tests'.)
+    #[cfg(any(windows, test))]
+    let replaced = crate::shader_replace::names(&hash);
+    #[cfg(not(any(windows, test)))]
+    let replaced = false;
+    (*all || only.contains(&hash)) && !replaced
 }
 
 fn ray_queries_rule() -> &'static (bool, Vec<String>) {

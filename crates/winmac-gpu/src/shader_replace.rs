@@ -324,12 +324,22 @@ pub(crate) fn names(hash: &str) -> bool {
     on() && ReplacementHash::parse(hash).is_some_and(|h| chosen().contains(&h))
 }
 
-/// Whether compute program `hash` walks the console's ray-tracing structures: the folder has a
-/// replacement for it that traces (a `.views` file: there is one for each of the title's
-/// programs with a node test). Whatever the switch names; false without the folder.
+/// Whether compute program `hash` walks the console's ray-tracing structures: its code has a node test
+/// ([`note_walks`], said as it is translated), or the folder has a replacement for it that traces (a
+/// `.views` file). Whatever the switch names, and with no folder.
 pub(crate) fn walks(hash: &str) -> bool {
+    if WALKS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(hash)) {
+        return true;
+    }
     let Some(hash) = ReplacementHash::parse(hash) else { return false };
     files().is_some_and(|f| f.get(&(hash, "compute")).is_some_and(|file| !file.views.is_empty() || file.heap))
+}
+
+static WALKS: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+
+/// Compute program `hash` has a node test in its console code (`crate::pipeline::tests_nodes`): for [`walks`].
+pub(crate) fn note_walks(hash: &str) {
+    WALKS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(hash.to_owned());
 }
 
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {

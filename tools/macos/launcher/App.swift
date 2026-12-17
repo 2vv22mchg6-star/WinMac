@@ -267,7 +267,7 @@ struct Launcher: View {
             switch s.settings.values["RAYS"] {
             case "compute": options(compute)
             case "1":
-                Label("Replacement shaders on · 64 tracing shaders and 8 helpers", systemImage: "checkmark.circle.fill")
+                Label("The game's own ray programs, translated to Metal ray queries", systemImage: "checkmark.circle.fill")
                     .foregroundStyle(mint)
                 if s.settings.ignoredOverrides.contains(where: { s.settings.extra[$0] != nil }) {
                     Text("Hardware rays ignores conflicting Advanced overrides for tracing and replacement shaders.").foregroundStyle(.secondary)

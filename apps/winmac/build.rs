@@ -126,7 +126,7 @@ fn replacements() {
     // default lighting. The loader expects one flat directory of outputs.
     let tracing = sources.join("rt");
     if tracing.is_dir() {
-        let entries = std::fs::read_dir(&tracing).expect("read bundled tracing shaders");
+        let entries = std::fs::read_dir(&tracing).expect("read the tracing shaders of the folder");
         for entry in entries {
             let path = entry.expect("read tracing shader entry").path();
             if let Some(name) = path.file_name() {

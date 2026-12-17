@@ -503,10 +503,15 @@ struct LauncherTests {
         precondition(restored.process(root: repo).environment?["WINMAC_GPU"] == "metal")
         precondition(restored.command.contains("WINMAC_GPU='metal'"))
         precondition(restored.environment["RAYS"] == "compute" && restored.keepLog)
-        // Exercise real shader discovery with the project sources and a stub game.
-        let pack = URL(fileURLWithPath: "shaders/replace", isDirectory: true)
-        try fm.createDirectory(at: repo.appendingPathComponent("shaders"), withIntermediateDirectories: true)
-        try fm.createSymbolicLink(at: repo.appendingPathComponent("shaders/replace"), withDestinationURL: pack)
+        // Exercise shader discovery with a folder given (WINMAC_SHADERS_DIR) and a stub game.
+        let pack = temp.appendingPathComponent("my-shaders", isDirectory: true)
+        try fm.createDirectory(at: pack.appendingPathComponent("rt"), withIntermediateDirectories: true)
+        let given = ["0873f80dd84a3c5c", "f22a76fcb967ee59", "34fb51b8a0312e82"]
+        for hash in given.prefix(2) {
+            try "void main() {}".write(to: pack.appendingPathComponent("rt/\(hash).compute.hlsl"), atomically: false, encoding: .utf8)
+            try "0 1 8".write(to: pack.appendingPathComponent("rt/\(hash).compute.views"), atomically: false, encoding: .utf8)
+        }
+        try "void main() {}".write(to: pack.appendingPathComponent("\(given[2]).compute.hlsl"), atomically: false, encoding: .utf8)
         try """
         #!/bin/bash
         printf '%s\\n' "$RAYS" "$RAYS_PLUS" "$WINMAC_METAL_RT" "$WINMAC_RAY_SKIP" "$WINMAC_SHADER_REPLACE"
@@ -514,17 +519,16 @@ struct LauncherTests {
         settings.values["RAYS"] = "1"
         settings.values["RAYS_PLUS"] = "0"
         settings.extra = ["WINMAC_SHADER_REPLACE": "off", "WINMAC_SHADER_REPLACE_DIR": "/missing",
-                          "WINMAC_METAL_RT": "0", "WINMAC_RAY_SKIP": "shadow"]
+                          "WINMAC_METAL_RT": "0", "WINMAC_RAY_SKIP": "shadow", "WINMAC_SHADERS_DIR": pack.path]
         let hardware = try run(settings.process(root: repo))
         let lines = hardware.components(separatedBy: "\n")
         precondition(Array(lines.prefix(4)) == ["1", "1", "only", "0"])
-        let hashes = Set(lines[4].components(separatedBy: ","))
-        for dir in [pack, pack.appendingPathComponent("rt")] {
-            for name in try fm.contentsOfDirectory(atPath: dir.path) where name.hasSuffix(".compute.hlsl") {
-                precondition(hashes.contains(String(name.prefix(16))))
-            }
-        }
-        precondition(hashes.count >= 72)
+        precondition(Set(lines[4].components(separatedBy: ",")) == Set(given))
+        // With no folder given, hardware rays take no replacement: the title's ray programs trace by translation.
+        var bare = settings
+        bare.extra["WINMAC_SHADERS_DIR"] = nil
+        let alone = try run(bare.process(root: repo)).components(separatedBy: "\n")
+        precondition(Array(alone.prefix(5)) == ["1", "1", "only", "0", ""])
         let hardwareCopy = Process()
         hardwareCopy.currentDirectoryURL = repo
         hardwareCopy.executableURL = URL(fileURLWithPath: "/bin/bash")
@@ -540,7 +544,7 @@ struct LauncherTests {
         precondition(fill == "0\n\n\nactivate,shadow\n\n")
         settings.values["RAYS"] = "compute"
         let compute = try run(settings.process(root: repo))
-        precondition(compute.hasPrefix("compute\n\n\n0\n") && compute.split(separator: ",").count == 8)
+        precondition(compute == "compute\n\n\n0\n\n")
         settings = Settings(exe: exe.path, folder: temp.path)
         try """
         #!/bin/bash
@@ -693,7 +697,7 @@ struct LauncherTests {
         """.write(to: scripts.appendingPathComponent("fsr4/install.sh"), atomically: true, encoding: .utf8)
         let fsrInstall = try run(Settings.fsrProcess(root: repo))
         precondition(fsrInstall == "\(scripts.path)/fsr4/install.sh\nunset\n", fsrInstall)
-        print("Launcher tests passed with \(hashes.count) hardware replacements")
+        print("Launcher tests passed with \(given.count) replacements of a folder given")
     }
 }
 

@@ -96,7 +96,7 @@ To quit: the game's own menu, or close the window. If it hangs:
 | Render size | Balanced (58%, 1120×624 at 1080p on the supported build), scaled up by MetalFX temporal. `WINMAC_UPSCALER_MODE=quality` restores the game's own render size |
 | Upscaler | MetalFX temporal. Optional: FSR 4 (`sh tools/macos/fsr4/install.sh` once, or WinMac.app's **System → FSR 4 upscaler**, about 120 MB outside the checkout, then `WINMAC_FSR4=1`; WinMac.app uses it by default once installed, on M1 to M4 as well, where it costs more GPU time than on M5). It keeps thin things such as wires whole in motion, works with frame generation and needs 1920x1080 output (`tools/macos/fsr4/README.md`) |
 | Frame generation | On (macOS 26 or newer): MetalFX makes a frame between every two, with motion clean-up |
-| Lighting | The stand-in lighting: the game's translated shaders with an even fill light. `RAYS=compute` gives the game's own ray-traced lighting with eight bundled compute helpers. Use `RAYS=1` for hardware ray tracing with the bundled tracing pack. |
+| Lighting | The stand-in lighting: the game's translated shaders with an even fill light. `RAYS=compute` gives the game's own ray-traced lighting as translated compute. Use `RAYS=1` for hardware ray tracing: the game's ray programs translated as Metal ray queries. The repository ships no title shaders; `WINMAC_SHADERS_DIR=<folder>` takes a user's own. |
 | Quality levels | The game's own for every setting |
 | Frame-rate counter | On |
 | Controls | PC keyboard and mouse; click the window to capture the mouse, F6 or Option+Esc releases it; left / right click are the triggers; game pads work |
