@@ -274,6 +274,7 @@ pub(crate) fn present(
     if !m.has_layer() || frame.is_multiple_of(super::REFIT) {
         flush_submits();
         note_present_on_submit(frame);
+        capture_photo_if_pending(m, texture.as_deref());
         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
         m.present(frame, size, tex_h, ov_h);
@@ -288,6 +289,65 @@ pub(crate) fn present(
         *pending += 1;
     }
     enqueue_submit(SubmitJob::Present { frame, size, texture, overlay });
+}
+
+/// One-shot full-resolution texture readback for photo mode PNG export.
+fn capture_photo_if_pending(m: &super::Metal, texture: Option<&super::texture::MetalTexture>) {
+    let Some(sender) = crate::photo::claim_pending() else {
+        return;
+    };
+    let Some(tex) = texture else {
+        return;
+    };
+    let Some(format) = crate::photo::PhotoFormat::from_dxgi(tex.console_format) else {
+        tracing::warn!(format = tex.console_format, "photo: unsupported Metal texture format");
+        return;
+    };
+    let (w, h) = (tex.width, tex.height);
+    if w == 0 || h == 0 {
+        return;
+    }
+    let bytes_per_row = (w as usize * format.pixel_bytes()).next_multiple_of(256);
+    let total = bytes_per_row.saturating_mul(h as usize);
+    let aligned_len = total.next_multiple_of(16384);
+    let Ok(layout) = std::alloc::Layout::from_size_align(aligned_len, 16384) else {
+        return;
+    };
+    // SAFETY: non-zero page-aligned layout, freed before returning.
+    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+    if ptr.is_null() {
+        return;
+    }
+    if let Some(wrapped) = m.wrap(ptr, aligned_len) {
+        let mut stream = super::stream::Stream::default();
+        stream.download(
+            tex.handle,
+            0,
+            0,
+            [0, 0, 0],
+            [w, h, 1],
+            wrapped.handle,
+            0,
+            bytes_per_row as u64,
+            total as u64,
+        );
+        if let Ok(serial) = m.submit(&mut stream) {
+            let _ = m.wait(serial, Duration::from_secs(2));
+            // SAFETY: GPU finished writing `total` bytes into the wrapped buffer.
+            let data = unsafe { std::slice::from_raw_parts(ptr, total).to_vec() };
+            let _ = sender.send(crate::photo::PhotoFrame {
+                width: w,
+                height: h,
+                pitch: bytes_per_row,
+                format,
+                hdr_paper_white: None,
+                data,
+            });
+        }
+        m.release(wrapped.handle);
+    }
+    // SAFETY: `ptr` was allocated with `layout` and the Metal buffer was released above.
+    unsafe { std::alloc::dealloc(ptr, layout) };
 }
 
 /// Presents the title may have in flight at once (`WINMAC_METAL_PRESENT_DEPTH`,
@@ -892,6 +952,7 @@ fn workers() {
                     }
                     SubmitJob::Present { frame, size, texture, overlay } => {
                         note_present_on_submit(frame);
+                        capture_photo_if_pending(m, texture.as_deref());
                         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
                         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
                         m.present(frame, size, tex_h, ov_h);
