@@ -1570,38 +1570,71 @@ impl MetalHeap {
         LATE_WRITES.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// `WINMAC_MIPS_ON_CARD`, [`remake_mip`]: slot `index`,
-    /// if it is still made from record `key`, takes the entry of `view` (a
-    /// view of a mip handle whose texture changed) late: written by the GPU
-    /// after the uploads recorded before the next [`take_late`]. The slot
-    /// holds the new texture from here; the old one is held by the late
-    /// entry until the GPU has run it. False: the slot was written since.
-    fn remake(&self, index: u32, key: u64, view: &View) -> bool {
-        if index >= self.count {
-            return false;
-        }
-        let i = index as usize;
-        let bit = 1u64 << (i & 63);
-        let old = {
-            let _building = crate::metal::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
-            let mut stripe = self.slot_locks[(i >> 8) & (SLOT_LOCKS - 1)].lock().unwrap_or_else(|e| e.into_inner());
-            if self.keys[i].load(Ordering::Acquire) != key {
-                return false;
+    /// `WINMAC_MIPS_ON_CARD`, [`remake_mip_batch`]: applies a slice of slot
+    /// remakes belonging to one stripe of this heap under a single stripe lock,
+    /// reusing computed [`Entry`] results for identical `(resource, desc)`
+    /// descriptors within the batch. Appends displaced textures to `displaced`
+    /// so they are dropped after locks are released.
+    #[allow(clippy::type_complexity)]
+    fn remake_stripe_batch(
+        &self,
+        stripe_idx: usize,
+        items: &[(u32, u64, [u32; 14], [u32; 16])],
+        cache: &mut Vec<(bool, [u32; 14], [u32; 16], Entry, Option<Arc<crate::metal::texture::MetalTexture>>, u8, u64, bool)>,
+        displaced: &mut Vec<Arc<crate::metal::texture::MetalTexture>>,
+        stale: &mut Vec<(usize, u32)>,
+        heap_key: usize,
+    ) -> u64 {
+        let mut remade = 0u64;
+        let mut stripe = self.slot_locks[stripe_idx].lock().unwrap_or_else(|e| e.into_inner());
+        for &(index, key, resource, desc) in items {
+            if index >= self.count {
+                stale.push((heap_key, index));
+                continue;
             }
+            let i = index as usize;
+            if self.keys[i].load(Ordering::Acquire) != key {
+                stale.push((heap_key, index));
+                continue;
+            }
+            let bit = 1u64 << (i & 63);
             let had_tex = self.tex_bits[i >> 6].load(Ordering::Relaxed) & bit != 0;
             if had_tex && let Some(old) = stripe.get(&index) {
                 crate::metal::texture::note_slot_level(old, self.slot_levels[i].load(Ordering::Relaxed), false);
             }
-            let mut meta = SlotMeta::default();
-            let entry = entry(view, self.sampler, &mut meta);
+            let cached = cache
+                .iter()
+                .find(|(s, r, d, ..)| *s == self.sampler && *r == resource && *d == desc)
+                .map(|(_, _, _, e, tex, lvl, ident, null)| (*e, tex.clone(), *lvl, *ident, *null));
+            let (entry, texture, level, mip_ident, mip_null, shadow) = match cached {
+                Some((e, tex, lvl, ident, null)) => (e, tex, lvl, ident, null, None),
+                None => {
+                    let mut meta = SlotMeta::default();
+                    let e = entry(&View::Placed(false, resource, desc), self.sampler, &mut meta);
+                    let shadow = meta.shadow.take();
+                    if shadow.is_none() {
+                        cache.push((
+                            self.sampler,
+                            resource,
+                            desc,
+                            e,
+                            meta.texture.clone(),
+                            meta.level,
+                            meta.mip_ident,
+                            meta.mip_null,
+                        ));
+                    }
+                    (e, meta.texture, meta.level, meta.mip_ident, meta.mip_null, shadow)
+                }
+            };
             if let Some(s) = self.slot_mip_idents.get(i) {
-                s.store(if meta.mip_null { 0 } else { meta.mip_ident }, Ordering::Relaxed);
+                s.store(if mip_null { 0 } else { mip_ident }, Ordering::Relaxed);
             }
-            self.show_shadow(i, meta.shadow.take());
-            let old = match meta.texture {
+            self.show_shadow(i, shadow);
+            let old = match texture {
                 Some(t) => {
-                    crate::metal::texture::note_slot_level(&t, meta.level, true);
-                    self.slot_levels[i].store(meta.level, Ordering::Relaxed);
+                    crate::metal::texture::note_slot_level(&t, level, true);
+                    self.slot_levels[i].store(level, Ordering::Relaxed);
                     self.tex_bits[i >> 6].fetch_or(bit, Ordering::Release);
                     stripe.insert(index, t)
                 }
@@ -1611,10 +1644,12 @@ impl MetalHeap {
                 }
             };
             self.set(index, entry, true, old.as_ref());
-            old
-        };
-        drop(old);
-        true
+            if let Some(old) = old {
+                displaced.push(old);
+            }
+            remade += 1;
+        }
+        remade
     }
 
     /// Makes slot `index`'s entry from the title's record at `handle`.
@@ -1960,14 +1995,59 @@ pub(crate) fn has_late() -> bool {
     late_entries() && !LATE.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
 }
 
-/// `WINMAC_MIPS_ON_CARD`: slot `index` of the heap at `heap`,
-/// made from record `key` as the view `(resource, desc)` of a mip handle,
-/// is written again for the texture the handle shows now, late
-/// ([`MetalHeap::remake`]). False: the heap is gone or the slot was written
-/// since, and the handle forgets it.
-pub(crate) fn remake_mip(heap: usize, index: u32, key: u64, resource: &[u32; 14], desc: &[u32; 16]) -> bool {
-    let live = LIVE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|l| l.get(&heap)?.upgrade());
-    live.is_some_and(|h| h.remake(index, key, &View::Placed(false, *resource, *desc)))
+/// `WINMAC_MIPS_ON_CARD`: batched remake of mip-handle slots across heaps.
+/// Resolves live heaps once, groups slot updates by `(heap, stripe)` so
+/// `BUILDING.read()` and each stripe lock are acquired once per batch/group,
+/// deduplicates identical `(resource, desc)` views, and drops displaced
+/// textures after releasing all locks. Returns `(remade, stale)`.
+#[allow(clippy::type_complexity)]
+pub(crate) fn remake_mip_batch(
+    slots: &[((usize, u32), (u64, [u32; 14], [u32; 16]))],
+) -> (u64, Vec<(usize, u32)>) {
+    if slots.is_empty() {
+        return (0, Vec::new());
+    }
+    let mut heaps: HashMap<usize, Option<Arc<MetalHeap>>> = HashMap::new();
+    {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        for &((heap, _), _) in slots {
+            heaps
+                .entry(heap)
+                .or_insert_with(|| live.as_ref().and_then(|l| l.get(&heap)?.upgrade()));
+        }
+    }
+    let mut grouped: std::collections::BTreeMap<(usize, usize), Vec<(u32, u64, [u32; 14], [u32; 16])>> =
+        std::collections::BTreeMap::new();
+    let mut stale = Vec::new();
+    for &((heap, index), (key, resource, desc)) in slots {
+        if heaps.get(&heap).and_then(|h| h.as_ref()).is_some() {
+            let stripe = (index as usize >> 8) & (SLOT_LOCKS - 1);
+            grouped.entry((heap, stripe)).or_default().push((index, key, resource, desc));
+        } else {
+            stale.push((heap, index));
+        }
+    }
+    let mut remade = 0u64;
+    let mut displaced = Vec::with_capacity(slots.len());
+    let mut cache = Vec::new();
+    if !grouped.is_empty() {
+        let _building = crate::metal::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
+        for ((heap_key, stripe_idx), items) in grouped {
+            if let Some(Some(heap)) = heaps.get(&heap_key) {
+                remade += heap.remake_stripe_batch(
+                    stripe_idx,
+                    &items,
+                    &mut cache,
+                    &mut displaced,
+                    &mut stale,
+                    heap_key,
+                );
+            }
+        }
+    }
+    drop(displaced);
+    drop(cache);
+    (remade, stale)
 }
 
 /// Entries a submission writes: their slots take entries at once again
