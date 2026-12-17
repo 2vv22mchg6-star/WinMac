@@ -27,6 +27,10 @@ pub enum Target {
     /// The frame-rate counter in the window's corner (`winmac_gpu::live`):
     /// 0 off, 1 on.
     FrameCounter,
+    /// Post-processing screen effects (next-launch shader strips or code patches).
+    ScreenEffect(ScreenEffect),
+    /// Title motion blur settings (`frame_settings_mgr_apply` / `needs_update`).
+    MotionBlur(MotionBlur),
     /// One of the mouse controls (`crate::modules::gameinput`, its
     /// `controls`; the Controls page).
     Control(Control),
@@ -58,11 +62,31 @@ pub enum Control {
     ClickFights,
 }
 
+/// Screen effects that can be disabled on next launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenEffect {
+    Vignette,
+    DarkEdges,
+    DepthOfField,
+    HeatHaze,
+    AimVignette,
+}
+
+/// Title motion blur controls applied via the frame settings manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MotionBlur {
+    Enabled,
+    Limit,
+    Scale,
+}
+
 /// When a changed value takes effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum When {
     /// While the title runs.
     Now,
+    /// On the next launch.
+    NextLaunch,
 }
 
 /// The page of the menu and the section of the file.
@@ -152,6 +176,78 @@ pub const SETTINGS: &[Setting] = &[
         about: "The counter in the window's top left corner, all of it: the frame rate and frame time (with frame generation making frames, the rate shown, marked FG), the Mac's CPU and the program's memory, and while Metal pipelines are being built, how many are pending and done.",
         target: Target::FrameCounter,
         choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "vignette",
+        page: Page::Picture,
+        label: "Vignette",
+        about: "Post-processing screen vignette. Turn off to strip from shaders on next launch.",
+        target: Target::ScreenEffect(ScreenEffect::Vignette),
+        choices: SWITCH,
+        when: When::NextLaunch,
+    },
+    Setting {
+        key: "dark_edges",
+        page: Page::Picture,
+        label: "Dark screen edges",
+        about: "Dark edge gradient on composites and local exposure. Turn off to strip on next launch.",
+        target: Target::ScreenEffect(ScreenEffect::DarkEdges),
+        choices: SWITCH,
+        when: When::NextLaunch,
+    },
+    Setting {
+        key: "depth_of_field",
+        page: Page::Picture,
+        label: "Depth of field",
+        about: "Post-processing depth of field blur. Turn off to strip from shaders on next launch.",
+        target: Target::ScreenEffect(ScreenEffect::DepthOfField),
+        choices: SWITCH,
+        when: When::NextLaunch,
+    },
+    Setting {
+        key: "heat_haze",
+        page: Page::Picture,
+        label: "Heat haze",
+        about: "Post-processing heat distortion shimmer. Turn off to strip from shaders on next launch.",
+        target: Target::ScreenEffect(ScreenEffect::HeatHaze),
+        choices: SWITCH,
+        when: When::NextLaunch,
+    },
+    Setting {
+        key: "aim_vignette",
+        page: Page::Picture,
+        label: "Aim & speed vignette",
+        about: "Darker exposure spot-meter vignette when aiming or moving fast. Takes effect on next launch.",
+        target: Target::ScreenEffect(ScreenEffect::AimVignette),
+        choices: SWITCH,
+        when: When::NextLaunch,
+    },
+    Setting {
+        key: "motion_blur",
+        page: Page::Picture,
+        label: "Motion blur",
+        about: "The title's motion blur.",
+        target: Target::MotionBlur(MotionBlur::Enabled),
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "motion_blur_limit",
+        page: Page::Picture,
+        label: "Motion blur limit",
+        about: "Maximum motion blur length in pixels (the title's default is 16).",
+        target: Target::MotionBlur(MotionBlur::Limit),
+        choices: &[c("4", 4.0), c("8", 8.0), c("12", 12.0), c("16", 16.0), c("24", 24.0), c("32", 32.0)],
+        when: When::Now,
+    },
+    Setting {
+        key: "motion_blur_scale",
+        page: Page::Picture,
+        label: "Motion blur scale",
+        about: "Strength multiplier on motion blur length (the title's default is 1).",
+        target: Target::MotionBlur(MotionBlur::Scale),
+        choices: &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0)],
         when: When::Now,
     },
     Setting {

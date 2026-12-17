@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use options::{SETTINGS, Setting, Target};
+use options::{MotionBlur, SETTINGS, ScreenEffect, Setting, Target};
 
 pub use menu::{BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, input};
 
@@ -84,6 +84,8 @@ fn launcher_value(def: &options::Setting) -> Option<String> {
         Target::FrameGenerationClean => env("WINMAC_METALFX_FG_CLEAN")?,
         Target::PresentFilter => env("WINMAC_METAL_PRESENT_FILTER")?,
         Target::FrameCounter => env("WINMAC_METAL_FPS_OVERLAY")?,
+        Target::ScreenEffect(e) => env(screen_effect_env(e))?,
+        Target::MotionBlur(m) => env(motion_blur_env(m))?,
         Target::Control(C::MouseSpeed) => env("WINMAC_MOUSE_SENS").unwrap_or_else(|| "1".to_owned()),
         Target::Control(control) => {
             let name = match control {
@@ -178,6 +180,37 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameGenerationClean => live::ask(Live::FrameGenerationClean, number),
         Target::PresentFilter => live::ask(Live::PresentFilter, number),
         Target::FrameCounter => live::ask(Live::FrameCounter, number),
+        Target::ScreenEffect(effect) => {
+            let off = number == Some(0);
+            let bit = 1u8 << screen_effect_bit(effect);
+            if off {
+                SCREEN_EFFECTS_OFF.fetch_or(bit, Ordering::AcqRel);
+            } else {
+                SCREEN_EFFECTS_OFF.fetch_and(!bit, Ordering::AcqRel);
+            }
+            publish_postfx_strips();
+        }
+        Target::MotionBlur(mb) => {
+            match mb {
+                MotionBlur::Enabled => {
+                    let encoded = match number {
+                        Some(0) => 1, // off
+                        Some(_) => 2, // on
+                        None => 0,    // default
+                    };
+                    MOTION_BLUR_ENABLED.store(encoded, Ordering::Release);
+                }
+                MotionBlur::Limit => {
+                    let bits = value.map(|v| (v as f32).to_bits()).unwrap_or(0);
+                    MOTION_BLUR_LIMIT.store(bits, Ordering::Release);
+                }
+                MotionBlur::Scale => {
+                    let bits = value.map(|v| (v as f32).to_bits()).unwrap_or(0);
+                    MOTION_BLUR_SCALE.store(bits, Ordering::Release);
+                }
+            }
+            MOTION_BLUR_DIRTY.store(true, Ordering::Release);
+        }
         Target::Control(control) => crate::modules::gameinput::controls::set(control, value),
         Target::DualSense(control) => {
             if std::env::var("WINMAC_DUALSENSE_FEEDBACK").as_deref() != Ok("0") {
@@ -211,6 +244,12 @@ fn ours_status(target: Target) -> String {
             Some((_, _)) => "MetalFX spatial, where the window is larger than the picture.".to_owned(),
             None => String::new(),
         },
+        Target::ScreenEffect(effect) => if screen_effect_kept(effect) {
+            "Kept (takes effect on next launch).".to_owned()
+        } else {
+            "Stripped / disabled (takes effect on next launch).".to_owned()
+        },
+        Target::MotionBlur(_) => "Applied to the title's frame settings.".to_owned(),
         Target::Control(control) => crate::modules::gameinput::controls::status(control),
         Target::DualSense(Pad::Resistance) if !Observer::Vehicle.ready() => {
             if std::env::var("WINMAC_DUALSENSE_NOTCH").as_deref() == Ok("1") {
@@ -349,4 +388,128 @@ pub fn load(path: PathBuf, drawn: bool) {
     );
     opts.push(Opt { def: &options::TEST_SPEAKER, wanted: None });
     *state() = Some(State { path, file, opts, menu: menu::Menu::default(), drawn });
+}
+
+fn screen_effect_env(effect: ScreenEffect) -> &'static str {
+    match effect {
+        ScreenEffect::Vignette => "WINMAC_VIGNETTE",
+        ScreenEffect::DarkEdges => "WINMAC_DARK_EDGES",
+        ScreenEffect::DepthOfField => "WINMAC_DEPTH_OF_FIELD",
+        ScreenEffect::HeatHaze => "WINMAC_HEAT_HAZE",
+        ScreenEffect::AimVignette => "WINMAC_AIM_VIGNETTE",
+    }
+}
+
+fn screen_effect_bit(effect: ScreenEffect) -> u8 {
+    match effect {
+        ScreenEffect::Vignette => 0,
+        ScreenEffect::DarkEdges => 1,
+        ScreenEffect::DepthOfField => 2,
+        ScreenEffect::HeatHaze => 3,
+        ScreenEffect::AimVignette => 4,
+    }
+}
+
+fn motion_blur_env(mb: MotionBlur) -> &'static str {
+    match mb {
+        MotionBlur::Enabled => "WINMAC_MOTION_BLUR",
+        MotionBlur::Limit => "WINMAC_MOTION_BLUR_LIMIT",
+        MotionBlur::Scale => "WINMAC_MOTION_BLUR_SCALE",
+    }
+}
+
+static SCREEN_EFFECTS_OFF: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// 0 = default (title's own), 1 = off, 2 = on.
+static MOTION_BLUR_ENABLED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// f32 bits, or 0 for title default.
+static MOTION_BLUR_LIMIT: AtomicU32 = AtomicU32::new(0);
+/// f32 bits, or 0 for title default.
+static MOTION_BLUR_SCALE: AtomicU32 = AtomicU32::new(0);
+static MOTION_BLUR_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SETTINGS_MGR: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+
+fn publish_postfx_strips() {
+    let bits = SCREEN_EFFECTS_OFF.load(Ordering::Acquire);
+    winmac_gpu::postfx::set_settings_strips(
+        bits & (1 << 0) != 0,
+        bits & (1 << 1) != 0,
+        bits & (1 << 2) != 0,
+        bits & (1 << 3) != 0,
+    );
+}
+
+/// Whether `effect` should be kept (true) or stripped/disabled (false).
+/// Explicit `WINMAC_*` env vars win over `settings.ini`.
+pub fn screen_effect_kept(effect: ScreenEffect) -> bool {
+    if let Ok(v) = std::env::var(screen_effect_env(effect))
+        && !v.trim().is_empty()
+    {
+        return !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no");
+    }
+    let bit = 1u8 << screen_effect_bit(effect);
+    SCREEN_EFFECTS_OFF.load(Ordering::Acquire) & bit == 0
+}
+
+/// Records the title's settings manager layout once detoured.
+pub fn hook_manager(current_at: usize, pending_flag_at: usize) {
+    let _ = SETTINGS_MGR.set((current_at, pending_flag_at));
+}
+
+/// Applies configured motion blur overrides into the title's 0x6F8-byte settings block.
+///
+/// # Safety
+/// `settings` must point to the title's writable settings block on the applying thread.
+pub unsafe fn applying(settings: *mut u8) {
+    if settings.is_null() {
+        return;
+    }
+    let enabled = match MOTION_BLUR_ENABLED.load(Ordering::Acquire) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => std::env::var("WINMAC_MOTION_BLUR").ok().and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(false),
+            "1" | "on" | "true" | "yes" => Some(true),
+            _ => None,
+        }),
+    };
+    if let Some(on) = enabled {
+        // SAFETY: offset 0x56C is `advancedGraphics.motionBlur` (bool).
+        unsafe { settings.add(0x56C).write_unaligned(u8::from(on)) };
+    }
+    let limit = match MOTION_BLUR_LIMIT.load(Ordering::Acquire) {
+        0 => std::env::var("WINMAC_MOTION_BLUR_LIMIT").ok().and_then(|v| v.trim().parse::<f32>().ok()),
+        bits => Some(f32::from_bits(bits)),
+    };
+    if let Some(v) = limit {
+        // SAFETY: offset 0x570 is `advancedGraphics.motionBlurLimit` (f32).
+        unsafe { (settings.add(0x570) as *mut f32).write_unaligned(v) };
+    }
+    let scale = match MOTION_BLUR_SCALE.load(Ordering::Acquire) {
+        0 => std::env::var("WINMAC_MOTION_BLUR_SCALE").ok().and_then(|v| v.trim().parse::<f32>().ok()),
+        bits => Some(f32::from_bits(bits)),
+    };
+    if let Some(v) = scale {
+        // SAFETY: offset 0x574 is `advancedGraphics.motionBlurScale` (f32).
+        unsafe { (settings.add(0x574) as *mut f32).write_unaligned(v) };
+    }
+}
+
+/// Called from `frame_settings_mgr_needs_update(manager)`: if live motion blur
+/// settings changed, writes them into the manager's current block and marks an
+/// update pending.
+///
+/// # Safety
+/// `manager` must be a valid pointer to the title's frame settings manager.
+pub unsafe fn asking(manager: usize) {
+    if manager == 0 || !MOTION_BLUR_DIRTY.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let Some(&(current_at, pending_flag_at)) = SETTINGS_MGR.get() else {
+        return;
+    };
+    // SAFETY: `manager + current_at` is the live settings block, `pending_flag_at` triggers re-apply.
+    unsafe {
+        applying((manager + current_at) as *mut u8);
+        ((manager + pending_flag_at) as *mut u8).write_unaligned(1);
+    }
 }
