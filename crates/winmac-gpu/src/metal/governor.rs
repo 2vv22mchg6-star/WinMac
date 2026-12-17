@@ -273,6 +273,10 @@ pub(crate) fn look(frame: u64) -> bool {
         *said = Said { at: Some(Instant::now()), pruned: memory.pruned, peak: f.used };
     }
     drop(said);
+    if over {
+        crate::mips::trim_for_pressure();
+    }
+    crate::pager::adjust_budget_for_headroom(frame, f.used, f.target());
     let pass = needs_pass(frame, over, ASKED_PASS.load(Relaxed), NO_COLD_TEXTURES.load(Relaxed));
     if pass {
         ASKED_PASS.store(false, Relaxed);
