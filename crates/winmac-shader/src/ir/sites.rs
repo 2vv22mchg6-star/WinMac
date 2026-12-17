@@ -410,15 +410,20 @@ fn word(p: &Program, flow: &Flow, head: usize, body: &BTreeSet<usize>, v: Value)
     // joins, the values from before the loop are the ray on entry; what the
     // loop computes on the way is the other space's ray (the extent: a
     // committed t).
+    // (`kept`: reached as the old value of a register an instruction
+    // writes, what the lanes outside its EXEC keep. Such a value says what
+    // the word is only where nothing an instruction names does.)
     let mut entry = BTreeSet::new();
+    let mut weak = BTreeSet::new();
     let mut seen = BTreeSet::new();
-    let mut work = vec![v];
-    while let Some(x) = work.pop() {
-        if !seen.insert(x) {
+    let mut work = vec![(v, false)];
+    while let Some((x, kept)) = work.pop() {
+        if !seen.insert((x, kept)) {
             continue;
         }
+        let mut found = |e: Value| if kept { weak.insert(e) } else { entry.insert(e) };
         if outside(x) {
-            entry.insert(named(x));
+            found(named(x));
             continue;
         }
         match flow.made[&x] {
@@ -427,21 +432,32 @@ fn word(p: &Program, flow: &Flow, head: usize, body: &BTreeSet<usize>, v: Value)
                 for (q, &arg) in block.preds.iter().zip(&block.phis[k].args) {
                     // The head's values from outside are the entry's.
                     if b == head && !body.contains(q) {
-                        entry.insert(named(arg));
+                        found(named(arg));
                     } else {
-                        work.push(arg);
+                        work.push((arg, kept));
                     }
                 }
             }
             Made::Inst(b, i) => {
                 let inst = &p.blocks[b].insts[i];
-                work.extend(flow.passes[&(b, i)].iter().filter(|(_, into)| *into == x).map(|p| p.0));
+                work.extend(flow.passes[&(b, i)].iter().filter(|(_, into)| *into == x).map(|p| (p.0, true)));
                 if copies(inst.name()) {
                     let ops = &flow.operands[&(b, i)];
-                    work.extend(inst.reads.iter().filter(|(r, v)| matches!(r, Reg::V(_)) && ops.contains(v)).map(|r| r.1));
+                    // (A move of a scalar register too: a ray's word that
+                    // is the same in every lane, a light's direction.)
+                    let moved = inst.name() == "v_mov_b32";
+                    work.extend(
+                        inst.reads
+                            .iter()
+                            .filter(|(r, v)| (matches!(r, Reg::V(_)) || moved && matches!(r, Reg::S(c) if *c < 104)) && ops.contains(v))
+                            .map(|r| (r.1, kept)),
+                    );
                 }
             }
         }
+    }
+    if entry.is_empty() {
+        entry = weak;
     }
     let mut entry = entry.into_iter();
     match (entry.next(), entry.next()) {
@@ -2094,6 +2110,11 @@ impl Abs {
     }
 }
 
+/// Scalar arithmetic an address is made by.
+fn scalar_address(name: &str) -> bool {
+    matches!(name, "s_lshr_b32" | "s_lshl_b64" | "s_add_u32" | "s_addc_u32" | "s_or_b32" | "s_mov_b32")
+}
+
 fn plus(a: &Abs, b: &Abs) -> Abs {
     let (Some((an, ao, ak)), Some((bn, bo, bk))) = (a.sum(), b.sum()) else {
         return Abs::Base;
@@ -2154,7 +2175,10 @@ fn node_reads(
                 }
                 if told.len() == 1 { told.remove(0) } else { Abs::Base }
             }
-            Some(&Made::Inst(b, i)) if !body.contains(&b) => {
+            // (Also in the walk's lost code where the instruction is scalar
+            // arithmetic: a walk of two node tests makes the instance
+            // node's address there, for the whole wave.)
+            Some(&Made::Inst(b, i)) if !body.contains(&b) || scalar_address(p.blocks[b].insts[i].name()) => {
                 let inst = &p.blocks[b].insts[i];
                 let src: &[Operand] = match &inst.fields {
                     Fields::Valu(valu) => &valu.src,
@@ -2178,6 +2202,10 @@ fn node_reads(
                 let made = match (inst.name(), a, b2) {
                     ("v_mov_b32" | "s_mov_b32" | "v_readfirstlane_b32", Some(a), _) => a,
                     ("v_lshrrev_b32", Some(Abs::Const(k)), Some(Abs::Ptr(l))) if k == [3] => Abs::Index(l),
+                    ("s_lshr_b32", Some(Abs::Ptr(l)), Some(Abs::Const(k))) if k == [3] => Abs::Index(l),
+                    ("s_lshl_b64", Some(Abs::Index(l)), Some(Abs::Const(k))) if k == [6] && low => {
+                        Abs::Sum { node: Some(l), off: vec![0], kinded: false }
+                    }
                     ("v_and_b32", Some(Abs::Const(k)), Some(Abs::Ptr(l))) | ("v_and_b32", Some(Abs::Ptr(l)), Some(Abs::Const(k))) if k == [7] => Abs::Kind(l),
                     ("v_lshlrev_b64", Some(Abs::Const(k)), Some(Abs::Index(l))) if k == [6] && low => {
                         Abs::Sum { node: Some(l), off: vec![0], kinded: false }
@@ -2260,6 +2288,16 @@ fn node_reads(
         }
         for &(b, i) in flow.readers.get(&v).map_or(&[][..], |r| r) {
             if body.contains(&b) {
+                // In the walk's lost code, only on through the scalar
+                // arithmetic an address is made by.
+                let inst = &p.blocks[b].insts[i];
+                if scalar_address(inst.name()) {
+                    for w in &inst.writes {
+                        if matches!(w.0, Reg::S(c) if c < 104) && flow.live.contains(&w.1) && derived.insert(w.1) {
+                            work.push(w.1);
+                        }
+                    }
+                }
                 continue;
             }
             let inst = &p.blocks[b].insts[i];
@@ -2336,9 +2374,14 @@ fn node_reads(
                     | "v_add_co_u32"
                     | "v_add_co_ci_u32"
                     | "v_add_nc_u32"
+                    | "s_lshr_b32"
+                    | "s_lshl_b64"
+                    | "s_add_u32"
+                    | "s_addc_u32"
+                    | "s_or_b32"
             ) {
                 for w in &inst.writes {
-                    if flow.live.contains(&w.1) && matches!(w.0, Reg::V(_)) && derived.insert(w.1) {
+                    if flow.live.contains(&w.1) && matches!(w.0, Reg::V(_) | Reg::S(0..=103)) && derived.insert(w.1) {
                         if soft.contains(&v) {
                             soft.insert(w.1);
                         }

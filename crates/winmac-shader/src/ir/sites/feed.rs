@@ -93,8 +93,19 @@ pub struct Candidates {
     /// The registers it writes a scalar register's value to (a count of
     /// passes, as on entry): register, scalar.
     pub copied: Vec<(Reg, Reg)>,
+    /// The scalar registers the tracing instruction writes the query's
+    /// node pointer to (an instance's, which a walk of two node tests keeps
+    /// for the whole wave).
+    pub pointers: Vec<Reg>,
     /// The register the latch reads and the value that goes round again.
     pub state: (Reg, u32),
+    /// The triangle code writes the state itself (a walk that ends a lane
+    /// at its first commit): the committing instruction leaves it in a
+    /// pass with a candidate, and ends the lane in any other.
+    pub state_kept: bool,
+    /// Registers the latch tests for a node still to walk: the committing
+    /// instruction writes 1.
+    pub more: Vec<Reg>,
     /// The loads inside the loop of the candidate's fields, by code offset.
     pub fields: Vec<(usize, Field)>,
 }
@@ -225,12 +236,20 @@ fn pointer_level(
 }
 
 /// The shape of a walk [`feed`] takes: its way round and its triangle code.
+///
+/// A walk of one node test for both levels is one loop of the lanes. A walk
+/// of two has the top level's loop, which the whole wave takes with the
+/// instance in scalar registers, and inside it the bottom level's loop of
+/// the lanes: the way round and the triangle code are that loop's.
 struct Shape {
+    /// The node test the triangle code follows.
+    test: super::Test,
     back: usize,
     latch: usize,
-    out: usize,
-    /// The scalar register the latch puts EXEC back from.
+    /// The scalar register the latch puts EXEC back from, and the one it
+    /// keeps the lanes still walking in.
     kept: u8,
+    walking: u8,
     state: (Reg, u32),
     /// The gate's block, the index of its compare there, and the register
     /// of the kind it compares.
@@ -240,11 +259,31 @@ struct Shape {
     join: usize,
     first: usize,
     region: BTreeSet<usize>,
+    /// Where the walk leaves to, and its ways out that only jump there
+    /// and go with it.
+    place: usize,
+    dropped: BTreeSet<usize>,
 }
 
 fn shape(p: &Program, site: &Site) -> Result<Shape, &'static str> {
-    let body: BTreeSet<usize> = site.blocks.iter().copied().collect();
-    let head = site.entry;
+    let outer: BTreeSet<usize> = site.blocks.iter().copied().collect();
+    let Some(&test) = site.tests.last() else { return Err("a walk with no node test") };
+    if site.tests.len() > 2 {
+        return Err("a walk of more than two node tests with code of the program's own in it");
+    }
+    // The loop of the lanes: the walk's own, or of two node tests the
+    // smallest loop inside it that holds the second.
+    let (head, body) = if site.tests.len() == 1 {
+        (site.entry, outer.clone())
+    } else {
+        let idom = super::dominators(p);
+        let inner = super::loops(p, &idom)
+            .into_iter()
+            .filter(|(h, b)| *h != site.entry && b.contains(&test.block) && b.is_subset(&outer))
+            .min_by_key(|(_, b)| b.len());
+        let Some(inner) = inner else { return Err("a walk of two node tests with no loop of the lanes") };
+        inner
+    };
     // The way round: the latch, then a block that makes EXEC the lanes
     // still walking, then the head.
     let mut round = p.blocks[head].preds.iter().copied().filter(|q| body.contains(q));
@@ -257,20 +296,30 @@ fn shape(p: &Program, site: &Site) -> Result<Shape, &'static str> {
     let Exit::Branch { taken, not_taken: out } = p.blocks[latch].exit else {
         return Err("a walk whose latch does not branch");
     };
-    if taken != back || !body.contains(&latch) || body.contains(&out) || site.exits != [out] || back == head || latch == head {
+    if taken != back || !body.contains(&latch) || body.contains(&out) || back == head || latch == head {
         return Err("a walk with ways out this reading does not take");
     }
     if !p.blocks[back].insts.iter().all(|i| matches!(i.fields, Fields::Sop { .. })) {
         return Err("a walk whose way round is not EXEC's alone");
     }
-    // The latch puts back the EXEC the pass began with, kept once.
+    // The latch puts back the EXEC the pass had, and takes the lanes that
+    // leave out of the register of those still walking.
     let Some(kept) = p.blocks[latch].insts.first().and_then(puts_exec_back) else {
         return Err("a walk whose latch does not put EXEC back");
     };
-    // The lanes that go round: `v_cmpx_ne_u32 exec, go, state` leaves.
+    let walking = p.blocks[latch].insts.iter().find_map(|inst| {
+        let Fields::Sop { dst, src, .. } = &inst.fields else { return None };
+        (matches!(inst.name(), "s_andn2_b32" | "s_andn2_b64") && scalar(src.get(1)) == Some(EXEC) && scalar(dst.as_ref()) == scalar(src.first()))
+            .then(|| scalar(dst.as_ref()))
+            .flatten()
+    });
+    let Some(walking) = walking else {
+        return Err("a walk whose latch does not take the lanes that leave out of a register");
+    };
+    // The lanes that go round: those whose state is `go`.
     let state = p.blocks[latch].insts.iter().find_map(|inst| {
         let Fields::Valu(v) = &inst.fields else { return None };
-        if inst.name() != "v_cmpx_ne_u32" {
+        if !matches!(inst.name(), "v_cmpx_ne_u32" | "v_cmp_ne_u32") {
             return None;
         }
         match (v.src.first()?, v.src.get(1)?) {
@@ -278,23 +327,49 @@ fn shape(p: &Program, site: &Site) -> Result<Shape, &'static str> {
             _ => None,
         }
     });
-    let Some(state) = state else {
+    let Some(mut state) = state else {
         return Err("a walk whose latch does not test a state");
     };
-    // The triangle code's gate.
-    let mut gates = Vec::new();
-    for &b in &body {
-        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
-            let Fields::Valu(v) = &inst.fields else { continue };
-            if inst.name() == "v_cmpx_gt_u32"
-                && v.src.first().and_then(super::constant) == Some(4)
-                && let Some(Operand::Vector { reg, .. }) = v.src.get(1)
-            {
-                gates.push((b, i, Reg::V(*reg)));
-            }
+    // (Where the latch first makes that of the state and its cap on the
+    // passes, `tested = capped ? 0 : state`, the state is the register it
+    // is made of.)
+    for inst in &p.blocks[latch].insts {
+        let Fields::Valu(v) = &inst.fields else { continue };
+        if inst.name() == "v_cndmask_b32"
+            && inst.write(state.0).is_some()
+            && v.src.first().and_then(super::constant) == Some(0)
+            && let Some(Operand::Vector { reg, .. }) = v.src.get(1)
+        {
+            state.0 = Reg::V(*reg);
+            break;
         }
     }
-    let [(gate, at, kind)] = gates[..] else {
+    // The triangle code's gate: the node's kind below 4, or of a walk of
+    // two node tests not 7 (its box nodes are taken before).
+    let gates = |name: &str, k: u32| {
+        let mut gates = Vec::new();
+        for &b in &body {
+            for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+                let Fields::Valu(v) = &inst.fields else { continue };
+                if inst.name() == name
+                    && v.src.first().and_then(super::constant) == Some(k)
+                    && let Some(Operand::Vector { reg, .. }) = v.src.get(1)
+                {
+                    gates.push((b, i, Reg::V(*reg)));
+                }
+            }
+        }
+        gates
+    };
+    let found = match gates("v_cmpx_gt_u32", 4)[..] {
+        [one] => Some(one),
+        [] => match gates("v_cmpx_ne_u32", 7)[..] {
+            [one] => Some(one),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some((gate, at, kind)) = found else {
         return Err("a walk with no one gate of its triangle code");
     };
     let Exit::Branch { taken: join, not_taken: first } = p.blocks[gate].exit else {
@@ -324,7 +399,26 @@ fn shape(p: &Program, site: &Site) -> Result<Shape, &'static str> {
     if site.tests.iter().any(|t| region.contains(&t.block)) {
         return Err("a walk whose node test is in its triangle code");
     }
-    Ok(Shape { back, latch, out, kept, state, gate, at, kind, join, first, region })
+    // The walk's ways out: one block, or blocks that only jump to one
+    // place (as `substitute` takes them).
+    let only_jumps = |b: usize| {
+        let block = &p.blocks[b];
+        block.insts.iter().all(|i| matches!(i.fields, Fields::Sopp { .. }))
+            && block.preds.iter().all(|q| outer.contains(q))
+            && matches!(block.exit, Exit::Jump(_))
+    };
+    let to = |x: usize| match p.blocks[x].exit {
+        Exit::Jump(to) if only_jumps(x) && p.blocks[x].phis.is_empty() => to,
+        _ => x,
+    };
+    let Some(&first_out) = site.exits.first() else { return Err("a walk with no way out") };
+    let place = to(first_out);
+    if !site.exits.iter().all(|&x| to(x) == place) {
+        return Err("a walk with ways out to more than one place");
+    }
+    let dropped: BTreeSet<usize> = site.exits.iter().copied().filter(|&x| x != place).collect();
+    let _ = out;
+    Ok(Shape { test, back, latch, kept, walking, state, gate, at, kind, join, first, region, place, dropped })
 }
 
 /// `p` with the walk `site` made a loop of the host query's candidates (the
@@ -334,12 +428,6 @@ fn shape(p: &Program, site: &Site) -> Result<Shape, &'static str> {
 /// reads is not read: that walk is taken too, or the program is left as
 /// it is.
 pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), &'static str> {
-    let [test] = site.tests[..] else {
-        return Err("a walk of two node tests with code of the program's own in it");
-    };
-    if !test.wide {
-        return Err("a walk of one 32-bit node test with code of the program's own in it");
-    }
     let Some(words) = site.ray.filter(|_| site.ray_known()) else {
         return Err("a walk whose ray is not read");
     };
@@ -350,19 +438,11 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
     let (Some((pre_at, _)), None) = (outside.next(), outside.next()) else {
         return Err("a walk entered from more than one block");
     };
-    let Shape { back, latch, out, kept, state, gate, at, kind, join, first, region } = shape(p, site)?;
-    let keep = p.blocks[latch].insts[0].read(Reg::S(kept)).and_then(|v| match flow.made.get(&v) {
-        Some(&Made::Inst(b, i)) if body.contains(&b) && keeps_exec(&p.blocks[b].insts[i]) == Some(kept) => Some((b, i)),
-        _ => None,
-    });
-    let Some(keep) = keep else {
-        return Err("a walk whose pass does not keep EXEC once for its latch");
-    };
+    let Shape { test, back, latch, kept, walking, state, gate, at, kind, join, first, region, place, dropped } = shape(p, site)?;
     // What is lost: the loop's blocks but the triangle code, less the
     // instructions kept of them.
     let gone: BTreeSet<usize> = body.difference(&region).copied().collect();
     let mut pieces: BTreeSet<(usize, usize)> = BTreeSet::new();
-    pieces.insert(keep);
     pieces.extend([(gate, at - 1), (gate, at), (gate, at + 1), (join, 0)]);
     pieces.extend((0..p.blocks[latch].insts.len()).map(|i| (latch, i)));
     pieces.extend((0..p.blocks[back].insts.len()).map(|i| (back, i)));
@@ -432,18 +512,43 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
             regs.extend((0..dwords).map(|k| reg + k));
         }
     }
-    let ray: [Reg; 7] = std::array::from_fn(|k| Reg::V(regs[2 + k]));
+    let _ = regs;
+    // The ray is the first node test's: the top level's, in the program's
+    // own space.
+    let top = site.tests[0];
+    let top_inst = &p.blocks[top.block].insts[top.inst];
+    let Fields::Image { addr: top_addr, .. } = &top_inst.fields else {
+        return Err("a node test that is not an image instruction");
+    };
+    let mut regs = Vec::new();
+    for a in top_addr {
+        if let Operand::Vector { reg, dwords } = *a {
+            regs.extend((0..dwords).map(|k| reg + k));
+        }
+    }
+    let after_pointer = 1 + usize::from(top.wide);
+    if regs.len() < after_pointer + 7 {
+        return Err("a node test's ray");
+    }
+    let mut ray: [Reg; 7] = std::array::from_fn(|k| Reg::V(regs[after_pointer + k]));
     // What the kept code inside the loop reads of the lost code.
     let mut fed: BTreeMap<Reg, Fed> = BTreeMap::new();
     let mut left: HashMap<Value, Level> = HashMap::new();
     let mut memo: HashMap<Value, Option<Level>> = HashMap::new();
     let mut level = |v: Value| *memo.entry(v).or_insert_with(|| pointer_level(p, &flow, &body, &pointers, v));
     let mut why = None;
+    // (The latch's reads are told apart below.)
     let inside: Vec<(usize, usize)> = region
         .iter()
         .flat_map(|&b| (0..p.blocks[b].insts.len()).map(move |i| (b, i)))
-        .chain(pieces.iter().copied())
+        .chain(pieces.iter().copied().filter(|x| x.0 != latch))
         .collect();
+    // Scalar registers the triangle code reads of the walk: a node pointer
+    // (the instance's, which a walk of two node tests keeps for the whole
+    // wave), and the parts of a node's address, which only its loads of a
+    // candidate's fields are made of.
+    let mut scalar_pointers: BTreeSet<Reg> = BTreeSet::new();
+    let mut address_parts: BTreeSet<Reg> = BTreeSet::new();
     for &(b, i) in &inside {
         let inst = &p.blocks[b].insts[i];
         if idle.contains(&(b, i)) {
@@ -462,12 +567,39 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
             if from.is_empty() {
                 continue;
             }
+            if let Reg::S(_) = reg {
+                if let Some(l) = level(v) {
+                    left.insert(v, l);
+                    scalar_pointers.insert(reg);
+                    continue;
+                }
+                if matches!(inst.name(), "s_and_b32" | "s_add_u32" | "s_addc_u32" | "s_or_b32" | "v_add_co_u32" | "v_add_co_ci_u32") {
+                    address_parts.insert(reg);
+                    continue;
+                }
+                // The walk's word of the instance, kept for the whole wave:
+                // its facing, cull and opacity bits (below bit 6), which
+                // the host has applied, are 0.
+                let low_bits = match &inst.fields {
+                    Fields::Valu(valu) if matches!(inst.name(), "v_bfe_u32" | "v_bfe_i32") => {
+                        let k = |n: usize| valu.src.get(n).and_then(super::constant);
+                        matches!((k(1), k(2)), (Some(at), Some(width)) if at + width <= 6)
+                    }
+                    _ => false,
+                };
+                if low_bits {
+                    address_parts.insert(reg);
+                    continue;
+                }
+            }
             let class = if reg == kind {
                 Some(Fed::Kind)
             } else if let Reg::V(r) = reg
                 && (*data..*data + 4).contains(&r)
-                && from.iter().all(|&m| m == (test.block, test.inst))
+                && from.contains(&(test.block, test.inst))
             {
+                // (Its other makers are the box nodes' code, which writes
+                // the registers in the lanes at a box.)
                 Some(Fed::Dword(r - *data))
             } else if let Some(l) = level(v) {
                 left.insert(v, l);
@@ -481,6 +613,21 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
                     }
                     _ => None,
                 }
+            } else if from.iter().all(|&(mb, mi)| {
+                // One dword of them, at +48.
+                let load = &p.blocks[mb].insts[mi];
+                let Fields::Flat { addr: Some(Operand::Vector { reg: a, .. }), .. } = &load.fields else { return false };
+                load.name() == "global_load_dword"
+                    && load.read(Reg::V(*a)).and_then(|x| flow.made.get(&x)).is_some_and(|m| match *m {
+                        Made::Inst(ab, ai) => {
+                            let or = &p.blocks[ab].insts[ai];
+                            let Fields::Valu(valu) = &or.fields else { return false };
+                            or.name() == "v_or_b32" && valu.src.iter().any(|o| super::constant(o) == Some(48))
+                        }
+                        Made::Phi(..) => false,
+                    })
+            }) {
+                Some(Fed::Node(0))
             } else if from.iter().all(|&(mb, mi)| p.blocks[mb].insts[mi].name() == "v_bfi_b32") {
                 Some(Fed::Instance)
             } else {
@@ -556,7 +703,14 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
             if let Some(l) = level(v) {
                 left.insert(v, l);
                 if !makers(v).is_empty() {
-                    fed.entry(reg).or_insert(Fed::Pointer);
+                    match reg {
+                        Reg::S(_) => {
+                            scalar_pointers.insert(reg);
+                        }
+                        _ => {
+                            fed.entry(reg).or_insert(Fed::Pointer);
+                        }
+                    }
                 }
                 continue;
             }
@@ -576,7 +730,7 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
                 // The ray's registers: the walk puts the instance's ray
                 // there and the program's back when it leaves the
                 // instance, so after it they hold what they did on entry.
-                Some(_) if regs[2..].iter().any(|&r| Reg::V(r) == reg) => {}
+                Some(_) if regs[after_pointer..].iter().any(|&r| Reg::V(r) == reg) => {}
                 // A copy each pass of a scalar the walk counts its passes
                 // in: the count, which the code after tests against the
                 // walk's cap. A query's walk makes no passes: the scalar's
@@ -639,6 +793,48 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
     let (candidate, committed): (Vec<_>, Vec<_>) =
         loads.into_iter().partition(|(offset, _)| block_of(*offset).is_some_and(|b| region.contains(&b)));
     // What the query is traced with.
+    // The latch. Its state is the triangle code's own where that writes it
+    // and nothing lost writes it after (a walk that ends a lane at its
+    // first commit says so there); else the committing instruction's. A
+    // register it tests for a node still to walk (`1 > next`) is one the
+    // committing instruction keeps above 0; a count of passes is as on
+    // entry.
+    let mut after: BTreeSet<usize> = BTreeSet::new();
+    let mut work = vec![join];
+    while let Some(b) = work.pop() {
+        if b == latch || !after.insert(b) {
+            continue;
+        }
+        work.extend(p.blocks[b].exit.successors().into_iter().filter(|x| body.contains(x) && !region.contains(x)));
+    }
+    let writes_state = |b: usize, i: usize| p.blocks[b].insts[i].write(state.0).is_some();
+    let state_kept = region.iter().any(|&b| (0..p.blocks[b].insts.len()).any(|i| writes_state(b, i) && !idle.contains(&(b, i))))
+        && !after.iter().any(|&b| (0..p.blocks[b].insts.len()).any(|i| lost(b, i) && writes_state(b, i)));
+    let mut more: BTreeSet<Reg> = BTreeSet::new();
+    for (i, inst) in p.blocks[latch].insts.iter().enumerate() {
+        let Fields::Valu(valu) = &inst.fields else { continue };
+        for &(reg, v) in &inst.reads {
+            if !matches!(reg, Reg::V(_)) || reg == state.0 || !flow.operands[&(latch, i)].contains(&v) {
+                continue;
+            }
+            // (What the latch makes itself is its own.)
+            if matches!(flow.made.get(&v), Some(&Made::Inst(b, _)) if b == latch) {
+                continue;
+            }
+            let next = inst.name() == "v_cmp_gt_i32" && valu.src.first().and_then(super::constant) == Some(1);
+            let counted = makers(v).iter().all(|&(mb, _)| body.contains(&mb))
+                && makers(v).iter().all(|&(mb, mi)| super::counts(p, &flow, &body, p.blocks[mb].insts[mi].writes[0].1));
+            if next {
+                more.insert(reg);
+            } else if !counted || region.iter().any(|&b| p.blocks[b].insts.iter().any(|x| x.write(reg).is_some())) {
+                #[cfg(test)]
+                if std::env::var("SITES_DEBUG").is_ok() {
+                    eprintln!("latch: {:?} read at {:#x} by {} (counted {counted})", reg, inst.machine.offset, inst.name());
+                }
+                return Err("a walk whose latch tests something that is not explained");
+            }
+        }
+    }
     let Traced { view, view_also, root, mask, cull, t_min, opaque } = traced(p, &flow, site, pre_at, true, Some(first))?;
     // The ray is in the node test's registers when the walk begins.
     let at_entry = |reg: Reg, want: Value, read: Value| {
@@ -662,15 +858,32 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
         }
         false
     };
-    for (k, &reg) in ray.iter().enumerate() {
-        let read = test_inst.read(reg).ok_or("a node test's ray")?;
+    for k in 0..7 {
+        let reg = ray[k];
+        let read = top_inst.read(reg).ok_or("a node test's ray")?;
         let want = match words[k] {
             Word::Before(v) => v,
             Word::Carried { entry } => entry,
             Word::Inside => unreachable!(),
         };
-        if !at_entry(reg, want, read) {
-            return Err("a walk whose ray is not in the node test's registers when it begins");
+        if at_entry(reg, want, read) {
+            continue;
+        }
+        // A word the loop moves into the test's register each pass, from a
+        // register nothing in the loop writes: that register holds it.
+        let from = match flow.made.get(&read) {
+            Some(&Made::Inst(b, i)) if p.blocks[b].insts[i].name() == "v_mov_b32" => {
+                let inst = &p.blocks[b].insts[i];
+                let ops = &flow.operands[&(b, i)];
+                inst.reads.iter().find(|(r, v)| ops.contains(v) && matches!(r, Reg::V(_) | Reg::S(0..=103))).copied()
+            }
+            _ => None,
+        };
+        match from {
+            Some((src, v)) if v == want && !body.iter().any(|&b| p.blocks[b].insts.iter().any(|i| i.write(src).is_some())) => {
+                ray[k] = src;
+            }
+            _ => return Err("a walk whose ray is not in the node test's registers when it begins"),
         }
     }
     let t_min = match t_min {
@@ -707,7 +920,14 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
         inst
     };
     let fed: Vec<(Reg, Fed)> = fed.into_iter().collect();
+    // The parts of an address are 0 at the trace: nothing but a load the
+    // query answers is made of them.
+    for reg in address_parts {
+        fixed.entry(reg).or_insert(0);
+    }
     let fixed: Vec<(Reg, u32)> = fixed.into_iter().collect();
+    let scalar_pointers: Vec<Reg> = scalar_pointers.into_iter().collect();
+    let more: Vec<Reg> = more.into_iter().collect();
     let mask = match mask {
         super::Masked::Fixed(m) => Mask::Fixed(m),
         super::Masked::Register(reg) => Mask::Register(reg),
@@ -722,37 +942,91 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
     let trace = carrier(
         trace_at,
         trace_reads,
-        fixed.iter().map(|f| f.0).chain(copied.iter().map(|c| c.0)).chain([SCRATCH]).collect(),
+        fixed.iter().map(|f| f.0).chain(copied.iter().map(|c| c.0)).chain(scalar_pointers.iter().copied()).chain([SCRATCH]).collect(),
     );
     let step = carrier(
         test_inst.machine.offset,
         vec![ray[0], SCRATCH],
         fed.iter().map(|f| f.0).chain([SCRATCH]).collect(),
     );
-    let commit = carrier(commit_at, vec![ray[0], SCRATCH], vec![state.0]);
+    let commit = carrier(commit_at, vec![ray[0], SCRATCH, state.0], [state.0].into_iter().chain(more.iter().copied()).collect());
+    // The moves of EXEC the new loop needs and the walk's lost code made:
+    // a move of the program's with its registers named again.
+    let dwords = lanes;
+    let template = p.blocks.iter().flat_map(|b| &b.insts).find(|i| {
+        i.name() == if p.wave64 { "s_mov_b64" } else { "s_mov_b32" }
+            && i.machine.words.len() == 1
+            && matches!(&i.fields, Fields::Sop { src, .. } if matches!(src.first(), Some(Operand::Scalar { .. })))
+    });
+    let Some(template) = template else {
+        return Err("a walk in a program with no move of a scalar register to make its own of");
+    };
+    let moved = |offset: usize, dst: u8, src: u8| -> Result<Inst, &'static str> {
+        let mut machine = template.machine.clone();
+        machine.offset = offset;
+        machine.words[0] = machine.words[0] & !(0x7F << 16 | 0xFF) | u32::from(dst) << 16 | u32::from(src);
+        let name = machine.name().ok_or("a move that is not one")?;
+        let fields = machine.fields(p.wave64);
+        let (reads, writes) =
+            crate::ir::effects(&machine, &fields, name, dwords, 256, None).ok().flatten().ok_or("a move with no effects")?;
+        Ok(Inst { machine, fields, reads, writes })
+    };
+    // A scalar register of the walk's lost code that nothing kept reads:
+    // EXEC as the walk found it stays there.
+    // (Nothing kept inside the loop names it, and no code after reads
+    // what the lost code left in it.)
+    let read_kept = |code: u8| {
+        p.blocks.iter().enumerate().any(|(b, block)| {
+            block.insts.iter().enumerate().any(|(i, inst)| {
+                let inside = region.contains(&b) || pieces.contains(&(b, i));
+                let after = !body.contains(&b) && !foreign.contains(&b);
+                (0..dwords).any(|k| {
+                    let reg = Reg::S(code + k);
+                    inside && (inst.read(reg).is_some() || inst.write(reg).is_some())
+                        || after && inst.read(reg).is_some_and(|v| !makers(v).is_empty())
+                })
+            })
+        })
+    };
+    let written_lost = |code: u8| {
+        gone.iter().any(|&b| p.blocks[b].insts.iter().enumerate().any(|(i, inst)| lost(b, i) && inst.write(Reg::S(code)).is_some()))
+    };
+    let spare = (0..100u8).step_by(usize::from(dwords)).find(|&c| {
+        c != kept && c != walking && written_lost(c) && !read_kept(c) && !fixed.iter().any(|f| f.0 == Reg::S(c)) && !scalar_pointers.contains(&Reg::S(c))
+    });
+    // (Where the code the walk leaves to puts EXEC back itself, from a
+    // register kept before the walk, none is needed.)
+    let restores = p.blocks[place].insts.first().and_then(puts_exec_back).is_some();
+    let (Some(a1), Some(a2), Some(a3), Some(a4)) = (free.next(), free.next(), free.next(), free.next()) else {
+        return Err("a walk with no room for its query");
+    };
+    let around = match (restores, spare) {
+        (true, _) => None,
+        (false, Some(spare)) => Some((moved(a1, spare, EXEC)?, moved(a4, EXEC, spare)?)),
+        (false, None) => return Err("a walk with no scalar register to keep EXEC in"),
+    };
+    let start_walking = moved(a2, walking, EXEC)?;
+    let keep_pass = moved(a3, kept, EXEC)?;
     // The new blocks, the loop's in the place of its first.
     let at_loop = *body.iter().next().unwrap();
     let mut number = vec![usize::MAX; p.blocks.len()];
     let mut blocks: Vec<Block> = Vec::new();
-    let (mut t_block, mut e_block) = (0, 0);
+    let (mut t_block, mut e_block, mut x_block) = (0, 0, 0);
     for (b, block) in p.blocks.iter().enumerate() {
         if b == at_loop {
             let new = |offset: usize, insts: Vec<Inst>| Block { offset, preds: Vec::new(), phis: Vec::new(), insts, exit: Exit::End };
             t_block = blocks.len();
-            blocks.push(new(trace_at, vec![trace.clone()]));
+            let mut begin = vec![trace.clone()];
+            begin.extend(around.iter().map(|a| a.0.clone()));
+            begin.push(start_walking.clone());
+            blocks.push(new(trace_at, begin));
             number[back] = blocks.len();
             blocks.push(new(p.blocks[back].offset, p.blocks[back].insts.clone()));
             e_block = blocks.len();
             let gate_insts = &p.blocks[gate].insts;
             blocks.push(new(
                 p.blocks[head].offset,
-                vec![
-                    p.blocks[keep.0].insts[keep.1].clone(),
-                    step.clone(),
-                    gate_insts[at - 1].clone(),
-                    gate_insts[at].clone(),
-                    gate_insts[at + 1].clone(),
-                ],
+                vec![step.clone(), gate_insts[at - 1].clone(), gate_insts[at].clone(), gate_insts[at + 1].clone()],
             ));
             for &r in &region {
                 number[r] = blocks.len();
@@ -768,48 +1042,50 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
                 blocks.push(new(p.blocks[r].offset, insts.collect()));
             }
             number[join] = blocks.len();
-            blocks.push(new(p.blocks[join].offset, vec![p.blocks[join].insts[0].clone(), commit.clone()]));
+            blocks.push(new(p.blocks[join].offset, vec![p.blocks[join].insts[0].clone(), commit.clone(), keep_pass.clone()]));
             number[latch] = blocks.len();
             blocks.push(new(p.blocks[latch].offset, p.blocks[latch].insts.clone()));
+            x_block = blocks.len();
+            blocks.push(new(a4, around.iter().map(|a| a.1.clone()).collect()));
         }
-        if body.contains(&b) {
+        if body.contains(&b) || dropped.contains(&b) {
             continue;
         }
         number[b] = blocks.len();
         blocks.push(Block { offset: block.offset, preds: Vec::new(), phis: Vec::new(), insts: block.insts.clone(), exit: Exit::End });
     }
-    // The ways on. From outside the loop begins at the trace; inside, the
-    // head is the stepping block.
-    let to = |b: usize, from_loop: bool| -> Result<usize, &'static str> {
+    // The ways on. From outside the loop begins at the trace.
+    let to = |b: usize| -> Result<usize, &'static str> {
         if b == head {
-            return Ok(if from_loop { e_block } else { t_block });
+            return Ok(t_block);
         }
         match number[b] {
             usize::MAX => Err("a walk whose kept code goes on into its lost code"),
             n => Ok(n),
         }
     };
-    let on = |exit: Exit, from_loop: bool| -> Result<Exit, &'static str> {
+    let on = |exit: Exit| -> Result<Exit, &'static str> {
         Ok(match exit {
-            Exit::Jump(t) => Exit::Jump(to(t, from_loop)?),
-            Exit::Branch { taken, not_taken } => Exit::Branch { taken: to(taken, from_loop)?, not_taken: to(not_taken, from_loop)? },
+            Exit::Jump(t) => Exit::Jump(to(t)?),
+            Exit::Branch { taken, not_taken } => Exit::Branch { taken: to(taken)?, not_taken: to(not_taken)? },
             e => e,
         })
     };
     for (b, block) in p.blocks.iter().enumerate() {
-        if body.contains(&b) {
+        if body.contains(&b) || dropped.contains(&b) {
             continue;
         }
-        blocks[number[b]].exit = on(block.exit, false)?;
+        blocks[number[b]].exit = on(block.exit)?;
     }
     blocks[t_block].exit = Exit::Jump(e_block);
     blocks[number[back]].exit = Exit::Jump(e_block);
     blocks[e_block].exit = Exit::Branch { taken: number[join], not_taken: number[first] };
     for &r in &region {
-        blocks[number[r]].exit = on(p.blocks[r].exit, true)?;
+        blocks[number[r]].exit = on(p.blocks[r].exit)?;
     }
     blocks[number[join]].exit = Exit::Jump(number[latch]);
-    blocks[number[latch]].exit = Exit::Branch { taken: number[back], not_taken: number[out] };
+    blocks[number[latch]].exit = Exit::Branch { taken: number[back], not_taken: x_block };
+    blocks[x_block].exit = Exit::Jump(to(place)?);
     let program = rebuilt(blocks, p.wave64, p.thread_counts);
     let query = Query {
         at: test_inst.machine.offset,
@@ -827,7 +1103,21 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
         view_also,
         root,
         replaced: Vec::new(),
-        candidates: Some(Candidates { trace: trace_at, commit: commit_at, ray, t_min, mask, fed, fixed, copied, state, fields: candidate }),
+        candidates: Some(Candidates {
+            trace: trace_at,
+            commit: commit_at,
+            ray,
+            t_min,
+            mask,
+            fed,
+            fixed,
+            copied,
+            pointers: scalar_pointers,
+            state,
+            state_kept,
+            more,
+            fields: candidate,
+        }),
     };
     Ok((program, query))
 }

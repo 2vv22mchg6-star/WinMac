@@ -454,6 +454,9 @@ impl Lower<'_> {
             Opaque::Found => 0,
             Opaque::ForceNon => 0x02,
         } | 0x200
+            // A walk that ends a lane at its first commit: the host's
+            // search ends there too (accept the first hit).
+            | if c.state_kept { 0x04 } else { 0 }
             | match q.query.cull {
                 Cull::None => 0,
                 Cull::Back => 0x10,
@@ -491,6 +494,10 @@ impl Lower<'_> {
         }
         for &(reg, scalar) in &c.copied {
             let x = read(self, scalar)?;
+            self.write(inst, reg, x, None);
+        }
+        for &reg in &c.pointers {
+            let x = self.s.m.i32(crate::emit::queries::pointer(q.id));
             self.write(inst, reg, x, None);
         }
         Ok(())
@@ -661,9 +668,21 @@ impl Lower<'_> {
         self.s.op(self.cur, "rayQuery_CommitNonOpaqueTriangleHit", Attr::NoUnwind, void, 182, &[rq]);
         self.end_guarded(inner, &[]);
         self.end_guarded(at, &[]);
-        let go = self.s.m.i32(c.state.1);
-        let x = self.s.m.select(self.cur, ran, go, zero);
+        // The lane goes round again after a candidate: by the triangle
+        // code's own state where it writes one (a walk that ends at its
+        // first commit), else always.
+        let go = if c.state_kept {
+            let old = inst.read(c.state.0).ok_or("a query's state that is not read")?;
+            self.i32_of(old)?
+        } else {
+            self.s.m.i32(c.state.1)
+        };
+        let stop = self.s.m.i32(u32::from(c.state.1 == 0));
+        let x = self.s.m.select(self.cur, ran, go, stop);
         self.write(inst, c.state.0, x, None);
+        for &reg in &c.more {
+            self.write(inst, reg, one, None);
+        }
         Ok(())
     }
 
