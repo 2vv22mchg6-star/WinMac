@@ -950,6 +950,16 @@ impl Metal {
                     "metal late entries: slot entries a frame written by the GPU after an upload, and copies a frame bound again while changed"
                 );
             }
+            let (page_entries, page_batches) = pages::take_gpu_page_patch_stats();
+            let deferred_forget_patches = crate::descriptor::metal::take_deferred_forget_patches();
+            if page_entries != 0 || deferred_forget_patches != 0 {
+                tracing::info!(
+                    page_entries,
+                    page_batches,
+                    deferred_forget_patches,
+                    "metal gpu patches: page-table K_COPY entries/batches and deferred-forget descriptor patches"
+                );
+            }
             // mac: streamed chunks final from placement to release (`WINMAC_FINAL_RANGES`), and what the
             // title's stream pool holds (`WINMAC_STREAM_CENSUS`); nothing without them.
             crate::streamed::census_line(p.frames.max(1) as u64);

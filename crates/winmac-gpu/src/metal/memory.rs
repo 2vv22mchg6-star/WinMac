@@ -929,10 +929,23 @@ pub(crate) fn drain_subsumed_wraps() -> bool {
         taken.dedup();
         taken
     };
-    let (views, any_forgotten) = {
+    let (views, deferred_slots, any_forgotten) = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
-        crate::descriptor::metal::wrap_gone_batch(&ids)
+        crate::descriptor::metal::wrap_gone_batch(&ids, crate::descriptor::metal::ForgetMode::DeferUntilComplete)
     };
+    if !deferred_slots.is_empty() {
+        let token = super::queue::pending_token();
+        if super::queue::token_finished(token) {
+            crate::descriptor::metal::finish_forgotten_slots(deferred_slots);
+        } else {
+            DEFERRED_UNMAPS.lock().unwrap_or_else(|e| e.into_inner()).push_back(DeferredUnmap {
+                token,
+                ids: Vec::new(),
+                retired_unmaps: Vec::new(),
+                deferred_slots,
+            });
+        }
+    }
     for v in views {
         bury_view(v);
     }
@@ -1805,24 +1818,41 @@ fn collect(handle: super::Handle) {
 /// Each present's frame and the serial submitted by then, oldest first.
 static PRESENTS: Mutex<VecDeque<(u64, u64)>> = Mutex::new(VecDeque::new());
 
-/// Page-table ids removed from unmapped wraps whose GPU work has not yet
-/// completed: freed once their submission token has finished on the GPU so no
-/// in-flight shader can read a reused pair slot.
-static DEFERRED_IDS: Mutex<VecDeque<(u64, Vec<u32>)>> = Mutex::new(VecDeque::new());
+/// Deferred unmap cleanup waiting for its GPU submission token to complete so
+/// no in-flight shader can observe a reused page-table pair slot, a cleared
+/// page-table entry, or a cleared descriptor heap slot.
+struct DeferredUnmap {
+    token: u64,
+    ids: Vec<u32>,
+    retired_unmaps: Vec<(u32, u64, u64)>,
+    deferred_slots: crate::descriptor::metal::DeferredSlots,
+}
+
+static DEFERRED_UNMAPS: Mutex<VecDeque<DeferredUnmap>> = Mutex::new(VecDeque::new());
 
 fn drain_deferred_ids() {
     super::queue::advance_finished_tokens();
-    let mut ready = Vec::new();
+    let mut ready_ids = Vec::new();
+    let mut ready_retired = Vec::new();
+    let mut ready_slots = Vec::new();
     {
-        let mut q = DEFERRED_IDS.lock().unwrap_or_else(|e| e.into_inner());
-        while q.front().is_some_and(|(token, _)| super::queue::token_finished(*token)) {
-            if let Some((_, ids)) = q.pop_front() {
-                ready.extend(ids);
+        let mut q = DEFERRED_UNMAPS.lock().unwrap_or_else(|e| e.into_inner());
+        while q.front().is_some_and(|entry| super::queue::token_finished(entry.token)) {
+            if let Some(entry) = q.pop_front() {
+                ready_ids.extend(entry.ids);
+                ready_retired.extend(entry.retired_unmaps);
+                ready_slots.extend(entry.deferred_slots);
             }
         }
     }
-    if !ready.is_empty() {
-        super::pages::free_ids(&ready);
+    if !ready_ids.is_empty() {
+        super::pages::free_ids(&ready_ids);
+    }
+    if !ready_retired.is_empty() {
+        super::pages::finish_deferred_unmaps(&ready_retired);
+    }
+    if !ready_slots.is_empty() {
+        crate::descriptor::metal::finish_forgotten_slots(ready_slots);
     }
 }
 
@@ -1970,12 +2000,19 @@ struct Removed {
     needs_wait: bool,
     wraps: Vec<Wrap>,
     ids: Vec<u32>,
+    retired_unmaps: Vec<(u32, u64, u64)>,
     views: Vec<Handle>,
+    deferred_slots: crate::descriptor::metal::DeferredSlots,
 }
 
 impl Removed {
     fn is_empty(&self) -> bool {
-        !self.any_unmapped && self.wraps.is_empty() && self.ids.is_empty() && self.views.is_empty()
+        !self.any_unmapped
+            && self.wraps.is_empty()
+            && self.ids.is_empty()
+            && self.retired_unmaps.is_empty()
+            && self.views.is_empty()
+            && self.deferred_slots.is_empty()
     }
 }
 
@@ -2000,6 +2037,8 @@ fn finish_removed(removed: Removed) {
         UNMAP_WAITS[1].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
     super::pages::free_ids(&removed.ids);
+    super::pages::finish_deferred_unmaps(&removed.retired_unmaps);
+    crate::descriptor::metal::finish_forgotten_slots(removed.deferred_slots);
     for v in removed.views {
         bury_view(v);
     }
@@ -2112,15 +2151,24 @@ fn finish_deferred(removed: Removed) -> Option<u64> {
         let token = super::queue::pending_token();
         if super::queue::token_finished(token) {
             super::pages::free_ids(&removed.ids);
+            super::pages::finish_deferred_unmaps(&removed.retired_unmaps);
+            crate::descriptor::metal::finish_forgotten_slots(removed.deferred_slots);
             None
         } else {
-            if !removed.ids.is_empty() {
-                DEFERRED_IDS.lock().unwrap_or_else(|e| e.into_inner()).push_back((token, removed.ids));
+            if !removed.ids.is_empty() || !removed.retired_unmaps.is_empty() || !removed.deferred_slots.is_empty() {
+                DEFERRED_UNMAPS.lock().unwrap_or_else(|e| e.into_inner()).push_back(DeferredUnmap {
+                    token,
+                    ids: removed.ids,
+                    retired_unmaps: removed.retired_unmaps,
+                    deferred_slots: removed.deferred_slots,
+                });
             }
             Some(token)
         }
     } else {
         super::pages::free_ids(&removed.ids);
+        super::pages::finish_deferred_unmaps(&removed.retired_unmaps);
+        crate::descriptor::metal::finish_forgotten_slots(removed.deferred_slots);
         None
     };
     for v in removed.views {
@@ -2193,14 +2241,25 @@ fn remove_ranges_in(map: &mut BTreeMap<usize, Wrap>, ranges: &[(usize, usize)]) 
             removed.needs_wait = true;
             if let Some(id) = w.id {
                 if w.owned && canonical {
-                    let (live, _) = super::pages::unmap(id, key.0 as u64, key.1 as u64, |lo, hi| {
-                        best_for_page_fast(map, lo as usize, hi as usize)
-                    });
-                    if live {
+                    let (live, _, deferred) = super::pages::unmap_deferred(
+                        id,
+                        key.0 as u64,
+                        key.1 as u64,
+                        true,
+                        |lo, hi| best_for_page_fast(map, lo as usize, hi as usize),
+                    );
+                    if deferred {
+                        removed.retired_unmaps.push((id, key.0 as u64, key.1 as u64));
+                    } else if live {
                         removed.ids.push(id);
                     }
-                } else if super::pages::unmap_pair(id) {
-                    removed.ids.push(id);
+                } else {
+                    let (live, deferred) = super::pages::unmap_pair_deferred(id);
+                    if deferred {
+                        removed.retired_unmaps.push((id, 0, 0));
+                    } else if live {
+                        removed.ids.push(id);
+                    }
                 }
             }
             gone_wids.push(w.wrap_id);
@@ -2218,18 +2277,25 @@ fn remove_ranges_in(map: &mut BTreeMap<usize, Wrap>, ranges: &[(usize, usize)]) 
         for start in overlapping {
             if let Some(w) = map.remove(&start) {
                 removed.any_unmapped = true;
+                let touched = w.touched.load(Ordering::Acquire);
                 let mut exposed = false;
                 if let Some(id) = w.id {
                     let left = &*map;
-                    let (live, was_exposed) =
-                        super::pages::unmap(id, start as u64, w.len as u64, |lo, hi| most_of(left, lo as usize, hi as usize));
-                    if live {
+                    let (live, was_exposed, deferred) = super::pages::unmap_deferred(
+                        id,
+                        start as u64,
+                        w.len as u64,
+                        touched,
+                        |lo, hi| most_of(left, lo as usize, hi as usize),
+                    );
+                    if deferred {
+                        removed.retired_unmaps.push((id, start as u64, w.len as u64));
+                    } else if live {
                         removed.ids.push(id);
                     }
                     exposed = was_exposed;
                 }
                 gone_wids.push(w.wrap_id);
-                let touched = w.touched.load(Ordering::Acquire);
                 if touched || exposed {
                     removed.needs_wait = true;
                 }
@@ -2242,11 +2308,15 @@ fn remove_ranges_in(map: &mut BTreeMap<usize, Wrap>, ranges: &[(usize, usize)]) 
         }
     }
     if !gone_wids.is_empty() {
-        let (views, any_forgotten) = crate::descriptor::metal::wrap_gone_batch(&gone_wids);
+        let (views, deferred_slots, any_forgotten) = crate::descriptor::metal::wrap_gone_batch(
+            &gone_wids,
+            crate::descriptor::metal::ForgetMode::DeferUntilComplete,
+        );
         if !views.is_empty() || any_forgotten {
             removed.needs_wait = true;
         }
         removed.views.extend(views);
+        removed.deferred_slots.extend(deferred_slots);
     }
     if removed.needs_wait {
         MOVE_EPOCH.fetch_add(1, Ordering::AcqRel);
