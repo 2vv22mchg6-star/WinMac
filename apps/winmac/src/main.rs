@@ -183,6 +183,13 @@ static ALLOC: winmac_gpu::heapprof::HeapProfile = winmac_gpu::heapprof::HeapProf
 
 fn main() -> Result<()> {
     winmac_core::logging::init("info");
+    struct LogShutdown;
+    impl Drop for LogShutdown {
+        fn drop(&mut self) {
+            winmac_core::logging::shutdown();
+        }
+    }
+    let _log_shutdown = LogShutdown;
     winmac_gpu::heapprof::init();
     // The audio recorder `run` starts for `WINMAC_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
