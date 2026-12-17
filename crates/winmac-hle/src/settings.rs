@@ -78,7 +78,7 @@ fn launcher_value(def: &options::Setting) -> Option<String> {
     use options::Control as C;
     let env = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     let raw = match def.target {
-        Target::DualSense(_) | Target::TestSpeaker => return None,
+        Target::DualSense(_) | Target::TestSpeaker | Target::StickSensitivity(_) | Target::StickCurve(_) => return None,
         Target::Upscaler => env("WINMAC_FIDELITYFX_METALFX")?,
         Target::FrameGeneration => env("WINMAC_METALFX_FG")?,
         Target::FrameGenerationClean => env("WINMAC_METALFX_FG_CLEAN")?,
@@ -179,6 +179,12 @@ fn ours(target: Target, value: Option<f64>) {
         Target::PresentFilter => live::ask(Live::PresentFilter, number),
         Target::FrameCounter => live::ask(Live::FrameCounter, number),
         Target::Control(control) => crate::modules::gameinput::controls::set(control, value),
+        Target::StickSensitivity(stick) => {
+            crate::modules::gameinput::sticks::set_sensitivity(stick, value.unwrap_or(1.0));
+        }
+        Target::StickCurve(stick) => {
+            crate::modules::gameinput::sticks::set_quadratic(stick, number.is_some_and(|v| v != 0));
+        }
         Target::DualSense(control) => {
             if std::env::var("WINMAC_DUALSENSE_FEEDBACK").as_deref() != Ok("0") {
                 winmac_gpu::dualsense::ask(control, number);
@@ -212,6 +218,9 @@ fn ours_status(target: Target) -> String {
             None => String::new(),
         },
         Target::Control(control) => crate::modules::gameinput::controls::status(control),
+        Target::StickSensitivity(_) | Target::StickCurve(_) => {
+            "Applies to physical gamepad sticks during gameplay (bypassed in menus).".to_owned()
+        }
         Target::DualSense(Pad::Resistance) if !Observer::Vehicle.ready() => {
             if std::env::var("WINMAC_DUALSENSE_NOTCH").as_deref() == Ok("1") {
                 "Adaptive triggers for driving could not start. Check the game build and session log."

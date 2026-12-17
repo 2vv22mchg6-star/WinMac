@@ -209,9 +209,9 @@ impl Bindings {
     }
 }
 
-/// Reads the file, writing the template when there is none.
-pub(super) fn load() -> Bindings {
-    let path = std::env::var_os("WINMAC_CONTROLS_FILE")
+/// Resolves the `controls.ini` path, if available.
+pub(super) fn path() -> Option<std::path::PathBuf> {
+    std::env::var_os("WINMAC_CONTROLS_FILE")
         .map(std::path::PathBuf::from)
         .or_else(|| {
             std::env::var_os("LOCALAPPDATA").map(|d| {
@@ -220,8 +220,51 @@ pub(super) fn load() -> Bindings {
                     .join("data")
                     .join("controls.ini")
             })
-        });
-    let Some(path) = path else {
+        })
+}
+
+/// Debounced hot-reload watcher for `controls.ini` (polls mtime at most every 500 ms).
+pub(super) struct Watcher {
+    path: Option<std::path::PathBuf>,
+    last_check: std::time::Instant,
+    last_modified: Option<std::time::SystemTime>,
+}
+
+impl Default for Watcher {
+    fn default() -> Self {
+        let path = path();
+        let last_modified = path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok());
+        Self { path, last_check: std::time::Instant::now(), last_modified }
+    }
+}
+
+impl Watcher {
+    /// Checks for an updated `controls.ini` at most every 500 ms; returns
+    /// freshly parsed `Bindings` when the file's modification time changes.
+    pub(super) fn poll(&mut self) -> Option<Bindings> {
+        let path = self.path.as_ref()?;
+        let now = std::time::Instant::now();
+        if now.duration_since(self.last_check) < std::time::Duration::from_millis(500) {
+            return None;
+        }
+        self.last_check = now;
+        let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+        if self.last_modified == Some(modified) {
+            return None;
+        }
+        self.last_modified = Some(modified);
+        let text = std::fs::read_to_string(path).ok()?;
+        tracing::info!(path = %path.display(), "controls: reloaded after edit");
+        Some(Bindings::parse(&text))
+    }
+}
+
+/// Reads the file, writing the template when there is none.
+pub(super) fn load() -> Bindings {
+    let Some(path) = path() else {
         return Bindings::default();
     };
     match std::fs::read_to_string(&path) {

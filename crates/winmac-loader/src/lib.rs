@@ -36,6 +36,7 @@ mod replay;
 pub mod map_budget;
 pub mod masked;
 pub mod probe_guard;
+pub mod ps5_rumble;
 pub mod resolution;
 pub mod stream_budget;
 pub mod time_step;
