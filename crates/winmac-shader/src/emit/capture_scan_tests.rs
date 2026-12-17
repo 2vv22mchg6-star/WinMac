@@ -959,8 +959,8 @@ fn walk_sites() {
                     Ok(_) if query.candidates.is_some() => {
                         let c = query.candidates.as_ref().unwrap();
                         format!(
-                            "fed mask={:?} cull={:?} {:?} view={} fed={:?} fixed={:?} inside={:?} after={:?}",
-                            c.mask, query.cull, query.opaque, query.view.is_some(), c.fed, c.fixed, c.fields, query.fields
+                            "fed mask={:?} cull={:?} {:?} view={} state={:?} kept={} more={:?} fed={:?} fixed={:?} inside={:?} after={:?}",
+                            c.mask, query.cull, query.opaque, query.view.is_some(), c.state, c.state_kept, c.more, c.fed, c.fixed, c.fields, query.fields
                         )
                     }
                     Ok(_) => format!(
