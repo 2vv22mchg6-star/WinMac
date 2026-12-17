@@ -16,6 +16,17 @@ pub struct Function {
     pub rip_relative: &'static [usize],
 }
 
+/// The title's first-person camera selector hook (`winmac_hle::firstperson`).
+#[derive(Debug, Clone, Copy)]
+pub struct FirstPerson {
+    /// The camera selector on the title's camera thread.
+    pub select: Function,
+    /// Offset in the image of the no-argument view-state accessor.
+    pub view_state: usize,
+    /// Offset of the `u32` view mode inside the view-state object.
+    pub view_mode_at: usize,
+}
+
 /// The hooks in the title's code.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -43,6 +54,8 @@ pub struct Hooks {
     /// Where the title's start-up stores its world detail distance scale, which the draw
     /// distance option holds (`winmac_hle::population`).
     pub detail_scale: Option<ScaleStore>,
+    /// The title's camera selector for first-person view (`winmac_hle::firstperson`).
+    pub first_person: Option<FirstPerson>,
 }
 
 /// The title's density getters. Each returns a `f32` multiplier in `xmm0`; a detour runs the
@@ -112,6 +125,12 @@ const HOOKS: Hooks = Hooks {
             0x36, 0x08,
         ],
         displacement: 17,
+    }),
+    first_person: Some(FirstPerson {
+        // push r15, r14, rsi, rdi, rbx.
+        select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
+        view_state: 0x507_3C20,
+        view_mode_at: 0x98,
     }),
 };
 

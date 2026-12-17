@@ -27,6 +27,10 @@ pub enum Target {
     /// The frame-rate counter in the window's corner (`winmac_gpu::live`):
     /// 0 off, 1 on.
     FrameCounter,
+    /// First-person camera view (`crate::firstperson`): 0 off, 1 on (also toggled with F7).
+    FirstPerson,
+    /// First-person horizontal FOV in degrees (70..=120, 0 = title default).
+    FirstPersonFov,
     /// One of the mouse controls (`crate::modules::gameinput`, its
     /// `controls`; the Controls page).
     Control(Control),
@@ -152,6 +156,28 @@ pub const SETTINGS: &[Setting] = &[
         about: "The counter in the window's top left corner, all of it: the frame rate and frame time (with frame generation making frames, the rate shown, marked FG), the Mac's CPU and the program's memory, and while Metal pipelines are being built, how many are pending and done.",
         target: Target::FrameCounter,
         choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "first_person",
+        page: Page::Picture,
+        label: "First-person view",
+        about: "Switches to the title's first-person camera (also toggled at any time with F7).",
+        target: Target::FirstPerson,
+        choices: SWITCH,
+        when: When::Now,
+    },
+    Setting {
+        key: "first_person_fov",
+        page: Page::Picture,
+        label: "First-person FOV",
+        about: "Horizontal 16:9 field of view in first-person mode (70 to 120 degrees); default keeps the title's own lens.",
+        target: Target::FirstPersonFov,
+        choices: &[
+            c("70", 70.0), c("75", 75.0), c("80", 80.0), c("85", 85.0), c("90", 90.0),
+            c("95", 95.0), c("100", 100.0), c("105", 105.0), c("110", 110.0), c("115", 115.0),
+            c("120", 120.0),
+        ],
         when: When::Now,
     },
     Setting {

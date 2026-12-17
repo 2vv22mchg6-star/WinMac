@@ -936,6 +936,19 @@ impl Hub {
         };
         // While the panel takes the input the title gets pads at rest and no keys.
         let taken = panel(menu_actions(&pads, &keys));
+        if !taken {
+            // F7 (VK_F7 = 0x76) toggles first-person camera view on press.
+            static F7_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            let f7 = keys.iter().any(|k| k.virtual_key == 0x76);
+            if f7 && !F7_HELD.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                crate::settings::toggle_first_person();
+            } else if !f7 {
+                F7_HELD.store(false, std::sync::atomic::Ordering::Release);
+            }
+            if f7 {
+                keys.retain(|k| k.virtual_key != 0x76);
+            }
+        }
         #[cfg(windows)]
         if dualsense::enabled() {
             winmac_gpu::dualsense::menu_active(taken);
