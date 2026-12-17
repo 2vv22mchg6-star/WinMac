@@ -801,6 +801,9 @@ pub(crate) fn host_shader_with(
     let mut options = options;
     // One program at a time, if the switch lists hashes (mac).
     options.uav_size_level0 = crate::mac_switches::uav_size_level0_for(container);
+    // A program's walks as host ray queries (mac): not a replaced program's, and one program at
+    // a time if the switch lists hashes.
+    options.ray_queries = crate::mac_switches::ray_queries_for(container);
     // The order switches, per program when they list hashes (mac).
     options.lds_order = crate::mac_switches::lds_order_for(container);
     options.halves_order = crate::mac_switches::halves_order_for(container);

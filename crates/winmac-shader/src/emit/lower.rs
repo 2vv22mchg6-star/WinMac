@@ -1253,15 +1253,37 @@ impl<'a> Lower<'a> {
         // Mac (`Options::ray_queries`): a load of a field of the hit a
         // walk committed, through the node pointer it left: the query's
         // own field.
-        if let Some(plan) = super::queries::current()
-            && let Some((q, field, candidate)) = plan.queries.iter().find_map(|q| {
-                let at = inst.machine.offset;
-                let committed = q.query.fields.iter().find(|f| f.0 == at).map(|f| (q.query.at, f.1, false));
+        if let Some(plan) = super::queries::current() {
+            let at = inst.machine.offset;
+            // A candidate's, inside its walk's own loop.
+            if let Some((q, field)) = plan.queries.iter().find_map(|q| {
                 let inside = q.query.candidates.as_ref().and_then(|c| c.fields.iter().find(|f| f.0 == at));
-                committed.or(inside.map(|f| (q.query.at, f.1, true)))
-            })
-        {
-            return self.query_field(inst, q, field, candidate, b, i);
+                inside.map(|f| (q.query.at, f.1))
+            }) {
+                return self.query_field(inst, &[(q, 0)], field, true, None, b, i);
+            }
+            // The committed hit's: of each query that names the load. More
+            // than one (walks that share the code after them) are told
+            // apart per lane by the node pointer the address is made of.
+            let of: Vec<(usize, u32, crate::ir::sites::Field)> = plan
+                .queries
+                .iter()
+                .filter_map(|q| q.query.fields.iter().find(|f| f.0 == at).map(|f| (q.query.at, q.id, f.1)))
+                .collect();
+            if let Some(&(_, _, field)) = of.first() {
+                if of.iter().any(|o| o.2 != field) {
+                    return Err("a load that is different fields of two queries' hits");
+                }
+                let queries: Vec<(usize, u32)> = of.iter().map(|o| (o.0, o.1)).collect();
+                let pointer = plan.pointers.iter().find(|x| x.0 == at).map(|x| x.1);
+                // (The bottom level's address is 0 whichever query.)
+                if queries.len() > 1 && pointer.is_none() && field != crate::ir::sites::Field::InstanceBase {
+                    #[cfg(test)]
+                    eprintln!("field {:?} at {:#x} is of queries {:x?} with no pointer", field, at, queries);
+                    return Err("a committed field of more than one query with no pointer to tell them by");
+                }
+                return self.query_field(inst, &queries, field, false, pointer, b, i);
+            }
         }
         let coherent = cache.glc || self.device_sync;
         let rest = &name["global_load_".len()..];

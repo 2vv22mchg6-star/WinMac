@@ -2175,7 +2175,7 @@ fn node_reads(
                 let low = inst.writes.first().is_some_and(|w| w.1 == v);
                 let a = src.first().map(|o| of(o, memo));
                 let b2 = src.get(1).map(|o| of(o, memo));
-                match (inst.name(), a, b2) {
+                let made = match (inst.name(), a, b2) {
                     ("v_mov_b32" | "s_mov_b32" | "v_readfirstlane_b32", Some(a), _) => a,
                     ("v_lshrrev_b32", Some(Abs::Const(k)), Some(Abs::Ptr(l))) if k == [3] => Abs::Index(l),
                     ("v_and_b32", Some(Abs::Const(k)), Some(Abs::Ptr(l))) | ("v_and_b32", Some(Abs::Ptr(l)), Some(Abs::Const(k))) if k == [7] => Abs::Kind(l),
@@ -2200,10 +2200,42 @@ fn node_reads(
                     // A constant or-ed into an aligned address is added.
                     ("v_or_b32" | "s_or_b32" | "v_add_co_u32" | "v_add_nc_u32" | "s_add_u32", Some(a), Some(b2)) if low => plus(&a, &b2),
                     _ => Abs::Base,
+                };
+                // An instruction writes the register only in its own
+                // lanes: in the others, which are those that go on to use
+                // it as a node's, it is what it was. So where what it
+                // writes is nothing of a node and what the register held
+                // is, the register is still the node's. (Not through a
+                // load: what it replaces is its own address.)
+                let of_node = |x: &Abs| matches!(x, Abs::Ptr(_) | Abs::Index(_) | Abs::Kind(_) | Abs::Sum { node: Some(_), .. });
+                // (Only where the instruction makes nothing an address is
+                // made of: a constant, or a value of another kind.)
+                // And only an instruction that is no part of an address
+                // itself: a constant moved in, or float arithmetic.
+                let name = inst.name();
+                let other = name.ends_with("_f32") || name.ends_with("_f16") || name == "v_mov_b32" && matches!(made, Abs::Const(_));
+                let blank = other && matches!(made, Abs::Base | Abs::Const(_));
+                if !blank || !matches!(inst.fields, Fields::Valu(_)) {
+                    made
+                } else {
+                    match flow.passes[&(b, i)].iter().find(|(_, into)| *into == v) {
+                        Some(&(old, _)) => {
+                            let was = eval(p, flow, body, left, memo, old, depth + 1);
+                            if of_node(&was) { was } else { made }
+                        }
+                        None => made,
+                    }
                 }
             }
             _ => Abs::Base,
         };
+        #[cfg(test)]
+        if std::env::var("EVAL_DEBUG").is_ok()
+            && let Some(&Made::Inst(b, i)) = flow.made.get(&v)
+        {
+            let inst = &p.blocks[b].insts[i];
+            eprintln!("eval {:#x} {} -> {:?}", inst.machine.offset, inst.name(), made);
+        }
         memo.insert(v, made.clone());
         made
     }
@@ -2232,6 +2264,18 @@ fn node_reads(
             }
             let inst = &p.blocks[b].insts[i];
             let name = inst.name();
+            // Kept as the old value of a register the instruction writes in
+            // its own lanes: what it writes is still the pointer's in the
+            // others.
+            if !flow.operands[&(b, i)].contains(&v) {
+                for &(old, into) in &flow.passes[&(b, i)] {
+                    if old == v && flow.live.contains(&into) && derived.insert(into) {
+                        soft.insert(into);
+                        work.push(into);
+                    }
+                }
+                continue;
+            }
             // A test of it.
             if name.starts_with("v_cmp") || name.starts_with("s_cmp") {
                 continue;

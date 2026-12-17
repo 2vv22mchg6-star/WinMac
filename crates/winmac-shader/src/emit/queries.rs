@@ -47,13 +47,104 @@ pub(crate) struct Planned {
     /// where the structure view stands.
     pub slot: u8,
     pub dword: u32,
+    /// The query's number, from 1: a node pointer the query leaves is
+    /// `1 + 8 * id` ([`pointer`]), so code that two walks share (a lane
+    /// that commits at one skips the other, and both go on to load the
+    /// committed hit's fields) tells per lane whose hit it holds.
+    pub id: u32,
+}
+
+/// The node pointer a query of number `id` leaves: a triangle's (kind 1),
+/// not 0, with the query's number in the node's index.
+pub(crate) fn pointer(id: u32) -> u32 {
+    1 + 8 * id
 }
 
 pub(crate) struct Plan {
     pub queries: Vec<Planned>,
     /// Code offsets of the loads of a structure's root pointer.
     pub roots: Vec<usize>,
+    /// For a load of a committed hit's field that more than one query
+    /// names: the node pointer its address is made of, whose index is the
+    /// number of the query the lane's hit is of.
+    pub pointers: Vec<(usize, crate::ir::Value)>,
 }
+
+/// The node pointer the address of the load at code offset `at` is made
+/// of: the one value shifted right by 3 (the node's index) on the way to
+/// the address, back through the sums, shifts and joins. `None` where there
+/// is not exactly one.
+fn pointer_of(p: &crate::ir::Program, at: usize) -> Option<crate::ir::Value> {
+    use crate::gfx10::{Fields, Operand};
+    use crate::ir::{Reg, Value};
+    use std::collections::{BTreeSet, HashMap};
+    enum Made {
+        Phi(usize, usize),
+        Inst(usize, usize),
+    }
+    let mut made: HashMap<Value, Made> = HashMap::new();
+    let mut load = None;
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (k, phi) in block.phis.iter().enumerate() {
+            made.insert(phi.value, Made::Phi(b, k));
+        }
+        for (i, inst) in block.insts.iter().enumerate() {
+            for w in &inst.writes {
+                made.insert(w.1, Made::Inst(b, i));
+            }
+            if inst.machine.offset == at && inst.name().starts_with("global_load_") {
+                load = Some(inst);
+            }
+        }
+    }
+    let load = load?;
+    let Fields::Flat { addr: Some(Operand::Vector { reg, .. }), .. } = &load.fields else { return None };
+    let mut found = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut work = vec![load.read(Reg::V(*reg))?];
+    while let Some(x) = work.pop() {
+        if !seen.insert(x) || seen.len() > 4096 {
+            continue;
+        }
+        match made.get(&x) {
+            Some(&Made::Phi(b, k)) => work.extend(p.blocks[b].phis[k].args.iter().copied()),
+            Some(&Made::Inst(b, i)) => {
+                let inst = &p.blocks[b].insts[i];
+                // What the register was before an instruction that writes it
+                // only in its own lanes.
+                let old = inst.writes.iter().find(|w| w.1 == x).and_then(|w| inst.read(w.0));
+                // (A load's result is the bottom level's address: not on.)
+                let Fields::Valu(valu) = &inst.fields else { continue };
+                let operands = || {
+                    valu.src.iter().filter_map(|o| match *o {
+                        Operand::Vector { reg, .. } => inst.read(Reg::V(reg)),
+                        _ => None,
+                    })
+                };
+                match inst.name() {
+                    "v_lshrrev_b32" if valu.src.first() == Some(&Operand::Const(131)) => found.extend(operands()),
+                    "v_mov_b32" | "v_or_b32" | "v_add_co_u32" | "v_add_nc_u32" | "v_lshlrev_b64" | "v_cndmask_b32"
+                        if operands().next().is_some() =>
+                    {
+                        work.extend(operands())
+                    }
+                    // Float arithmetic, or a constant moved in, writes the
+                    // register only in other lanes.
+                    name if name.ends_with("_f32") || name.ends_with("_f16") => work.extend(old),
+                    "v_mov_b32" if matches!(valu.src.first(), Some(Operand::Const(_) | Operand::Literal(_))) => work.extend(old),
+                    _ => {}
+                }
+            }
+            None => {}
+        }
+    }
+    let mut found = found.into_iter();
+    match (found.next(), found.next()) {
+        (Some(v), None) => Some(v),
+        _ => None,
+    }
+}
+
 
 thread_local! {
     static PLAN: RefCell<Option<Rc<Plan>>> = const { RefCell::new(None) };
@@ -201,11 +292,25 @@ pub(super) fn form(input: &EmitInput<'_>, options: Options) -> Option<HostShader
         if std::env::var("SITES_DEBUG").is_ok() {
             eprintln!("planned: query at {:#x} traces view {k}: root parameter {} dword {}", query.at, view.0, view.1);
         }
-        planned.push(Planned { query, k: k as u8, slot: view.0, dword: view.1 });
+        let id = planned.len() as u32 + 1;
+        planned.push(Planned { query, k: k as u8, slot: view.0, dword: view.1, id });
     }
     let form = Form { p, st, io, res };
     let input = EmitInput { c: input.c, native, p: &form.p, st: &form.st, io: &form.io, res: &form.res };
-    PLAN.with(|p| *p.borrow_mut() = Some(Rc::new(Plan { queries: planned, roots })));
+    // The loads of a committed hit's field that more than one query names.
+    let mut pointers = Vec::new();
+    let mut loads: Vec<usize> = planned.iter().flat_map(|q| q.query.fields.iter().map(|f| f.0)).collect();
+    loads.sort_unstable();
+    for pair in loads.windows(2) {
+        if pair[0] == pair[1] && !pointers.iter().any(|x: &(usize, crate::ir::Value)| x.0 == pair[0]) {
+            // (Where it is not read, the lowering refuses a field that
+            // differs by query.)
+            if let Some(pointer) = pointer_of(&form.p, pair[0]) {
+                pointers.push((pair[0], pointer));
+            }
+        }
+    }
+    PLAN.with(|p| *p.borrow_mut() = Some(Rc::new(Plan { queries: planned, roots, pointers })));
     let made = emit_form(&input, options, None);
     PLAN.with(|p| *p.borrow_mut() = None);
     made.map_err(|e| note(format!("not lowered: {e}"))).ok()

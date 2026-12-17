@@ -53,11 +53,13 @@ pub enum Fed {
     /// The node pointer's kind: 0, a triangle; 7 where there is no
     /// candidate, which the triangle code is not entered for.
     Kind,
-    /// A node pointer: 1.
+    /// A node pointer: 1 while the pass has a triangle, 0 when the walk is
+    /// over.
     Pointer,
-    /// A dword of the node's words from +48. Of dword 0 the triangle code
-    /// reads the opaque bit: 0 for a candidate, 1 for the last pass's
-    /// committed hit. The others 0.
+    /// A dword of the triangle node's words from +48: 0 the geometry's
+    /// index above the low byte, with the opaque bit (0 for a candidate, 1
+    /// for the last pass's committed hit); 1 and 2 the primitive's index;
+    /// 3 the order of the vertices as stored.
     Node(u8),
     /// The walk's word of the instance: its contribution to the hit group
     /// index from bit 7; the facing, cull and opacity bits below 0, which
@@ -170,6 +172,10 @@ fn pointer_level(
             Some(&Made::Inst(b, i)) => {
                 let inst = &p.blocks[b].insts[i];
                 if !copies(inst.name()) {
+                    #[cfg(test)]
+                    if std::env::var("LEVEL_DEBUG").is_ok() && !levels.is_empty() {
+                        eprintln!("level: {v:?} is {levels:?} but also made by {} at {:#x}", inst.name(), inst.machine.offset);
+                    }
                     return None;
                 }
                 // Not the register's old value, which only the lanes the
@@ -195,10 +201,18 @@ fn pointer_level(
                     _ => true,
                 };
                 if !zero {
+                    #[cfg(test)]
+                    if std::env::var("LEVEL_DEBUG").is_ok() {
+                        eprintln!("level: {v:?} is handed a constant by {} at {:#x} (levels so far {levels:?})", inst.name(), inst.machine.offset);
+                    }
                     return None;
                 }
             }
         }
+    }
+    #[cfg(test)]
+    if std::env::var("LEVEL_DEBUG").is_ok() && levels.len() > 1 {
+        eprintln!("level: {v:?} is of {levels:?}");
     }
     let mut levels = levels.into_iter();
     match (levels.next(), levels.next()) {
@@ -553,6 +567,22 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
             }
         }
     }
+    // And the pointers the loop leaves that a join after it takes (a walk
+    // some lanes skip: the code after reads the join).
+    for (b, block) in p.blocks.iter().enumerate() {
+        if body.contains(&b) || foreign.contains(&b) {
+            continue;
+        }
+        for phi in &block.phis {
+            for &a in &phi.args {
+                if flow.block_of(a).is_some_and(|ab| body.contains(&ab))
+                    && let Some(l) = level(a)
+                {
+                    left.insert(a, l);
+                }
+            }
+        }
+    }
     if let Some(why) = why {
         return Err(why);
     }
@@ -646,10 +676,10 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
     if let Mask::Register(reg) = mask {
         trace_reads.push(reg);
     }
-    let trace = carrier(trace_at, trace_reads, fixed.iter().map(|f| f.0).collect());
+    let trace = carrier(trace_at, trace_reads, fixed.iter().map(|f| f.0).chain([SCRATCH]).collect());
     let step = carrier(
         test_inst.machine.offset,
-        vec![ray[0]],
+        vec![ray[0], SCRATCH],
         fed.iter().map(|f| f.0).chain([SCRATCH]).collect(),
     );
     let commit = carrier(commit_at, vec![ray[0], SCRATCH], vec![state.0]);
@@ -679,7 +709,15 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
             ));
             for &r in &region {
                 number[r] = blocks.len();
-                let insts = p.blocks[r].insts.iter().enumerate().filter(|(i, _)| !idle.contains(&(r, *i))).map(|(_, inst)| inst.clone());
+                let insts = p.blocks[r].insts.iter().enumerate().filter(|(i, _)| !idle.contains(&(r, *i))).map(|(_, inst)| {
+                    let mut inst = inst.clone();
+                    // A load of a candidate's field reads which pass this
+                    // is: the last one's is the committed hit's.
+                    if candidate.iter().any(|f| f.0 == inst.machine.offset) {
+                        inst.reads.push((SCRATCH, Value(0)));
+                    }
+                    inst
+                });
                 blocks.push(new(p.blocks[r].offset, insts.collect()));
             }
             number[join] = blocks.len();
