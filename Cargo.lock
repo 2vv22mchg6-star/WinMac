@@ -956,6 +956,7 @@ dependencies = [
  "winmac-loader",
  "winmac-pe",
  "winmac-shader",
+ "winmac-ultrawide",
 ]
 
 [[package]]
@@ -1098,6 +1099,13 @@ dependencies = [
  "windows-sys",
  "winmac-metal-host",
  "winmac-metal-proto",
+]
+
+[[package]]
+name = "winmac-ultrawide"
+version = "0.1.9"
+dependencies = [
+ "miniz_oxide",
 ]
 
 [[package]]
