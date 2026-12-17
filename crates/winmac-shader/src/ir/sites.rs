@@ -675,6 +675,7 @@ fn results(
     }
     let mut by_reg: std::collections::BTreeMap<Reg, BTreeSet<Role>> = Default::default();
     let mut leaves: std::collections::BTreeMap<Reg, BTreeSet<(usize, Role)>> = Default::default();
+    let mut nulls: BTreeSet<Reg> = BTreeSet::new();
     for &v in &out {
         let reg = reg_of(v);
         let roles = by_reg.entry(reg).or_default();
@@ -693,12 +694,15 @@ fn results(
         // says what the register holds only where nothing else does.
         let mut weak = BTreeSet::new();
         let mut seen = BTreeSet::new();
-        let mut work = vec![(v, false)];
-        while let Some((x, kept)) = work.pop() {
-            if !seen.insert((x, kept)) {
+        // `told`: the level a choice on the way said the value is of (a
+        // walk of one node test for both levels; [`instance_choice`]).
+        let mut work: Vec<(Value, bool, Option<Level>)> = vec![(v, false, None)];
+        while let Some((x, kept, told)) = work.pop() {
+            if !seen.insert((x, kept, told)) {
                 continue;
             }
             if let Some(&level) = pointers.get(&x) {
+                let level = if level == Level::Either { told.unwrap_or(level) } else { level };
                 if kept { weak.insert(Role::Pointer(level)) } else { roles.insert(Role::Pointer(level)) };
                 continue;
             }
@@ -706,10 +710,10 @@ fn results(
                 // From before the loop: the value on entry, a miss's.
                 None => {}
                 Some(&Made::Phi(b, _)) | Some(&Made::Inst(b, _)) if !body.contains(&b) => {}
-                Some(&Made::Phi(b, k)) => work.extend(p.blocks[b].phis[k].args.iter().map(|&a| (a, kept))),
+                Some(&Made::Phi(b, k)) => work.extend(p.blocks[b].phis[k].args.iter().map(|&a| (a, kept, told))),
                 Some(&Made::Inst(b, i)) => {
                     let inst = &p.blocks[b].insts[i];
-                    work.extend(flow.passes[&(b, i)].iter().filter(|(_, into)| *into == x).map(|p| (p.0, true)));
+                    work.extend(flow.passes[&(b, i)].iter().filter(|(_, into)| *into == x).map(|p| (p.0, true, told)));
                     if copies(inst.name()) {
                         // Not the lane mask a choice is made by.
                         let mask = inst.name() == "v_cndmask_b32" || inst.name() == "s_cselect_b32";
@@ -719,7 +723,15 @@ fn results(
                                 && !matches!(r, Reg::S(super::EXEC) | Reg::S(127) | Reg::Scc)
                                 && !(mask && matches!(r, Reg::S(_)) && inst.name() == "v_cndmask_b32" && is_mask(inst, *r))
                         });
-                        work.extend(values.map(|r| (r.1, kept)));
+                        let choice = instance_choice(p, flow, inst);
+                        work.extend(values.map(|r| {
+                            let level = match choice {
+                                Some((node, _)) if node == r.1 => Some(Level::Top),
+                                Some((_, other)) if other == r.1 => Some(Level::Bottom),
+                                _ => told,
+                            };
+                            (r.1, kept, level)
+                        }));
                         // A constant the copy hands on is a value of the
                         // walk's own: a flag it sets.
                         let constants = match &inst.fields {
@@ -727,7 +739,18 @@ fn results(
                             Fields::Sop { src, .. } => src.iter().any(|o| constant(o).is_some()),
                             _ => false,
                         };
-                        if constants {
+                        // A register's 0 where the walk has no such node
+                        // (the instance pointer, back at the top level):
+                        // nothing a pointer's register holds at a commit.
+                        let zero = match &inst.fields {
+                            Fields::Valu(v) => v.src.iter().take(if mask { 2 } else { 1 }).all(|o| constant(o).is_none_or(|k| k == 0)),
+                            _ => false,
+                        };
+                        if constants && zero && fold(p, flow, head, body, x, 0).is_none() {
+                            if !kept {
+                                nulls.insert(reg);
+                            }
+                        } else if constants {
                             let role = match fold(p, flow, head, body, x, 0) {
                                 Some(k) => Role::Fixed(k),
                                 None => Role::Other,
@@ -754,6 +777,14 @@ fn results(
             // Only ever the value on entry, through the loop's joins and
             // copies: the walk leaves the register as it found it.
             roles.insert(Role::Kept);
+        }
+    }
+    // A 0 the walk puts in a register that is not a pointer's is a value
+    // of its own.
+    for reg in nulls {
+        let roles = by_reg.entry(reg).or_default();
+        if !roles.iter().any(|r| matches!(r, Role::Pointer(_))) {
+            roles.insert(Role::Other);
         }
     }
     // The node pointers the walk leaves, and what the code after it does
@@ -791,6 +822,51 @@ fn results(
         .map(|r| (r.0, leaves.get(&r.0).map(|l| l.iter().copied().collect()).unwrap_or_default()))
         .collect();
     (results, leaves, fields)
+}
+
+/// For a `v_cndmask_b32` that chooses by whether a node is an instance's
+/// (`v_cmp_eq_u32 mask, 6, kind`, the kind a node pointer's low three bits):
+/// the value it takes where the node is one, and the value where it is not.
+/// A walk of one node test for both levels keeps the pointer it tested by
+/// such choices: the instance's in one register, the triangle's in another.
+fn instance_choice(p: &Program, flow: &Flow, inst: &super::Inst) -> Option<(Value, Value)> {
+    if inst.name() != "v_cndmask_b32" {
+        return None;
+    }
+    let Fields::Valu(valu) = &inst.fields else { return None };
+    let value = |o: &Operand| match *o {
+        Operand::Vector { reg, .. } => inst.read(Reg::V(reg)),
+        _ => None,
+    };
+    let Operand::Scalar { code, .. } = valu.src.last()? else { return None };
+    let &Made::Inst(b, i) = flow.made.get(&inst.read(Reg::S(*code))?)? else { return None };
+    let cmp = &p.blocks[b].insts[i];
+    let Fields::Valu(c) = &cmp.fields else { return None };
+    let equal = match cmp.name() {
+        "v_cmp_eq_u32" => true,
+        "v_cmp_ne_u32" => false,
+        _ => return None,
+    };
+    let (six, kind) = match (constant(c.src.first()?), constant(c.src.get(1)?)) {
+        (Some(6), None) => (true, c.src.get(1)?),
+        (None, Some(6)) => (true, c.src.first()?),
+        _ => (false, c.src.first()?),
+    };
+    if !six {
+        return None;
+    }
+    // The kind: a pointer's low three bits.
+    let Operand::Vector { reg, .. } = *kind else { return None };
+    let &Made::Inst(kb, ki) = flow.made.get(&cmp.read(Reg::V(reg))?)? else { return None };
+    let and = &p.blocks[kb].insts[ki];
+    let Fields::Valu(a) = &and.fields else { return None };
+    if and.name() != "v_and_b32" || !a.src.iter().any(|o| constant(o) == Some(7)) {
+        return None;
+    }
+    let (unset, set) = (value(valu.src.first()?), value(valu.src.get(1)?));
+    let (node, other) = if equal { (set, unset) } else { (unset, set) };
+    // One side may be a constant (0 where there is no such node).
+    Some((node.unwrap_or(Value(u32::MAX)), other.unwrap_or(Value(u32::MAX))))
 }
 
 /// Whether `reg` is the lane mask `v_cndmask_b32` chooses by: its last
@@ -1310,6 +1386,20 @@ pub fn substitute(p: &Program, site: &Site) -> Result<(Program, Query), &'static
             }
         }
     }
+    // A walk that chooses by the hit kind it made (0xFE a front face, 0xFF a
+    // back face) does not commit the nearest triangle it meets: it keeps
+    // one thing of the front faces and another of the back faces. One
+    // query's committed hit is neither.
+    for &b in &body {
+        for inst in &p.blocks[b].insts {
+            if let Fields::Valu(v) = &inst.fields
+                && inst.name().starts_with("v_cmp")
+                && v.src.iter().any(|o| matches!(constant(o), Some(0xFE | 0xFF)))
+            {
+                return Err("a walk that commits by the face it met");
+            }
+        }
+    }
     // Code of the program's own inside the walk (a candidate's alpha test:
     // samples, buffer and image loads) is not a walk this reading takes.
     for &b in &body {
@@ -1784,12 +1874,24 @@ fn flag(p: &Program, flow: &Flow, head: usize, body: &BTreeSet<usize>, v: Value,
     // A pass count against the cap: the count is under it.
     let under = |count: &Held, cap: &Held| match (count, cap) {
         (Held::Register(x), Held::Constant(k)) => *k >= CAP && counts(p, flow, body, *x),
+        // A cap the program loads before the walk (the title's is 0xFFFF).
+        (Held::Register(x), Held::Register(k)) => {
+            let before = match flow.made.get(k) {
+                None => true,
+                Some(&Made::Phi(b, _)) | Some(&Made::Inst(b, _)) => !body.contains(&b),
+            };
+            before && counts(p, flow, body, *x)
+        }
         _ => false,
     };
     if matches!(name, "s_cmpk_gt_u32" | "s_cmp_gt_u32" | "s_cmpk_ge_u32" | "s_cmp_ge_u32" | "v_cmp_gt_u32" | "v_cmp_ge_u32")
         && under(&first, &second)
     {
         return Some(false);
+    }
+    // `cap > count`.
+    if matches!(name, "s_cmp_gt_u32" | "s_cmp_ge_u32" | "v_cmp_gt_u32" | "v_cmp_ge_u32") && under(&second, &first) {
+        return Some(true);
     }
     if matches!(name, "s_cmpk_lt_u32" | "s_cmp_lt_u32" | "s_cmpk_le_u32" | "s_cmp_le_u32" | "v_cmp_lt_u32" | "v_cmp_le_u32") {
         if under(&first, &second) {
