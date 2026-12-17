@@ -6,7 +6,7 @@ This page is the format of replacement shaders of your own. Keep them in a folde
 
 - `<hash>.<stage>.hlsl` in the folder, or in an `rt/` folder inside it; a tracing replacement has `<hash>.compute.views` beside it, and a program that does not translate `<hash>.<stage>.interface`.
 - Build with the switch set (`tools/macos/winmac.sh --version`); the build compiles the folder into `target/shader-replace/`. Build again after changing it.
-- Run with the same switch. `RAYS=1` takes every tracing replacement in the folder, and eight compute helpers where it has them (`2dc364df5d3278b8`, `940c2635dc1312f4`, `34fb51b8a0312e82`, `f0c91b4d2578f5bf`, `0908c3a85098c08c`, `a25ed0e3d4d521ba`, `eae3498e6553afa8`, `b1317a69b11072be`); `RAYS=compute` takes those helpers; `RAYS=hybrid` needs the folder. A program with a replacement taken runs it in place of its translation.
+- Run with the same switch. `RAYS=1` takes every tracing replacement in the folder (each with a `.views` file); `RAYS_PLUS=1` takes every replacement in it; `RAYS=hybrid` needs the folder. A program with a replacement taken runs it in place of its translation.
 - Check a logged launch for `shader replaced hash=` to confirm which programs ran through the replacement path.
 
 ## Adding replacements
