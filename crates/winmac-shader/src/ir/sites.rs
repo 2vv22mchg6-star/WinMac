@@ -1062,6 +1062,9 @@ pub struct Query {
     /// The scalar load whose first two dwords are the structure view's
     /// address (the view's descriptor in a table), by its code offset.
     pub view: Option<usize>,
+    /// Other loads the view's address may come from, on other ways to the
+    /// walk: all of the same view, or the walk is not taken.
+    pub view_also: Vec<usize>,
     /// The scalar load of the structure's root pointer, by its code offset:
     /// with no console structure in memory it reads nothing, and a root not
     /// above 0 skips the walk, so the lowering makes it 1 (an empty host
@@ -1103,6 +1106,7 @@ impl Query {
 /// What a walk's query is traced with, read from the walk's code.
 struct Traced {
     view: Option<usize>,
+    view_also: Vec<usize>,
     root: Option<usize>,
     mask: Masked,
     cull: Cull,
@@ -1168,54 +1172,80 @@ fn traced(p: &Program, flow: &Flow, site: &Site, pre_at: usize, candidates: bool
     let Fields::Image { rsrc: Operand::Scalar { code, .. }, .. } = &test.fields else {
         return Err("a node test with no descriptor");
     };
+    let mut view_also: Vec<usize> = Vec::new();
     let (view, root) = if first.wide {
         // A 64-bit node test is given the node's address, made in the loop
         // from the structure's own (the view's, shifted into place before
         // the loop) and the node pointer: the view is the one load of a
         // descriptor before the loop that address is made of. The root
         // pointer is loaded per lane and read only by the walk.
-        let mut loads = BTreeSet::new();
-        let mut seen = BTreeSet::new();
-        let mut work: Vec<Value> = (0..2).filter_map(|k| test.read(Reg::V(regs[k]))).collect();
-        while let Some(x) = work.pop() {
-            if !seen.insert(x) || seen.len() > 4096 {
-                continue;
-            }
-            match flow.made.get(&x) {
-                Some(&Made::Phi(b, k)) => work.extend(p.blocks[b].phis[k].args.iter().copied()),
-                Some(&Made::Inst(b, i)) => {
-                    let inst = &p.blocks[b].insts[i];
-                    if inst.name().starts_with("s_load_dwordx") {
-                        if !body.contains(&b) {
-                            loads.insert(inst.machine.offset);
-                        }
-                        continue;
-                    }
-                    if matches!(
-                        inst.name(),
-                        "v_mov_b32" | "s_mov_b32" | "v_cndmask_b32" | "v_add_co_u32" | "v_add_co_ci_u32" | "v_lshlrev_b64" | "s_lshr_b64" | "s_and_b32"
-                    ) {
-                        // Its operands: not the old value of a register it
-                        // writes, which an earlier walk's base may be.
-                        let ops = &flow.operands[&(b, i)];
-                        work.extend(
-                            inst.reads
-                                .iter()
-                                .filter(|(r, v)| ops.contains(v) && !matches!(r, Reg::S(super::EXEC) | Reg::S(127) | Reg::Scc))
-                                .map(|r| r.1),
-                        );
-                    }
+        // The loads `from` is made of, and the scalar registers' values
+        // from before the loop that the loop's own instructions name on the
+        // way.
+        let made_of = |from: Vec<Value>| {
+            let mut loads = BTreeSet::new();
+            let mut scalars = Vec::new();
+            let mut seen = BTreeSet::new();
+            let mut work = from;
+            while let Some(x) = work.pop() {
+                if !seen.insert(x) || seen.len() > 4096 {
+                    continue;
                 }
-                None => {}
+                match flow.made.get(&x) {
+                    Some(&Made::Phi(b, k)) => work.extend(p.blocks[b].phis[k].args.iter().copied()),
+                    Some(&Made::Inst(b, i)) => {
+                        let inst = &p.blocks[b].insts[i];
+                        if inst.name().starts_with("s_load_dwordx") {
+                            if !body.contains(&b) {
+                                loads.insert(inst.machine.offset);
+                            }
+                            continue;
+                        }
+                        if matches!(
+                            inst.name(),
+                            "v_mov_b32" | "s_mov_b32" | "v_cndmask_b32" | "v_add_co_u32" | "v_add_co_ci_u32" | "v_lshlrev_b64" | "s_lshr_b64" | "s_and_b32"
+                        ) {
+                            // Its operands: not the old value of a register it
+                            // writes, which an earlier walk's base may be.
+                            let ops = &flow.operands[&(b, i)];
+                            for (r, v) in &inst.reads {
+                                if !ops.contains(v) || matches!(r, Reg::S(super::EXEC) | Reg::S(127) | Reg::Scc) {
+                                    continue;
+                                }
+                                let before = flow.block_of(*v).is_none_or(|vb| !body.contains(&vb));
+                                if body.contains(&b) && before && matches!(r, Reg::S(_)) {
+                                    scalars.push(*v);
+                                }
+                                work.push(*v);
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+            (loads, scalars)
+        };
+        let (mut loads, scalars) = made_of((0..2).filter_map(|k| test.read(Reg::V(regs[k]))).collect());
+        // The structure's address the walk goes back to at the top level is
+        // a scalar register's from before the loop; what the node's address
+        // register held on entry may be an earlier walk's.
+        if loads.len() > 1 {
+            let (named, _) = made_of(scalars);
+            if named.len() == 1 {
+                loads = named;
             }
         }
         #[cfg(test)]
         if loads.len() != 1 {
             eprintln!("view loads of the walk at {:#x}: {:x?}", p.blocks[head].offset, loads);
         }
+        // More than one: the loads on the ways to the walk, which the
+        // lowering takes when they are all of one view.
         let mut loads = loads.into_iter();
-        match (loads.next(), loads.next()) {
-            (Some(view), None) => (Some(view), None),
+        let first_load = loads.next();
+        view_also = loads.collect();
+        match first_load {
+            Some(view) => (Some(view), None),
             _ => (None, None),
         }
     } else {
@@ -1412,7 +1442,7 @@ fn traced(p: &Program, flow: &Flow, site: &Site, pre_at: usize, candidates: bool
         [c] if c == Cull::Front as u8 => Cull::Front,
         _ => return Err("a walk with more than one cull"),
     };
-    Ok(Traced { view, root, mask, cull, t_min, opaque })
+    Ok(Traced { view, view_also, root, mask, cull, t_min, opaque })
 }
 
 /// `p` with the walk `site` taken out and one instruction in its place that
@@ -1619,7 +1649,7 @@ pub fn substitute(p: &Program, site: &Site) -> Result<(Program, Query), &'static
     q.phis.clear();
     q.insts = vec![carrier];
     q.exit = super::Exit::Jump(number[kept]);
-    let Traced { view, root, mask, cull, t_min, opaque } = traced(p, &flow, site, pre_at, false, None)?;
+    let Traced { view, view_also, root, mask, cull, t_min, opaque } = traced(p, &flow, site, pre_at, false, None)?;
     let t_min = match t_min {
         None => TMin::Zero,
         Some((_, v)) => TMin::Value(v),
@@ -1628,7 +1658,7 @@ pub fn substitute(p: &Program, site: &Site) -> Result<(Program, Query), &'static
         return Err("a walk whose instance mask is a register's");
     };
     let program = Program { wave64: p.wave64, blocks, inputs: p.inputs.clone(), thread_counts: p.thread_counts };
-    let query = Query { at: first.offset, ray, mask, cull, t_min, opaque, results, fields: site.fields.clone(), view, root, replaced, candidates: None };
+    let query = Query { at: first.offset, ray, mask, cull, t_min, opaque, results, fields: site.fields.clone(), view, view_also, root, replaced, candidates: None };
     Ok((program, query))
 }
 
@@ -2115,6 +2145,13 @@ fn node_reads(
                         told.push(x);
                     }
                 }
+                // Of several, the one made of a node: the register is the
+                // node's address in the lanes that go on to load through
+                // it, and other values' in the others.
+                let of_node = |x: &Abs| matches!(x, Abs::Ptr(_) | Abs::Index(_) | Abs::Kind(_) | Abs::Sum { node: Some(_), .. });
+                if told.len() > 1 && told.iter().filter(|x| of_node(x)).count() == 1 {
+                    told.retain(of_node);
+                }
                 if told.len() == 1 { told.remove(0) } else { Abs::Base }
             }
             Some(&Made::Inst(b, i)) if !body.contains(&b) => {
@@ -2172,6 +2209,10 @@ fn node_reads(
     }
     let mut memo: HashMap<Value, Abs> = HashMap::new();
     let mut fields: std::collections::BTreeMap<usize, Field> = Default::default();
+    // (`tolerant`) What a join outside the walk makes of a pointer and of
+    // other values: on the ways there that lanes take it may be another
+    // value altogether, so a use of it that makes no address is let be.
+    let mut soft: BTreeSet<Value> = BTreeSet::new();
     let mut derived: BTreeSet<Value> = left.keys().copied().collect();
     let mut work: Vec<Value> = derived.iter().copied().collect();
     while let Some(v) = work.pop() {
@@ -2181,6 +2222,7 @@ fn node_reads(
         for &(b, k) in flow.joined.get(&v).map_or(&[][..], |j| j) {
             let phi = &p.blocks[b].phis[k];
             if !body.contains(&b) && flow.live.contains(&phi.value) && derived.insert(phi.value) {
+                soft.insert(phi.value);
                 work.push(phi.value);
             }
         }
@@ -2200,6 +2242,11 @@ fn node_reads(
                 };
                 let based = matches!(saddr, Some(Operand::Scalar { code, .. }) if *code != crate::gfx10::NULL);
                 if name != "global_load_dword" || based {
+                    #[cfg(test)]
+                    if std::env::var("SITES_DEBUG").is_ok() {
+                        let at = eval(p, flow, body, left, &mut memo, inst.read(Reg::V(*reg))?, 0);
+                        eprintln!("node load at {:#x}: {name} of {:?} + {}", inst.machine.offset, at, offset);
+                    }
                     return None;
                 }
                 let at = eval(p, flow, body, left, &mut memo, inst.read(Reg::V(*reg))?, 0);
@@ -2248,9 +2295,15 @@ fn node_reads(
             ) {
                 for w in &inst.writes {
                     if flow.live.contains(&w.1) && matches!(w.0, Reg::V(_)) && derived.insert(w.1) {
+                        if soft.contains(&v) {
+                            soft.insert(w.1);
+                        }
                         work.push(w.1);
                     }
                 }
+                continue;
+            }
+            if tolerant && soft.contains(&v) {
                 continue;
             }
             // Float arithmetic on it: the register is another value's on

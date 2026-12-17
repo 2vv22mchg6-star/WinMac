@@ -568,7 +568,7 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
     let (candidate, committed): (Vec<_>, Vec<_>) =
         loads.into_iter().partition(|(offset, _)| block_of(*offset).is_some_and(|b| region.contains(&b)));
     // What the query is traced with.
-    let Traced { view, root, mask, cull, t_min, opaque } = traced(p, &flow, site, pre_at, true, Some(first))?;
+    let Traced { view, view_also, root, mask, cull, t_min, opaque } = traced(p, &flow, site, pre_at, true, Some(first))?;
     // The ray is in the node test's registers when the walk begins.
     let at_entry = |reg: Reg, want: Value, read: Value| {
         if read == want {
@@ -739,6 +739,7 @@ pub fn feed(p: &Program, site: &Site, all: &[Site]) -> Result<(Program, Query), 
         results: Vec::new(),
         fields: committed,
         view,
+        view_also,
         root,
         replaced: Vec::new(),
         candidates: Some(Candidates { trace: trace_at, commit: commit_at, ray, t_min, mask, fed, fixed, state, fields: candidate }),

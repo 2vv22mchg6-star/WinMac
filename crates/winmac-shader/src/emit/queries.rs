@@ -161,11 +161,22 @@ pub(super) fn form(input: &EmitInput<'_>, options: Options) -> Option<HostShader
     let mut planned = Vec::new();
     let mut roots = Vec::new();
     for query in queries {
-        let found = query.view.and_then(site_at).and_then(|site| res.scalar.iter().find(|(s, _)| *s == site)).map(|s| s.1);
+        let at_load = |offset: usize| site_at(offset).and_then(|site| res.scalar.iter().find(|(s, _)| *s == site)).map(|s| s.1);
+        let found = query.view.and_then(at_load);
         let Some(address) = found else {
             note(format!("the query at {:#x} traces a view that is not read from a load", query.at));
             return None;
         };
+        if let Some(other) = query.view_also.iter().find(|&&o| at_load(o) != Some(address)) {
+            note(format!(
+                "the query at {:#x} traces a view read from loads of more than one place ({:#x?} and {:#x}: {:?})",
+                query.at,
+                query.view,
+                other,
+                at_load(*other).map(|a| (a.param, a.offset))
+            ));
+            return None;
+        }
         let Some(rp) = native.layout.get(address.param) else {
             note(format!("the query at {:#x} traces a view not in a root parameter ({})", query.at, address.param));
             return None;
@@ -186,6 +197,10 @@ pub(super) fn form(input: &EmitInput<'_>, options: Options) -> Option<HostShader
             return None;
         }
         roots.extend(query.root);
+        #[cfg(test)]
+        if std::env::var("SITES_DEBUG").is_ok() {
+            eprintln!("planned: query at {:#x} traces view {k}: root parameter {} dword {}", query.at, view.0, view.1);
+        }
         planned.push(Planned { query, k: k as u8, slot: view.0, dword: view.1 });
     }
     let form = Form { p, st, io, res };
