@@ -43,9 +43,10 @@
 //! address is built at again or a build there is refused. An update is a full build; a copy
 //! shares its source's structure (`crate::rt`).
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use super::bridge::RtDesc;
@@ -453,6 +454,67 @@ pub(crate) enum Kept {
 
 /// The Metal structures by name: the title address the console's structure is built at.
 static MAP: RwLock<BTreeMap<u64, Arc<Built>>> = RwLock::new(BTreeMap::new());
+/// Bumped on every mutation to [`MAP`] so per-thread lookup caches invalidate without locking.
+static MAP_GEN: AtomicU64 = AtomicU64::new(1);
+
+const LIVE_CACHE_LEN: usize = 4;
+
+struct LiveCache {
+    epoch: u64,
+    next: usize,
+    entries: [(u64, Weak<Built>); LIVE_CACHE_LEN],
+}
+
+impl LiveCache {
+    fn new() -> Self {
+        Self {
+            epoch: 0,
+            next: 0,
+            entries: std::array::from_fn(|_| (0, Weak::new())),
+        }
+    }
+
+    fn get(&mut self, epoch: u64, at: u64) -> Option<Arc<Built>> {
+        if self.epoch != epoch {
+            self.clear(epoch);
+            return None;
+        }
+        for (key, weak) in &self.entries {
+            if *key == at {
+                return weak.upgrade();
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, epoch: u64, at: u64, built: &Arc<Built>) {
+        if self.epoch != epoch {
+            self.clear(epoch);
+        }
+        for (key, weak) in &mut self.entries {
+            if *key == at {
+                *weak = Arc::downgrade(built);
+                return;
+            }
+        }
+        let slot = self.next;
+        self.next = (self.next + 1) % LIVE_CACHE_LEN;
+        self.entries[slot] = (at, Arc::downgrade(built));
+    }
+
+    fn clear(&mut self, epoch: u64) {
+        self.epoch = epoch;
+        self.next = 0;
+        for (key, weak) in &mut self.entries {
+            *key = 0;
+            *weak = Weak::new();
+        }
+    }
+}
+
+thread_local! {
+    static LIVE_CACHE: RefCell<LiveCache> = RefCell::new(LiveCache::new());
+}
 
 fn map() -> std::sync::RwLockWriteGuard<'static, BTreeMap<u64, Arc<Built>>> {
     MAP.write().unwrap_or_else(|e| e.into_inner())
@@ -462,17 +524,74 @@ fn map_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<u64, Arc<Built>>> 
     MAP.read().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Applies a batch of inserts (`Some`) and removals (`None`) to [`MAP`] under one write lock,
+/// then drops all displaced [`Built`] handles after releasing the lock so `Metal::release` never
+/// runs while holding [`MAP`].
+fn publish_batch(pending: &mut Vec<(u64, Option<Arc<Built>>)>) {
+    if pending.is_empty() {
+        return;
+    }
+    let mut displaced: Vec<Arc<Built>> = Vec::with_capacity(pending.len());
+    let mut ended_count = 0u64;
+    {
+        let mut m = map();
+        for (dest, built) in pending.drain(..) {
+            match built {
+                Some(b) => {
+                    if let Some(old) = m.insert(dest, b) {
+                        displaced.push(old);
+                    }
+                }
+                None => {
+                    if let Some(old) = m.remove(&dest) {
+                        ended_count += 1;
+                        displaced.push(old);
+                    }
+                }
+            }
+        }
+        MAP_GEN.fetch_add(1, Ordering::Release);
+    }
+    if ended_count != 0 {
+        count(C_ENDED, ended_count);
+    }
+    drop(displaced);
+}
+
 /// The structure named `at`.
 pub(crate) fn structure(at: u64) -> Option<Arc<Built>> {
-    map_read().get(&at).cloned()
+    if at == 0 {
+        return None;
+    }
+    let epoch = MAP_GEN.load(Ordering::Acquire);
+    if let Some(hit) = LIVE_CACHE.with(|c| c.borrow_mut().get(epoch, at)) {
+        return Some(hit);
+    }
+    let found = map_read().get(&at).cloned();
+    if let Some(ref built) = found {
+        let after = MAP_GEN.load(Ordering::Acquire);
+        if after == epoch {
+            LIVE_CACHE.with(|c| c.borrow_mut().insert(epoch, at, built));
+        }
+    }
+    found
 }
 
 /// The structure named `at` ends: a build there was refused, so what stood there is not what
 /// The title has there now.
 pub(crate) fn ended(at: u64) {
-    if map().remove(&at).is_some() {
+    let gone = {
+        let mut m = map();
+        let g = m.remove(&at);
+        if g.is_some() {
+            MAP_GEN.fetch_add(1, Ordering::Release);
+        }
+        g
+    };
+    if gone.is_some() {
         count(C_ENDED, 1);
     }
+    drop(gone);
 }
 
 /// The blocks of structure memory the title's allocator made (`crate::bvh::structure_block`):
@@ -496,7 +615,11 @@ fn end_range(from: u64, to: u64) -> u64 {
     let gone: Vec<Arc<Built>> = {
         let mut m = map();
         let names: Vec<u64> = m.range(from..to).map(|(&a, _)| a).collect();
-        names.into_iter().filter_map(|a| m.remove(&a)).collect()
+        let removed: Vec<Arc<Built>> = names.into_iter().filter_map(|a| m.remove(&a)).collect();
+        if !removed.is_empty() {
+            MAP_GEN.fetch_add(1, Ordering::Release);
+        }
+        removed
     };
     let n = gone.len() as u64;
     count(C_ENDED, n);
@@ -563,40 +686,65 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, compact: bool) {
             return;
         }
     }
-    let mut m = map();
-    let Some(from) = m.get(&source).cloned() else {
+    let mut displaced: Vec<Arc<Built>> = Vec::with_capacity(2);
+    let mut missing = false;
+    let mut ended_one = false;
+    let mut top_copy = false;
+    {
+        let mut m = map();
+        match m.get(&source).cloned() {
+            None => {
+                missing = true;
+                if let Some(old) = m.remove(&dest) {
+                    ended_one = true;
+                    MAP_GEN.fetch_add(1, Ordering::Release);
+                    displaced.push(old);
+                }
+            }
+            Some(from) => {
+                let shared = || {
+                    Arc::new(Built {
+                        object: from.object.clone(),
+                        top: from.top,
+                        empty: from.empty,
+                        shared: true,
+                        usage: from.usage,
+                        data: from.data.clone(),
+                        holds: from.holds.clone(),
+                        members: from.members,
+                        positions: from.positions.clone(),
+                        ranges: from.ranges.clone(),
+                        side: from.side.clone(),
+                        shape: from.shape.clone(),
+                        sizes: from.sizes,
+                        updates: from.updates,
+                        compacted: from.compacted.clone(),
+                    })
+                };
+                if !from.shared {
+                    if let Some(old) = m.insert(source, shared()) {
+                        displaced.push(old);
+                    }
+                }
+                top_copy = from.top && copy_on();
+                if let Some(old) = m.insert(dest, shared()) {
+                    displaced.push(old);
+                }
+                MAP_GEN.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
+    drop(displaced);
+    if missing {
         count(C_COPY_WITHOUT, 1);
-        if m.remove(&dest).is_some() {
+        if ended_one {
             count(C_ENDED, 1);
         }
         return;
-    };
-    let shared = || {
-        Arc::new(Built {
-            object: from.object.clone(),
-            top: from.top,
-            empty: from.empty,
-            shared: true,
-            usage: from.usage,
-            data: from.data.clone(),
-            holds: from.holds.clone(),
-            members: from.members,
-            positions: from.positions.clone(),
-            ranges: from.ranges.clone(),
-            side: from.side.clone(),
-            shape: from.shape.clone(),
-            sizes: from.sizes,
-            updates: from.updates,
-            compacted: from.compacted.clone(),
-        })
-    };
-    if !from.shared {
-        m.insert(source, shared());
     }
-    if from.top && copy_on() {
+    if top_copy {
         STAGE3[6].fetch_add(1, Ordering::Relaxed);
     }
-    m.insert(dest, shared());
     count(C_COPIES, 1);
 }
 
@@ -762,7 +910,13 @@ pub(crate) fn copy_into(m: &Metal, stream: &mut Stream, dest: u64, source: u64, 
         updates: from.updates,
         compacted: None,
     });
-    map().insert(dest, built.clone());
+    let displaced = {
+        let mut m = map();
+        let old = m.insert(dest, built.clone());
+        MAP_GEN.fetch_add(1, Ordering::Release);
+        old
+    };
+    drop(displaced);
     count(C_COPIES, 1);
     vec![Kept::Building(built), Kept::Built(from)]
 }
@@ -1360,8 +1514,14 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
         })
         .collect();
     let mut sized = descs.into_iter();
+    let mut pending: Vec<(u64, Option<Arc<Built>>)> = Vec::with_capacity(placed.len());
     for (p, copy) in placed.into_iter().zip(copies) {
         let Placed { job, words, fixes, triangles } = p;
+        // Top-level builds read MAP inside `instances()`, and a second write to the same
+        // destination in one call needs the prior entry visible to `standing` lookups.
+        if (job.top || pending.iter().any(|(dest, _)| *dest == job.dest)) && !pending.is_empty() {
+            publish_batch(&mut pending);
+        }
         if !job.top && triangles == 0 {
             count(C_EMPTY, 1);
             let built = Arc::new(Built {
@@ -1381,7 +1541,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
                 updates: 0,
                 compacted: None,
             });
-            map().insert(job.dest, built);
+            pending.push((job.dest, Some(built)));
             continue;
         }
         let Some(desc) = sized.next() else { break };
@@ -1424,7 +1584,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
                 Some(o) => o,
                 None => {
                     count(C_NO_MEMORY, 1);
-                    ended(job.dest);
+                    pending.push((job.dest, None));
                     continue;
                 }
             },
@@ -1432,7 +1592,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
         let built = if job.top {
             let Some((data, holds, view, ranges)) = instances(m, &job, &object, stand) else {
                 count(C_NO_MEMORY, 1);
-                ended(job.dest);
+                pending.push((job.dest, None));
                 continue;
             };
             let n = job.instances.len() as u64;
@@ -1441,7 +1601,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
                 let capacity = (n as usize).max(1).next_multiple_of(64);
                 let Some(made) = Buffer::new(m, side_array_at(capacity) + 4 * capacity) else {
                     count(C_NO_MEMORY, 1);
-                    ended(job.dest);
+                    pending.push((job.dest, None));
                     continue;
                 };
                 made.write(0, &[object.id, made.gpu + CONTRIBUTIONS_AT as u64]);
@@ -1488,8 +1648,9 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             count(C_REHYDRATES, 1);
         }
         kept.push(Kept::Building(built.clone()));
-        map().insert(job.dest, built);
+        pending.push((job.dest, Some(built)));
     }
+    publish_batch(&mut pending);
     kept
 }
 
