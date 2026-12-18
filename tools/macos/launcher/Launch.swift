@@ -71,7 +71,7 @@ let world = [
     Option("TRAFFIC_DENSITY", "Traffic", percentages(0)),
     Option("DRAW_SCALE", "Draw distance", percentages(20))
 ]
-// VODKA's screen-effect rows (crates/winmac-shader/src/emit/postfx.rs): each effect stays unless set to Off.
+// The screen-effect rows (crates/winmac-shader/src/emit/postfx.rs): each effect stays unless set to Off.
 // Only the programs that make an effect are translated again, on the next start after a change.
 let screenEffects = [
     Option("DEPTH_OF_FIELD", "Depth of field", "1:On|0:Off",

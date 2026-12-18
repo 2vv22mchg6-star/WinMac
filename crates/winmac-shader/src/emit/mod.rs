@@ -1214,8 +1214,8 @@ fn prepare_for(container: &[u8], thread_counts: bool) -> Result<Prepared<'_>, Sh
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
     // The screen effects [`with_postfx_strips`] leaves out, in the console code before
-    // anything reads it: every form and retry starts from this program (as VODKA's
-    // `translate_for_host`). Nothing changes unless a strip is asked.
+    // anything reads it: every form and retry starts from this program.
+    // Nothing changes unless a strip is asked.
     postfx::apply(&mut native);
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').

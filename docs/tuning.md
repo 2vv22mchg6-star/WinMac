@@ -289,12 +289,12 @@ The run checks that each place holds those instructions and compares every byte 
 | `WINMAC_STEER_RAMP` | on | A / D steering ramps to full lock in about 110 ms; `0` is instant |
 | `WINMAC_STICK_DEADZONE` | `0.15` | A pad's stick dead zone |
 | `WINMAC_PAD_RUMBLE` | `0` | `1` turns XInput rumble on |
-| `WINMAC_PROMPTS` | `auto` with native DualSense input on Metal unless using Xbox layout | `playstation` for fixed symbols or `auto` for live keyboard, PlayStation and Xbox prompts on build 1.0.2.1. Legacy `switch` selects Nintendo and `0` follows the keyboard fallback. Use `xbox` for original icons |
+| `WINMAC_PROMPTS` | `auto` with native DualSense input on Metal unless using Xbox layout | `playstation` for fixed symbols or `auto` for live keyboard, PlayStation and Xbox prompts on the supported build. Legacy `switch` selects Nintendo and `0` follows the keyboard fallback. Use `xbox` for original icons |
 | `WINMAC_DUALSENSE` | `0` | `1` reads one DualSense via Apple GameController while present (native Metal only) |
 | `WINMAC_DUALSENSE_FEEDBACK` | `1` | With native DualSense, `0` disables grip vibration and all trigger effects |
 | `WINMAC_DUALSENSE_SPLIT` | `0` | Send low-frequency rumble to the left grip and high-frequency rumble to the right when both are available |
 | `WINMAC_DUALSENSE_PULSES` | `0` | Preserve short grip vibrations between polls and during player startup. See [DualSense diagnostics](macos.md#dualsense-diagnostics) |
-| `WINMAC_DUALSENSE_NOTCH` | `0` | `1` enables [experimental vehicle resistance on R2](macos.md#optional-vehicle-resistance-on-r2) with native DualSense feedback on Series 1.0.2.1 |
+| `WINMAC_DUALSENSE_NOTCH` | `0` | `1` enables [experimental vehicle resistance on R2](macos.md#optional-vehicle-resistance-on-r2) with native DualSense feedback on the supported Series build |
 | `WINMAC_DUALSENSE_SPEED_LIMITER` | `0` | With the notch enabled, `1` permits the [adaptive speed limiter](macos.md#optional-adaptive-speed-limiter) and its F10 switch. Changes driving controls. |
 | `WINMAC_DUALSENSE_BRAKE` | `0` | With `WINMAC_DUALSENSE_NOTCH=1`, `1` enables the same stop on L2 for the [known heavy-brake effect](macos.md#optional-brake-resistance-on-l2) |
 | `WINMAC_DUALSENSE_EFFECTS` | `0` | With the notch observer, enable game light and both triggers. With brake support, also recognize the second brake pattern. |
@@ -414,7 +414,7 @@ If memory is tight or textures turn to coloured noise:
 | `WINMAC_VIGNETTE` | `1` | `0` leaves out the composite's vignette, the darker corners. 13 programs |
 | `WINMAC_HEAT_HAZE` | `1` | `0` takes the early composite's and the in-scattering programs' own no-heat-haze path: no shimmer, with the sky and haze kept. 6 programs |
 
-**Screen effects.** The last four rows are VODKA's screen-effect rows (github.com/skuza-oss/vodka, from Darner), ported in `crates/winmac-shader/src/emit/postfx.rs`: the console code of a program is patched before translation, and only where it has exactly the shape looked for. A switch that is off translates only the programs it changes again, under keys of their own; every other program keeps its translation. In WinMac.app they are **Graphics → Screen effects**, and a change applies on the next start. To check a cache's programs: `WINMAC_TEST_POSTFX_DIR=<cache>/shader-containers cargo test --release -p winmac-shader --lib postfx::tests::real_containers -- --ignored --nocapture`.
+**Screen effects.** The last four rows are screen-effect rows from earlier GPL-3.0-or-later projects (see [NOTICE](../NOTICE)), from Darner, ported in `crates/winmac-shader/src/emit/postfx.rs`: the console code of a program is patched before translation, and only where it has exactly the shape looked for. A switch that is off translates only the programs it changes again, under keys of their own; every other program keeps its translation. In WinMac.app they are **Graphics → Screen effects**, and a change applies on the next start. To check a cache's programs: `WINMAC_TEST_POSTFX_DIR=<cache>/shader-containers cargo test --release -p winmac-shader --lib postfx::tests::real_containers -- --ignored --nocapture`.
 
 ### Switching frame generation during play
 

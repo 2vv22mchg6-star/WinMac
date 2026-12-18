@@ -673,7 +673,7 @@ fn butterfly_block(
 
 /// Select once per process and keep the choice with the decoder. Only
 /// `select` can construct the accelerated variant, including in tests.
-/// Adapted from skuza-oss/vodka (GPL-3.0-or-later).
+/// Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
 mod kernels {
     use super::{OnceLock, Rotations};
     #[cfg(target_arch = "x86_64")]

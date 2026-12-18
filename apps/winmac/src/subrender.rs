@@ -179,7 +179,7 @@ thread_local! {
 /// behind the build's five (two for each: `first_use_rec`, `worker_xrec`),
 /// by the record's address. A record's cells are never taken away: the
 /// title clears a record it allocates, and so are they then.
-/// Adapted from skuza-oss/vodka (GPL-3.0-or-later).
+/// Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
 static TRACK: [Shard<usize, &'static TrackCells>; SHARDS] = [const { Shard::EMPTY }; SHARDS];
 
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
@@ -736,7 +736,7 @@ fn asked(most: usize) -> Option<usize> {
 /// image's code. Call before any other hook is placed (a detour's moved
 /// instructions would keep an address this aims elsewhere) and before the
 /// title runs.
-pub fn recording_threads(blake3_hex: &str, base: usize) {
+pub fn recording_threads(base: usize) {
     let (s, origin) = match crate::tables::subrender(None) {
         Ok(found) => found,
         Err(e) => {
@@ -756,7 +756,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     }
     // Eight at most: a recording thread's context takes a bit of a byte.
     let Some(threads) = asked((BUILT + s.added.len().min(winmac_loader::MAX_ADDED)).min(8)) else {
-        lpt::install_lpt_scheduler(blake3_hex, s, base, BUILT, run_phases as *const () as usize, &RUN_PHASES);
+        lpt::install_lpt_scheduler(s, base, BUILT, run_phases as *const () as usize, &RUN_PHASES);
         return;
     };
     let added = &s.added[..threads - BUILT];
@@ -793,7 +793,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
 
     match place(s, base, tls, threads) {
         Ok(replayed) => {
-            lpt::install_lpt_scheduler(blake3_hex, s, base, threads, run_phases as *const () as usize, &RUN_PHASES);
+            lpt::install_lpt_scheduler(s, base, threads, run_phases as *const () as usize, &RUN_PHASES);
             tracing::info!(
                 "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off ({origin})"
             );

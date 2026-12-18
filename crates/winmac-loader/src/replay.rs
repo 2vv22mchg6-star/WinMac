@@ -271,7 +271,7 @@ std::arch::global_asm!(
 // Its nested setters can still replay. Keep the register arguments live and
 // forward the eight stack arguments into the new Win64 call frame using
 // volatile xmm4/5. The entry sits above those arguments, outside shadow space.
-// Adapted from skuza-oss/vodka (GPL-3.0-or-later).
+// Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
 std::arch::global_asm!(
     concat!(
         "

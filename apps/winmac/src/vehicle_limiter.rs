@@ -1,7 +1,6 @@
-//! Optional adaptive speed limiter for the Series 1.0.2.1 driving routine.
+//! Optional adaptive speed limiter for the supported Series build's driving routine.
 //! ABI, call sites and control flow adapted from Chris346logo/dualsense-ps5-parity
-//! b6f261739eca16390b3cd9b363324d51f6c1f2c7 (GPL-3.0), source-files/crates/
-//! larp-hle/src/modules/gameinput/dualsense/limiter.rs. The title owns the
+//! b6f261739eca16390b3cd9b363324d51f6c1f2c7 (GPL-3.0). The title owns the
 //! road target, pedal calculation and re-arm timer. WinMac additionally
 //! requires a foreground DualSense accelerating in the same vehicle.
 
@@ -101,7 +100,7 @@ mod title {
     }
 
     /// # Safety
-    /// Only during startup, after checking the full Series 1.0.2.1 image hash.
+    /// Only during startup, after the vehicle observer has verified its call site.
     pub(crate) unsafe fn install(image: &LoadedImage, trace: bool) -> anyhow::Result<()> {
         let site = image.code_address(SITE)?;
         let after = image.code_address(AFTER)?;

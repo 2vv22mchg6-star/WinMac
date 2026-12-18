@@ -259,7 +259,7 @@ extern "system" fn scaled_size(context: usize, width: *mut i32, height: *mut i32
     h
 }
 
-pub fn render_mode(base: usize, hash: &str) {
+pub fn render_mode(base: usize) {
     let Ok(mode) = std::env::var("WINMAC_UPSCALER_MODE") else { return };
     if matches!(mode.trim(), "" | "quality") {
         return;
@@ -268,17 +268,17 @@ pub fn render_mode(base: usize, hash: &str) {
         tracing::warn!("WINMAC_UPSCALER_MODE accepts balanced, quality or 50% through 66%, keeping the title's size");
         return;
     };
-    if hash != "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93" {
-        tracing::warn!("render scale override unavailable for this title build");
-        return;
-    }
     let size = winmac_game::hooks::Function {
         rva: 0x28E_F680,
         entry: &[0x41, 0x56, 0x56, 0x57, 0x53],
         rip_relative: &[],
     };
     let group = [("render size", &size, scaled_size as *const () as usize, &RENDER_SIZE)];
-    if group_matches(base, &group) && RENDER_PERCENT.set(percent).is_ok() && place_group(base, &group) {
+    if !group_matches(base, &group) {
+        tracing::warn!("render scale override unavailable for this title build");
+        return;
+    }
+    if RENDER_PERCENT.set(percent).is_ok() && place_group(base, &group) {
         tracing::info!("WINMAC_UPSCALER_MODE={mode}: using {percent}% render scale on the FidelityFX path");
     }
 }
@@ -345,7 +345,7 @@ extern "C" fn first_person_select() {
 
 /// Detours the title's camera selector in the image at `base`, enabling the
 /// `first_person` option (F10 menu or F7) and the first-person FOV hook.
-pub fn first_person(blake3_hex: &str, base: usize) {
+pub fn first_person(base: usize) {
     let Some(p) = winmac_game::hooks::hooks().first_person.as_ref() else {
         tracing::warn!("hook: none for this build (camera selector): the first-person option does nothing");
         return;
@@ -370,8 +370,8 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     } {
         Ok(()) => {
             tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva);
-            // SAFETY: same idle, hash-identified image as the selector above.
-            unsafe { crate::first_person_fov::install(blake3_hex, base) };
+            // SAFETY: same idle image as the selector above, whose bytes matched.
+            unsafe { crate::first_person_fov::install(base) };
         }
         Err(e) => tracing::warn!(
             "hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing",
@@ -453,9 +453,9 @@ pub fn title_settings(base: usize) {
 }
 
 /// Opt-in bounded append guard for the 47,500-entry instance array (`WINMAC_INSTANCE_LIST_GUARD=1`).
-pub fn install_instance_list_guard(hash: &str, base: usize, size_of_image: usize) {
+pub fn install_instance_list_guard(base: usize, size_of_image: usize) {
     if std::env::var_os("WINMAC_INSTANCE_LIST_GUARD").is_some_and(|v| v == "1") {
-        instance_list::install(hash, base, size_of_image);
+        instance_list::install(base, size_of_image);
     }
 }
 
@@ -465,7 +465,6 @@ mod instance_list {
     use std::time::Instant;
     use winmac_game::hooks::InstanceList;
 
-    const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
     const STRIDE: usize = 32;
     const PERMITS: usize = 256;
     const CAPACITY: usize = 47_500;
@@ -599,7 +598,7 @@ mod instance_list {
             layout,
             &ACTIVE,
             || {
-                // SAFETY: exact image, checked bounds and alignment.
+                // SAFETY: checked entry bytes, bounds and alignment.
                 unsafe { AtomicUsize::from_ptr(layout.end_at as *mut usize) }.load(Ordering::Acquire)
             },
             |arg| original(arg),
@@ -608,10 +607,7 @@ mod instance_list {
         .unwrap_or_else(refused)
     }
 
-    pub(super) fn install(hash: &str, base: usize, size: usize) {
-        if !hash.eq_ignore_ascii_case(BUILD) {
-            return;
-        }
+    pub(super) fn install(base: usize, size: usize) {
         let Some(list) = winmac_game::hooks::hooks().instance_list else {
             tracing::warn!("instance list: no guard for this build");
             return;

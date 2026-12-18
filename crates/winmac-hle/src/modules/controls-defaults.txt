@@ -1,4 +1,4 @@
-; Classic PC defaults from LARP (github.com/larpcity/larp, GPL-3.0-or-later).
+; Classic PC defaults from earlier GPL-3.0-or-later projects (see NOTICE).
 ; Shared by GameInput and WinMac.app. Edit the copy in the Wine prefix.
 move_up = W
 move_down = S

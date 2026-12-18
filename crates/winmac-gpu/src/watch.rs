@@ -293,7 +293,7 @@ pub(crate) struct Tracked {
 // A 48-bit byte address has 32 bits of 64 KiB page number. Split them 9/9/14:
 // one root, sparse directories and 2 KiB leaves, each covering 1 GiB.
 // GUARDS supplies synchronization. Single-bit removal retains leaves for
-// re-arming after write faults. Adapted from skuza-oss/vodka (GPL-3.0-or-later).
+// re-arming after write faults. Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
 const FANOUT: usize = 512;
 const LEAF_PAGES: usize = 1 << 14;
 const DIR_PAGES: usize = FANOUT * LEAF_PAGES;

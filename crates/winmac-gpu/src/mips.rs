@@ -396,7 +396,7 @@ struct Mips {
 
 static MIPS: RwLock<Option<Mips>> = RwLock::new(None);
 /// Lock-free mirror of `MIPS.store.kept_bytes` updated on every write-lock exit.
-/// Adapted from skuza-oss/vodka (GPL-3.0-or-later).
+/// Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
 static KEPT_BYTES: AtomicU64 = AtomicU64::new(0);
 
 fn sync_kept_bytes(m: &Mips) {

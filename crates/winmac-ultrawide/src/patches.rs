@@ -1,4 +1,4 @@
-//! The v1.0.2.1 ultrawide and arbitrary-resolution patches. Each group is one function returning
+//! The ultrawide and arbitrary-resolution patches for the supported build. Each group is one function returning
 //! (rva, expected bytes, new bytes) edits; `patch_list` collects the groups the options ask for and
 //! checks every expected byte first (a different title build, or an already-patched image, changes
 //! nothing). To add a fix: write a group function, call it from `patch_list` under its option, add
@@ -922,8 +922,8 @@ fn offsets(v: &[usize]) -> String {
 }
 
 // ---- game version ----
-/// Game builds the offsets here are for: (PE TimeDateStamp, SizeOfImage) of the mapped game image, version.
-const BUILDS: [(u32, u32, &str); 1] = [(0x6AF783D4, 0xB06D000, "1.0.2.1")];
+/// Game builds the offsets here are for: (PE TimeDateStamp, SizeOfImage) of the mapped game image.
+const BUILDS: [(u32, u32); 1] = [(0x6AF783D4, 0xB06D000)];
 /// The title image is far larger than helper executables.
 const GAME_MIN_SIZE: u32 = 0x4000000;
 
@@ -937,7 +937,7 @@ fn image_id(read: Read) -> Option<(u32, u32)> {
 
 /// True if the mapped PE image is a game executable rather than a large host/driver DLL (e.g. nvgpucomp64.dll).
 fn is_game_image(id: (u32, u32), read: Read) -> bool {
-    if BUILDS.iter().any(|b| (b.0, b.1) == id) {
+    if BUILDS.contains(&id) {
         return true;
     }
     let Some(pe) = read(0x3c, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize) else { return false };
@@ -977,16 +977,15 @@ fn identity_version(t: &str) -> Option<String> {
 
 /// Logs the game version; false = leave the game alone (not a supported build and ignore_gamever off).
 fn version_ok(o: &Options, id: (u32, u32)) -> bool {
-    if let Some(b) = BUILDS.iter().find(|b| (b.0, b.1) == id) {
-        eprintln!("uw: game version {}", b.2);
+    if BUILDS.contains(&id) {
+        eprintln!("uw: supported game build");
         return true;
     }
-    let supported = BUILDS.iter().map(|b| b.2).collect::<Vec<_>>().join(", ");
     let v = format!("{} (build {:08x}-{:x})", config_version().as_deref().unwrap_or("unknown"), id.0, id.1);
     if o.ignore_gamever {
-        eprintln!("uw: game version {v} is not supported (supported: {supported}); ignore_gamever = true, patching anyway");
+        eprintln!("uw: game version {v} is not the supported build; ignore_gamever = true, patching anyway");
     } else {
-        eprintln!("uw: invalid game version {v}, supported versions are {supported}; no ultrawide patches (ignore_gamever = true patches anyway)");
+        eprintln!("uw: game version {v} is not the supported build; no ultrawide patches (ignore_gamever = true patches anyway)");
     }
     o.ignore_gamever
 }
@@ -1117,8 +1116,8 @@ mod tests {
         img[0xd0..0xd4].copy_from_slice(&0xB06D000u32.to_le_bytes());
         let read = |rva: usize, n: usize| img.get(rva..rva + n).map(|b| b.to_vec());
         assert_eq!(super::image_id(&read), Some((super::BUILDS[0].0, super::BUILDS[0].1)));
-        let cfg = r#"<Game><Identity Name="x" Publisher="CN=y" Version="1.0.2.1" /><ExecutableList Version="9"/>"#;
-        assert_eq!(super::identity_version(cfg).as_deref(), Some("1.0.2.1"));
+        let cfg = r#"<Game><Identity Name="x" Publisher="CN=y" Version="1.2.3.4" /><ExecutableList Version="9"/>"#;
+        assert_eq!(super::identity_version(cfg).as_deref(), Some("1.2.3.4"));
         assert_eq!(super::offsets(&(1..=10).collect::<Vec<_>>()), "0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7, 0x8 and 2 more");
     }
 

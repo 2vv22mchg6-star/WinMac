@@ -1,5 +1,5 @@
 //! `controls.ini`: the keyboard and mouse bindings and options. The actions, their names and their defaults are
-//! LARP's "Classic PC" profile (github.com/larpcity/larp, GPL-3.0-or-later, `docs/controls.example.ini`), for
+//! the "Classic PC" profile of earlier GPL-3.0-or-later projects (see NOTICE), for
 //! the title's Default controller scheme: A jumps, L3 sprints, B crouches, X is melee, Y enters and interacts.
 //!
 //! The file is `WINMAC_CONTROLS_FILE`, else `%LOCALAPPDATA%\winmac\data\controls.ini`; it is written with every

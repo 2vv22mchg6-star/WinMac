@@ -1,5 +1,5 @@
-//! The PC keyboard and mouse layout (`WINMAC_KEYMAP=pc`) as a virtual gamepad, after LARP's
-//! (github.com/larpcity/larp, GPL-3.0-or-later). The bindings are [`super::bind`]'s; what depends on the title
+//! The PC keyboard and mouse layout (`WINMAC_KEYMAP=pc`) as a virtual gamepad, after
+//! earlier GPL-3.0-or-later projects (see NOTICE). The bindings are [`super::bind`]'s; what depends on the title
 //! (the wheel, the pilot's seat, the map) is [`crate::modules::title_controls`]'s, on the supported build.
 //!
 //! - At the wheel: W / S are gas / brake, A / D steer, Space the handbrake, Shift / Ctrl lean, the left button RB,
