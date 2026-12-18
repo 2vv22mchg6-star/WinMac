@@ -619,3 +619,61 @@ and handle releases. Concurrent operations can overlap and counters may
 straddle a tick boundary. `pending` and `peak` track outstanding timed
 command buffers. Shader translation overlap is elapsed wall time, not a
 measurement of time blocked on compilation.
+
+## Metal 4 live command path (macOS 26+)
+
+- **`WINMAC_METAL4_CMD=1`** *(default `0`)*: Opts into the Metal 4 command
+  submission path (`MTL4CommandQueue`, `MTL4CommandAllocator` ring,
+  `MTL4CommandBuffer`, `MTL4ArgumentTable`, unified compute/blit/RT encoding,
+  disjoint upload/blit barrier coalescing, and TBDR fragment-only render pass
+  pipelining) on macOS 26+ Apple Silicon GPUs supporting `MTLGPUFamilyMetal4`.
+  Automatically falls back to Metal 3 on older macOS or GPUs. Works with both
+  Metal 3 and Metal 4 (`WINMAC_METAL_MTL4_COMPILER=1`) pipeline archives and
+  preserves `WINMAC_FSR4=1` and `WINMAC_METALFX_FG=1` via shared-event
+  synchronization. When combined with `WINMAC_METAL_GPU_TIMES=1..4`, uses
+  pooled `MTL4CounterHeap` timestamp heaps feeding the same per-stage summary.
+- **`WINMAC_MTL4_TBDR_PIPE`** *(default `1`)*: Fragment-only `MTLFence`
+  pipelining between consecutive render passes (`0` forces full render-stage
+  waits).
+- **`WINMAC_MTL4_BLIT_COALESCE`** *(default `1`)*: Coalesces disjoint buffer
+  and texture blit barriers (`0` disables, `1` uses 64×64 tile-rounded texture
+  regions, `2` uses exact texture boxes).
+- **`WINMAC_MTL4_HALT_ON_FAULT`** *(default `1`)*: Halts further Metal 4
+  submissions on fatal GPU faults (`AccessRevoked` / `iogpu=11`) or repeated
+  timeouts (3 in 15 s) to protect WindowServer.
+- **`WINMAC_MTL4_WAIT_SECS`** *(default `20`, range `6`–`60`)*: Bounded wait
+  before tripping the Metal 4 halt breaker on a stalled ring slot.
+- **`WINMAC_MTL4_MESH_WAR`** *(default `1`)*: Toggles an unused mesh/object
+  argument-table slot before mesh draws to work around macOS 26 dirty-tracking
+  issues.
+- **`WINMAC_MTL4_RT_SPLIT`** *(default `0`, disabled)*: Optionally splits
+  compute encoders after N indirect compute dispatches to aid debugging
+  long-running IOGPU command buffers.
+- **`WINMAC_MTL4_FX`** *(default `1` when `WINMAC_METAL4_CMD=1`)*: Encodes
+  `MTL4FXTemporalScaler`, `MTL4FXSpatialScaler`, and
+  `MTL4FXFrameInterpolator` inline on the Metal 4 command queue (eliminating
+  cross-queue handoffs during upscaling and presentation, while keeping
+  `WINMAC_FSR4=1` on its shared-event Metal 3 bridge). Set `WINMAC_MTL4_FX=0`
+  to force the Metal 3 MetalFX fallback for A/B testing.
+- **`WINMAC_MTL4_QUEUE_RECOVERY`** *(default `1` when `WINMAC_METAL4_CMD=1`)*:
+  Replaces a Metal 4 command queue (`mtl4_queue` or `mtl4_disp_queue`) with a
+  fresh `MTL4CommandQueue` on the same device when macOS revokes it, hits
+  repeated timeouts, or silently ignores submitted work while advancing fences
+  (capped at 32 replacements before falling back to the halt breaker). Adapted
+  from `larp-macos` (`https://github.com/zzoko/larp-macos`,
+  `engine/macos/patches/0035-queue-recovery.patch`, GPL-3.0-or-later). Set `0`
+  to disable queue replacement and keep the immediate halt breaker.
+- **`WINMAC_MTL4_GPU_TRAIL`** *(default `1` when `WINMAC_METAL4_CMD=1`)*:
+  Stamps a lightweight GPU breadcrumb serial at the end of each Metal 4
+  submission and keeps a 64-entry ring of bound pipeline handles and
+  draw/dispatch/RT counts so any fault or silent queue skip logs the first
+  uncompleted submission. Set `0` to disable.
+- **`WINMAC_MTL4_TEST_QUEUE_REPLACE`** *(default `0`, test-only)*: When set to
+  a positive submission count `N`, forces a live `MTL4CommandQueue`
+  replacement once `last_serial >= N` and probes the replacement queue.
+- **Note on `WINMAC_METAL_GPU_TIMES` with `WINMAC_METAL4_CMD=1`:** Metal 4
+  `MTL4CounterHeap` timestamps (`writeTimestampIntoHeap:`) drain prior GPU work
+  in the command buffer; use `WINMAC_METAL_GPU_TIMES=1..4` for pass attribution
+  and leave it off (`0`) when benchmarking frame rate.
+
+

@@ -33,7 +33,7 @@ if [ "${3:-}" = --test-dualsense ]; then
     [ "$out" = target/metal-dualsense-test ] || exit 2
     controller="$bridge/test-dualsense-wine.m"
 fi
-mkdir -p "$out/x86_64-unix" "$out/x86_64-windows"
+mkdir -p "$out/x86_64-unix" "$out/x86_64-windows" "$out/arm64-unix"
 # The opt-in volume guard is a separate program. Never leave an old guard
 # beside a new bridge if this SDK cannot build it.
 guard="$out/x86_64-unix/dualsense-volume"
@@ -44,7 +44,10 @@ if ! /usr/bin/clang -arch arm64 -mmacosx-version-min=15.0 -O2 -fobjc-arc -Wall -
     echo "Temporary DualSense volume is unavailable for $out. Continuing without it." >&2
 fi
 so="$out/x86_64-unix/winmac_metal.so"
+dylib="$out/arm64-unix/winmac_metal.dylib"
 dll="$out/x86_64-windows/winmac_metal.dll"
+bridge_src="$out/.winmac_metal_bridge.m"
+trap 'rm -f "$bridge_src"' EXIT
 
 # The optional native FSR 4 adapter (WINMAC_BUILD_FSR4=1, tools/macos/fsr4) targets macOS 26. The standard build
 # does not require that SDK, a model or the C++ runtime.
@@ -80,12 +83,12 @@ int main(void) {
 }
 PROBE
 
-/usr/bin/clang -include "$out/winmac-family.h" -arch x86_64 "$@" -O2 -g -fobjc-arc -fvisibility=hidden \
-    -iquote "$(dirname "$0")/../metal/frame-replay" \
-    -iquote "$(dirname "$0")/../metal/bridge" \
-    -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.so -o "$so" \
-    -I"$bridge" "$controller" $usb_flags -framework CoreAudio -framework GameController -framework CoreHaptics \
-    -I"$(dirname "$0")/../.." -x objective-c - -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit <<'OBJC'
+/usr/bin/clang -arch x86_64 -mmacosx-version-min=15.0 -O3 -g \
+    -Wall -Wno-unused-function -o "$out/x86_64-unix/winmac-msc-worker" \
+    "$bridge/msc-worker.c" -lpthread
+codesign -s - -f "$out/x86_64-unix/winmac-msc-worker" 2>/dev/null
+
+cat > "$bridge_src" <<'OBJC'
 // The unix side of WinMac's Metal backend. Wine calls these entries from
 // winmac.exe through ntdll's __wine_unix_call with one argument pointer, on
 // the calling thread's unix stack (1 MiB). Every argument struct holds only
@@ -108,6 +111,13 @@ PROBE
 #else
 #define WINMAC_HAVE_MFX_FG 0
 #endif
+#ifndef WINMAC_HAVE_MTL4
+#if __has_include(<Metal/MTL4Compiler.h>)
+#define WINMAC_HAVE_MTL4 1
+#else
+#define WINMAC_HAVE_MTL4 0
+#endif
+#endif
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include "tools/metal/fg-projection/projected.h"
@@ -115,22 +125,27 @@ PROBE
 #import <QuartzCore/CAMetalLayer.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <mach/mach.h>
 #include <math.h>
 #include <mach/mach_time.h>
 #include <mach/mach_vm.h>
 #include <os/lock.h>
 #include <pthread.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <errno.h>
 #include <limits.h>
 #include <time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <dirent.h>
 
@@ -138,7 +153,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 34
+#define ABI 35
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -179,193 +194,13 @@ static int fsr4_requested(void)
 static id<MTLResidencySet> residency;
 static os_unfair_lock residency_lock = OS_UNFAIR_LOCK_INIT;
 static int residency_dirty;
-// Metal IR (converted MTLLibrary + reflection) and MTLBinaryArchive disk cache, in a folder named by the GPU family
-// and the converter: the folder WINMAC_METAL_CACHE names (0: none), else WINMAC_CACHE_DIR, else the one WinMac
-// passes at init (its cache folder's `metal`). WINMAC_METAL_NO_CACHE: none.
-//
-// The compiled pipelines are kept as batches: new pipelines go into an archive of their own, written out alone
-// (`pipelines-*.metallib`), and every batch on disk is read back at the start. Writing one archive of every pipeline
-// again after each batch took longer each time (1.4 s for 105 MB, the bridge's lock held meanwhile, every 8 s of a
-// first run).
-static NSString *ir_cache_dir;
-static NSString *archive_root;
-static NSMutableDictionary<NSString *, NSArray *> *ir_cache;
-static os_unfair_lock ir_cache_lock = OS_UNFAIR_LOCK_INIT;
-// The batch new pipelines are added to, how many it holds, and every archive a pipeline is looked up in (the batch
-// last). Changed under the write lock; read under the read lock.
-static id<MTLBinaryArchive> archive_batch;
-static u64 archive_batch_count;
-static NSArray<id<MTLBinaryArchive>> *archive_lookup;
-static pthread_rwlock_t archive_lock = PTHREAD_RWLOCK_INITIALIZER;
-static dispatch_queue_t archive_save_queue;
-static u64 archive_generation; // protected by archive_lock
-static _Atomic u64 archive_hits, archive_added, archive_failed, archive_saved;
-static int gpu_family;
+#include "mtl4-pipeline.h"
 static id<MTLBuffer> ambient_cells, ambient_points;
 static BOOL ambient_unroll_ao;
 static id<MTLBuffer> ambient_depth;
 static id<MTLComputePipelineState> cached_gather, cached_raise;
 static MTLSize cached_raise_threads;
 static BOOL ambient_large_groups; // initialized by ambient_pipeline's dispatch_once
-
-// More batch files than this at the start: they are all removed and the archive starts again (macOS keeps compiled
-// functions in a cache of its own, so the pipelines come back quickly). About one file a minute of a first run.
-#define ARCHIVE_MAX_FILES 256
-// A batch is written out at this many pipelines, or this long after its first.
-#define ARCHIVE_BATCH 256
-#define ARCHIVE_BATCH_SECONDS 30
-
-// `raw` as an absolute POSIX folder into `buf` (a Wine `Z:\...` path is turned into one): 1, else 0.
-static int posix_folder(const char *raw, char *buf, size_t size)
-{
-    if (!raw || !raw[0]) return 0;
-    size_t i = 0, o = 0;
-    if ((raw[0] == 'Z' || raw[0] == 'z') && raw[1] == ':') i = 2;
-    for (; raw[i] && o + 1 < size; i++) buf[o++] = raw[i] == '\\' ? '/' : raw[i];
-    buf[o] = 0;
-    return buf[0] == '/';
-}
-
-// What names the converter: its file's size and time, so a converter of another D3DMetal never reads IR the old
-// one wrote.
-static u64 converter_id(void)
-{
-    struct stat st;
-    const char *path = getenv("WINMAC_MSC_LIB");
-    if (!path || stat(path, &st) != 0) return 0;
-    u64 h = 0xcbf29ce484222325ull;
-    u64 parts[3] = {(u64)st.st_size, (u64)st.st_mtimespec.tv_sec, (u64)st.st_mtimespec.tv_nsec};
-    for (int i = 0; i < 3; i++) { h ^= parts[i]; h *= 0x100000001b3ull; }
-    return h;
-}
-
-static void save_archive_at_exit(void);
-
-static void init_cache(const char *given)
-{
-    gpu_family = winmac_family(device);
-    if (!gpu_family) gpu_family = 1001;
-    ir_cache = [NSMutableDictionary new];
-    if (getenv("WINMAC_METAL_NO_CACHE")) return;
-    const char *named = getenv("WINMAC_METAL_CACHE");
-    if (named && !strcmp(named, "0")) return;
-    char buf[1024];
-    if (!posix_folder(named, buf, sizeof buf) && !posix_folder(getenv("WINMAC_CACHE_DIR"), buf, sizeof buf)
-        && !posix_folder(given, buf, sizeof buf))
-        return;
-    NSString *base = [NSString stringWithUTF8String:buf];
-    NSString *tag = [NSString stringWithFormat:@"metal-cache-v2-f%d-c%016llx", gpu_family, converter_id()];
-    NSString *root = [base stringByAppendingPathComponent:tag];
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSError *err = nil;
-    if (![fm createDirectoryAtPath:[root stringByAppendingPathComponent:@"ir"] withIntermediateDirectories:YES attributes:nil error:&err]) {
-        fprintf(stderr, "winmac_metal: no shader cache at %s: %s\n", root.UTF8String, err.localizedDescription.UTF8String ?: "?");
-        return;
-    }
-    ir_cache_dir = [root stringByAppendingPathComponent:@"ir"];
-    archive_root = root;
-    NSMutableArray *names = [NSMutableArray new];
-    for (NSString *name in [fm contentsOfDirectoryAtPath:root error:nil])
-        if ([name hasPrefix:@"pipelines"] && [name hasSuffix:@".metallib"]) [names addObject:name];
-    if (names.count > ARCHIVE_MAX_FILES) {
-        fprintf(stderr, "winmac_metal: %lu pipeline archives: removed, they are made again\n", (unsigned long)names.count);
-        for (NSString *name in names) unlink([root stringByAppendingPathComponent:name].UTF8String);
-        [names removeAllObjects];
-    }
-    NSMutableArray<id<MTLBinaryArchive>> *list = [NSMutableArray new];
-    u64 refused = 0;
-    for (NSString *name in names) {
-        NSString *path = [root stringByAppendingPathComponent:name];
-        MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
-        bd.url = [NSURL fileURLWithPath:path];
-        id<MTLBinaryArchive> a = [device newBinaryArchiveWithDescriptor:bd error:&err];
-        if (a) {
-            [list addObject:a];
-        } else {
-            // Made by another macOS or GPU driver: of no use again.
-            unlink(path.UTF8String);
-            refused++;
-        }
-    }
-    archive_batch = [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:&err];
-    if (!archive_batch) return;
-    [list addObject:archive_batch];
-    archive_lookup = [list copy];
-    archive_save_queue = dispatch_queue_create("winmac.metal.archive_save", DISPATCH_QUEUE_SERIAL);
-    // The last batch too, when the title quits before its time is up.
-    atexit(save_archive_at_exit);
-    fprintf(stderr, "winmac_metal: shader cache %s: %lu pipeline archives read%s\n", root.UTF8String,
-            (unsigned long)(list.count - 1), refused ? ", some made by another macOS removed" : "");
-}
-
-// Writes out the batch of new pipelines, if it has any, and starts the next. `at_exit`: only if the lock is free
-// (a thread stopped at the exit may hold it), else nothing.
-static void save_archive(int at_exit, u64 generation)
-{
-    if (!archive_batch || !archive_root) return;
-    if (at_exit) {
-        if (pthread_rwlock_trywrlock(&archive_lock) != 0) return;
-    } else {
-        pthread_rwlock_wrlock(&archive_lock);
-    }
-    // A timer from a batch already saved at the size threshold must
-    // never flush a newer, partially filled batch.
-    if (generation != UINT64_MAX && generation != archive_generation) {
-        pthread_rwlock_unlock(&archive_lock);
-        return;
-    }
-    u64 n = archive_generation;
-    u64 count = archive_batch_count;
-    id<MTLBinaryArchive> full = archive_batch_count ? archive_batch : nil;
-    id<MTLBinaryArchive> next = full ? [device newBinaryArchiveWithDescriptor:[MTLBinaryArchiveDescriptor new] error:nil] : nil;
-    if (next) {
-        archive_batch = next;
-        archive_batch_count = 0;
-        archive_generation++;
-        archive_lookup = [archive_lookup arrayByAddingObject:next];
-    }
-    pthread_rwlock_unlock(&archive_lock);
-    if (!next) return;
-    // `full` takes no more pipelines. Written under the read lock: lookups go on, only additions to the next batch
-    // wait for it.
-    NSString *name = [NSString stringWithFormat:@"pipelines-%llx-%d-%llu.metallib", (u64)time(NULL), (int)getpid(), n];
-    NSString *path = [archive_root stringByAppendingPathComponent:name];
-    NSString *tmp = [path stringByAppendingString:@".tmp"];
-    NSError *err = nil;
-    if (at_exit) {
-        if (pthread_rwlock_tryrdlock(&archive_lock) != 0) return;
-    } else {
-        pthread_rwlock_rdlock(&archive_lock);
-    }
-    BOOL ok = [full serializeToURL:[NSURL fileURLWithPath:tmp] error:&err];
-    pthread_rwlock_unlock(&archive_lock);
-    if (ok && rename(tmp.UTF8String, path.UTF8String) == 0) {
-        atomic_fetch_add(&archive_saved, count);
-    } else {
-        unlink(tmp.UTF8String);
-        static _Atomic int said;
-        if (atomic_fetch_add(&said, 1) < 2)
-            fprintf(stderr, "winmac_metal: a pipeline archive was not written: %s\n", err.localizedDescription.UTF8String ?: "?");
-    }
-}
-
-static void save_archive_now(void) { save_archive(0, UINT64_MAX); }
-static void save_archive_at_exit(void) { save_archive(1, UINT64_MAX); }
-
-// Called under the write lock. Schedule the deadline and the size trigger
-// independently so a pending timer cannot suppress an immediate save.
-static void mark_archive_dirty(void)
-{
-    u64 count = ++archive_batch_count;
-    if (!archive_save_queue || (count != 1 && count != ARCHIVE_BATCH)) return;
-    u64 generation = archive_generation;
-    dispatch_time_t when = count == 1
-        ? dispatch_time(DISPATCH_TIME_NOW, ARCHIVE_BATCH_SECONDS * NSEC_PER_SEC)
-        : DISPATCH_TIME_NOW;
-    dispatch_after(when, archive_save_queue, ^{
-        save_archive(0, generation);
-    });
-}
 // Serials are taken and committed under this lock, so they rise in the
 // queue's order.
 static pthread_mutex_t submit_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -754,10 +589,21 @@ static void make_resident(id<MTLAllocation> allocation)
     res_kick();
 }
 
+static int mtl4_cmd_active(void);
+static void mtl4_cmd_init(void);
+static int mtl4_fx_enabled(void);
+static void mtl4_sync_to_m3(id<MTLCommandBuffer> m3_cb);
+static void mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb);
+struct present_args;
+static BOOL present_mtl4_body(
+    struct present_args *a, id<CAMetalDrawable> drawable, id<CAMetalDrawable> drawable_interp,
+    id<MTLTexture> target, BOOL fit, MTLViewport viewport, id<MTLRenderPipelineState> pipeline,
+    u64 start, u64 before_fg, u64 before_real, u64 real_ns);
+
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
 // `cache`: the folder for the shader cache (a POSIX path; empty: none unless the environment names one).
-struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char name[64]; char err[128]; char cache[512]; };
+struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers, flags; char name[64]; char err[128]; char cache[512]; };
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -791,7 +637,9 @@ static NTSTATUS init(void *p)
                 if (keep_ms() > 1) { pthread_t th; if (!pthread_create(&th, NULL, keep_worker, NULL)) pthread_detach(th); }
             }
             a->cache[sizeof a->cache - 1] = 0;
-            init_cache(a->cache);
+            prebuild_init_flag = (a->flags & 2) != 0;
+            init_cache(a->cache, !(a->flags & 1));
+            mtl4_cmd_init();
 #if WINMAC_HAVE_MFX_FG
             if (@available(macOS 26.0, *)) {
                 const char *opt = getenv("WINMAC_METALFX_FG_PROJECT");
@@ -2348,6 +2196,7 @@ static NTSTATUS panel(void *p)
             if (!t) return 0;
             [t replaceRegion:MTLRegionMake2D(0, 0, a->width, a->height) mipmapLevel:0
                    withBytes:(const void *)(uintptr_t)a->pixels bytesPerRow:a->pitch];
+            make_resident(t);
             if (!panel_tex[a->slot]) panels_shown++;
             panel_tex[a->slot] = t;
             panel_place[a->slot] = a->place;
@@ -3044,6 +2893,13 @@ static NTSTATUS present(void *p)
         // be committed in the order its fence waits were encoded, or one
         // waits for an update committed after it and the queue stalls.
         pthread_mutex_lock(&submit_lock);
+        if (mtl4_cmd_active() && mtl4_fx_enabled() && !fg_project_enabled
+            && !replay_request(a->frame) && !frame_levels_on()) {
+            if (present_mtl4_body(a, drawable, drawable_interp, target, fit, viewport,
+                                  pipeline, start, before_fg, before_real, real_ns)) {
+                return 0;
+            }
+        }
         id<MTLTexture> src = a->texture ? OBJ(a->texture) : nil;
         int filter = pipeline ? present_filter() : 0;
         id<MTLTexture> present_src = src;
@@ -3198,6 +3054,7 @@ static NTSTATUS present(void *p)
                                 float fov_d = (clean && isfinite(fg_snap_fov) && fg_snap_fov > 0.0f && fg_snap_fov < 180.0f) ? fg_snap_fov : 60.0f;
 
                                 id<MTLCommandBuffer> cb_interp = [queue commandBuffer];
+                                mtl4_sync_to_m3(cb_interp);
                                 if (!split) {
                                     id<MTLBlitCommandEncoder> fg_blit = [cb_interp blitCommandEncoder];
                                     [fg_blit waitForFence:fence];
@@ -3433,6 +3290,7 @@ static NTSTATUS present(void *p)
             fg_need_reset = 1;
         }
         id<MTLCommandBuffer> commands = [queue commandBuffer];
+        mtl4_sync_to_m3(commands);
         // The first frame of a history: the presented picture is kept as the frame before the next.
         if (__builtin_expect(fg_seeded_this_frame && fg_seed_dst != nil && present_src != nil, 0)) {
             os_unfair_lock_lock(&residency_lock);
@@ -3532,6 +3390,7 @@ static NTSTATUS present(void *p)
         if (before_fg) pace_display(drawable, a->frame, 0);
         if (fg_paced_real) [commands presentDrawable:drawable afterMinimumDuration:fg_pace_dt];
         else [commands presentDrawable:drawable];
+        mtl4_sync_from_m3(commands);
         commit_timed(commands);
         if (lv_frame) cap_present(lv_next - 1);
         pthread_mutex_unlock(&submit_lock);
@@ -3795,6 +3654,7 @@ static void convert_leave(void) { if (convert_serial()) pthread_mutex_unlock(&co
 // a cold IR cache and a long early list queues thousands of conversions, one
 // at a time, ahead of the programs its first frames draw with.
 #define ONLY_CACHED (1ull << 32)
+#define WARM_IR_ONLY (1ull << 33)
 static _Thread_local int only_cached, not_cached;
 
 static int load_converter(char *err, size_t errlen)
@@ -3946,16 +3806,37 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
     return [NSString stringWithUTF8String:hex];
 }
 
-static void on_big_stack(void (^body)(void));
+#include "msc-pool.h"
+
+static id<MTLLibrary> ir_load_file(NSString *path, uint32_t magic, NSString **out_entry, NSString **out_reflected)
+{
+    NSData *blob = [NSData dataWithContentsOfFile:path];
+    if (blob.length < 16) return nil;
+    const uint8_t *p = (const uint8_t *)blob.bytes;
+    uint32_t h[4];
+    memcpy(h, p, 16);
+    if (h[0] != magic || (size_t)16 + h[1] + h[2] + h[3] != blob.length || h[1] == 0 || h[3] == 0) return nil;
+    NSString *e_str = [[NSString alloc] initWithBytes:p + 16 length:h[1] encoding:NSUTF8StringEncoding];
+    NSString *j_str = h[2] ? [[NSString alloc] initWithBytes:p + 16 + h[1] length:h[2] encoding:NSUTF8StringEncoding] : nil;
+    dispatch_data_t data = dispatch_data_create(p + 16 + h[1] + h[2], h[3], NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+    NSError *lib_err = nil;
+    id<MTLLibrary> lib = [device newLibraryWithData:data error:&lib_err];
+    if (!lib || !e_str) return nil;
+    *out_entry = e_str;
+    *out_reflected = j_str;
+    return lib;
+}
 
 // Converts one DXIL container (carrying its root signature) to a Metal
 // function; with `json`, the converter's reflection as text. The emulated
 // programs are specialized with the vertex program's output size,
 // `*vertex_output` (the vertex program sets it). A pixel program for
 // dual-source blending (`dual`) writes its second target as the first
-// target's second source. Uses an in-memory and on-disk IR cache; only
-// cache misses invoke `libmetalirconverter` (on a big stack).
-static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_output, int dual, char *err, size_t errlen, NSString **json)
+// target's second source. Uses an in-memory and on-disk IR cache with
+// single-flight deduplication; only cache misses invoke `libmetalirconverter`
+// (via multi-process pool in prebuild mode, or in-process on a reusable 16 MiB stack).
+static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_output, int dual,
+                                     char *err, size_t errlen, NSString **json, struct converted_fn *out_fn)
 {
     static const uint32_t IR_MAGIC = 0x564D4952u; // "VMIR"
     NSString *key = ir_cache_key(dxil, len, mode, dual);
@@ -3973,122 +3854,163 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
         reflected = r.length ? r : nil;
     }
 
-    // 2. On-disk IR cache lookup.
-    NSString *file_path = (!library && ir_cache_dir) ? [ir_cache_dir stringByAppendingPathComponent:[key stringByAppendingString:@".ir"]] : nil;
+    // Single-flight guard for concurrent misses of the same key.
+    int owns_inflight = 0;
+    if (!library) {
+        pthread_mutex_lock(&ir_inflight_lock);
+        if (!ir_inflight) ir_inflight = [NSMutableSet new];
+        while ([ir_inflight containsObject:key]) {
+            pthread_cond_wait(&ir_inflight_cv, &ir_inflight_lock);
+        }
+        os_unfair_lock_lock(&ir_cache_lock);
+        NSArray *cached2 = ir_cache[key];
+        os_unfair_lock_unlock(&ir_cache_lock);
+        if (cached2) {
+            library = cached2[0];
+            entry = cached2[1];
+            NSString *r = cached2[2];
+            reflected = r.length ? r : nil;
+        } else {
+            [ir_inflight addObject:key];
+            owns_inflight = 1;
+        }
+        pthread_mutex_unlock(&ir_inflight_lock);
+    }
+
+    // 2. On-disk IR cache lookup (primary dir, then sibling fallback dirs).
+    NSString *ir_name = [key stringByAppendingString:@".ir"];
+    NSString *file_path = (!library && ir_cache_dir) ? [ir_cache_dir stringByAppendingPathComponent:ir_name] : nil;
     if (!library && file_path) {
-        NSData *blob = [NSData dataWithContentsOfFile:file_path];
-        if (blob.length >= 16) {
-            const uint8_t *p = (const uint8_t *)blob.bytes;
-            uint32_t h[4];
-            memcpy(h, p, 16);
-            if (h[0] == IR_MAGIC && (size_t)16 + h[1] + h[2] + h[3] == blob.length && h[1] > 0 && h[3] > 0) {
-                NSString *e_str = [[NSString alloc] initWithBytes:p + 16 length:h[1] encoding:NSUTF8StringEncoding];
-                NSString *j_str = h[2] ? [[NSString alloc] initWithBytes:p + 16 + h[1] length:h[2] encoding:NSUTF8StringEncoding] : nil;
-                dispatch_data_t data = dispatch_data_create(p + 16 + h[1] + h[2], h[3], NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-                NSError *lib_err = nil;
-                id<MTLLibrary> lib = [device newLibraryWithData:data error:&lib_err];
-                if (lib && e_str) {
-                    library = lib;
-                    entry = e_str;
-                    reflected = j_str;
-                    os_unfair_lock_lock(&ir_cache_lock);
-                    ir_cache[key] = @[library, entry, reflected ?: @""];
-                    os_unfair_lock_unlock(&ir_cache_lock);
+        id<MTLLibrary> lib = ir_load_file(file_path, IR_MAGIC, &entry, &reflected);
+        if (lib) {
+            library = lib;
+            os_unfair_lock_lock(&ir_cache_lock);
+            ir_cache[key] = @[library, entry, reflected ?: @""];
+            os_unfair_lock_unlock(&ir_cache_lock);
+        }
+    }
+    if (!library && ir_fallback_dirs) {
+        for (NSString *fb_dir in ir_fallback_dirs) {
+            NSString *fb_path = [fb_dir stringByAppendingPathComponent:ir_name];
+            id<MTLLibrary> lib = ir_load_file(fb_path, IR_MAGIC, &entry, &reflected);
+            if (lib) {
+                library = lib;
+                os_unfair_lock_lock(&ir_cache_lock);
+                ir_cache[key] = @[library, entry, reflected ?: @""];
+                os_unfair_lock_unlock(&ir_cache_lock);
+                if (file_path && external_cache_path(file_path)) {
+                    (void)link(fb_path.UTF8String, file_path.UTF8String);
                 }
+                break;
             }
         }
     }
 
     // 3. Cache miss: run Apple's DXIL-to-Metal-IR converter.
     if (!library && only_cached) {
+        ir_inflight_release(key, owns_inflight);
         not_cached = 1;
         snprintf(err, errlen, "not in the IR cache");
         return nil;
     }
     if (!library) {
-        if (!load_converter(err, errlen)) return nil;
-        convert_enter();
-        IRCompiler *compiler = ir.CompilerCreate();
-        configure(compiler);
-        if (dual) {
-            if (!ir.DualSource) {
-                snprintf(err, errlen, "this converter has no dual-source blending");
-                ir.CompilerDestroy(compiler);
-                convert_leave();
+        NSMutableData *bytes = nil;
+        int yield_on = (gpu_family == 1009 || gpu_family == 1010);
+        int pool_rc = msc_pool_convert(dxil, len, mode, dual, gpu_family, yield_on, ir_compat_flags(),
+                                       &bytes, &entry, &reflected, err, errlen);
+        if (pool_rc == 0) {
+            ir_inflight_release(key, owns_inflight);
+            return nil;
+        }
+        if (pool_rc < 0) {
+            if (!load_converter(err, errlen)) {
+                ir_inflight_release(key, owns_inflight);
                 return nil;
             }
-            // IRDualSourceBlendingConfigurationForceEnabled.
-            ir.DualSource(compiler, 1);
-        }
-        if (mode != PLAIN) {
-            if (!ir.EnableEmulation || !ir.HasGeometryShader || !ir.InputTopology) {
-                snprintf(err, errlen, "this converter has no geometry emulation");
+            convert_enter();
+            IRCompiler *compiler = ir.CompilerCreate();
+            configure(compiler);
+            if (dual) {
+                if (!ir.DualSource) {
+                    snprintf(err, errlen, "this converter has no dual-source blending");
+                    ir.CompilerDestroy(compiler);
+                    convert_leave();
+                    ir_inflight_release(key, owns_inflight);
+                    return nil;
+                }
+                ir.DualSource(compiler, 1);
+            }
+            if (mode != PLAIN) {
+                if (!ir.EnableEmulation || !ir.HasGeometryShader || !ir.InputTopology) {
+                    snprintf(err, errlen, "this converter has no geometry emulation");
+                    ir.CompilerDestroy(compiler);
+                    convert_leave();
+                    ir_inflight_release(key, owns_inflight);
+                    return nil;
+                }
+                ir.EnableEmulation(compiler, true);
+                if (mode == EMULATED_VERTEX) {
+                    ir.HasGeometryShader(compiler, true);
+                    ir.InputTopology(compiler, 3);
+                }
+            }
+            IRObject *in = ir.ObjectCreateFromDXIL((const uint8_t *)(uintptr_t)dxil, len, 0);
+            __block IRError *e = NULL;
+            __block IRObject *out = NULL;
+            if (in) {
+                on_big_stack(^{
+                    out = ir.CompileAndLink(compiler, NULL, in, &e);
+                });
+            }
+            if (!out) {
+                snprintf(err, errlen, "the converter refused it (error %u)", e ? ir.ErrorCode(e) : 0);
+                if (e) ir.ErrorDestroy(e);
+                if (in) ir.ObjectDestroy(in);
                 ir.CompilerDestroy(compiler);
                 convert_leave();
+                ir_inflight_release(key, owns_inflight);
                 return nil;
             }
-            ir.EnableEmulation(compiler, true);
-            if (mode == EMULATED_VERTEX) {
-                ir.HasGeometryShader(compiler, true);
-                // Triangles: the only input the recorder feeds a geometry program.
-                ir.InputTopology(compiler, 3);
+            int stage = ir.ObjectStage(out);
+            IRMetalLibBinary *lib = ir.LibCreate();
+            if (ir.ObjectLib(out, stage, lib)) {
+                bytes = [NSMutableData dataWithLength:ir.LibSize(lib)];
+                ir.LibBytes(lib, bytes.mutableBytes);
             }
-        }
-        IRObject *in = ir.ObjectCreateFromDXIL((const uint8_t *)(uintptr_t)dxil, len, 0);
-        __block IRError *e = NULL;
-        __block IRObject *out = NULL;
-        if (in) {
-            on_big_stack(^{
-                out = ir.CompileAndLink(compiler, NULL, in, &e);
-            });
-        }
-        if (!out) {
-            snprintf(err, errlen, "the converter refused it (error %u)", e ? ir.ErrorCode(e) : 0);
-            if (e) ir.ErrorDestroy(e);
-            if (in) ir.ObjectDestroy(in);
+            entry = @"main";
+            IRShaderReflection *r = ir.ReflCreate();
+            if (ir.ObjectRefl(out, stage, r)) {
+                if (ir.ReflEntry(r)) entry = [NSString stringWithUTF8String:ir.ReflEntry(r)];
+                const char *text = ir.ReflJSON(r);
+                if (text) {
+                    reflected = [NSString stringWithUTF8String:text];
+                    ir.ReflReleaseString(text);
+                }
+            }
+            ir.ReflDestroy(r);
+            ir.LibDestroy(lib);
+            ir.ObjectDestroy(out);
+            ir.ObjectDestroy(in);
             ir.CompilerDestroy(compiler);
             convert_leave();
-            return nil;
-        }
-        int stage = ir.ObjectStage(out);
-        IRMetalLibBinary *lib = ir.LibCreate();
-        NSMutableData *bytes = nil;
-        if (ir.ObjectLib(out, stage, lib)) {
-            bytes = [NSMutableData dataWithLength:ir.LibSize(lib)];
-            ir.LibBytes(lib, bytes.mutableBytes);
-        }
-        entry = @"main";
-        IRShaderReflection *r = ir.ReflCreate();
-        if (ir.ObjectRefl(out, stage, r)) {
-            if (ir.ReflEntry(r)) entry = [NSString stringWithUTF8String:ir.ReflEntry(r)];
-            // Always capture reflection JSON so cache hits serve any caller needing it.
-            const char *text = ir.ReflJSON(r);
-            if (text) {
-                reflected = [NSString stringWithUTF8String:text];
-                ir.ReflReleaseString(text);
+            if (!bytes) {
+                snprintf(err, errlen, "no metallib for stage %d", stage);
+                ir_inflight_release(key, owns_inflight);
+                return nil;
             }
-        }
-        ir.ReflDestroy(r);
-        ir.LibDestroy(lib);
-        ir.ObjectDestroy(out);
-        ir.ObjectDestroy(in);
-        ir.CompilerDestroy(compiler);
-        convert_leave();
-        if (!bytes) {
-            snprintf(err, errlen, "no metallib for stage %d", stage);
-            return nil;
         }
         NSError *lib_err = nil;
         dispatch_data_t data = dispatch_data_create(bytes.bytes, bytes.length, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
         library = [device newLibraryWithData:data error:&lib_err];
         if (!library) {
             snprintf(err, errlen, "newLibraryWithData: %s", lib_err.localizedDescription.UTF8String ?: "?");
+            ir_inflight_release(key, owns_inflight);
             return nil;
         }
         os_unfair_lock_lock(&ir_cache_lock);
         ir_cache[key] = @[library, entry, reflected ?: @""];
         os_unfair_lock_unlock(&ir_cache_lock);
-        if (file_path) {
+        if (file_path && external_cache_path(file_path)) {
             NSData *e_data = [entry dataUsingEncoding:NSUTF8StringEncoding];
             NSData *j_data = reflected ? [reflected dataUsingEncoding:NSUTF8StringEncoding] : [NSData data];
             uint32_t h[4] = {IR_MAGIC, (uint32_t)e_data.length, (uint32_t)j_data.length, (uint32_t)bytes.length};
@@ -4105,12 +4027,19 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
             }
         }
     }
+    ir_inflight_release(key, owns_inflight);
 
     if (json) *json = reflected;
     NSError *error = nil;
     if (mode == PLAIN) {
         id<MTLFunction> function = [library newFunctionWithName:entry];
         if (!function) snprintf(err, errlen, "no function: %s", error.localizedDescription.UTF8String ?: "");
+        if (out_fn && function) {
+            out_fn->fn = function;
+            out_fn->lib = library;
+            out_fn->entry = entry;
+            out_fn->constants = nil;
+        }
         return function;
     }
     if (mode == EMULATED_VERTEX) {
@@ -4124,12 +4053,23 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
     [constants setConstantValue:&size type:MTLDataTypeInt withName:@"vertex_shader_output_size_fc"];
     id<MTLFunction> function = [library newFunctionWithName:entry constantValues:constants error:&error];
     if (!function) snprintf(err, errlen, "no %s: %s", entry.UTF8String, error.localizedDescription.UTF8String ?: "");
+    if (out_fn && function) {
+        out_fn->fn = function;
+        out_fn->lib = library;
+        out_fn->entry = entry;
+        out_fn->constants = constants;
+    }
     return function;
+}
+
+static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_output, int dual, char *err, size_t errlen, NSString **json)
+{
+    return convert_as_ex(dxil, len, mode, vertex_output, dual, err, errlen, json, NULL);
 }
 
 static id<MTLFunction> convert(u64 dxil, u64 len, char *err, size_t errlen, NSString **json)
 {
-    return convert_as(dxil, len, PLAIN, NULL, 0, err, errlen, json);
+    return convert_as_ex(dxil, len, PLAIN, NULL, 0, err, errlen, json, NULL);
 }
 
 // "name":[x,y,z] in a reflection's text, into `out`.
@@ -4147,23 +4087,6 @@ static void three(NSString *json, const char *name, u64 *out)
     }
 }
 
-// Runs `body` on a thread with a 16 MiB stack (the converter recurses
-// deeply; the unix-call stack is 1 MiB).
-static void *run_block(void *p)
-{
-    void (^body)(void) = (__bridge void (^)(void))p;
-    body();
-    return NULL;
-}
-static void on_big_stack(void (^body)(void))
-{
-    pthread_attr_t attr;
-    pthread_t thread;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 16 << 20);
-    if (pthread_create(&thread, &attr, run_block, (__bridge void *)body) == 0) pthread_join(thread, NULL);
-}
-
 // 6: a compute pipeline from a DXIL container that carries its root
 // signature; `threads` is its thread-group size.
 struct pipeline_args { u64 kind, dxil, len, ok, handle, threads_x, threads_y, threads_z, convert_us, build_us; char err[256]; };
@@ -4179,37 +4102,6 @@ static MTLBlitOption depth_plane_option(id<MTLTexture> t)
     default:
         return MTLBlitOptionNone;
     }
-}
-
-// WINMAC_METAL_COMPILE_RETRY=1: Apple's compiler service (MTLCompilerService, over XPC)
-// is sometimes interrupted or restarted while it makes a pipeline. The failure is then the service's, not the
-// pipeline's, and without a second try the pipeline stays missing for the whole run (its draws are dropped).
-static int is_transient_compiler_error(NSError *error)
-{
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("WINMAC_METAL_COMPILE_RETRY"); on = e && atoi(e); }
-    if (!on || !error) return 0;
-    NSString *desc = error.localizedDescription;
-    if (!desc) return 0;
-    return ([desc rangeOfString:@"interrupt" options:NSCaseInsensitiveSearch].location != NSNotFound
-            || [desc rangeOfString:@"compiler service" options:NSCaseInsensitiveSearch].location != NSNotFound
-            || [desc rangeOfString:@"XPC" options:NSCaseInsensitiveSearch].location != NSNotFound);
-}
-// Runs `make` (an expression that assigns `pipeline` and sets `error`) once more, 50 ms later, after such a failure.
-#define RETRY_COMPILE(what, make) do { \
-        if (!pipeline && is_transient_compiler_error(error)) { \
-            fprintf(stderr, "winmac_metal: compiler service interrupted; retrying " what " pipeline once\n"); \
-            usleep(50000); \
-            error = nil; \
-            make; \
-        } \
-    } while (0)
-
-static int use_binary_archive(void)
-{
-    static int on = -1;
-    if (on < 0) on = !getenv("MTL_SHADER_VALIDATION");
-    return on && archive_batch != nil;
 }
 
 // WINMAC_METAL_CONCURRENT_PIPES=<fnv,fnv,...> (the FNV-1a hashes `WINMAC_METAL_GPU_TIMES=1` logs for each
@@ -4242,8 +4134,9 @@ static NTSTATUS make_pipeline(void *p)
 {
     struct pipeline_args *a = p;
     only_cached = (a->kind & ONLY_CACHED) != 0;
+    int warm_ir = (a->kind & WARM_IR_ONLY) != 0;
     not_cached = 0;
-    a->kind &= ~ONLY_CACHED;
+    a->kind &= ~(ONLY_CACHED | WARM_IR_ONLY);
     if (a->kind != 0) {
         SAY(a->err, "pipeline kind %llu: use the graphics entry", a->kind);
         return 0;
@@ -4251,10 +4144,16 @@ static NTSTATUS make_pipeline(void *p)
     @autoreleasepool {
         u64 t = now_ns();
         NSString *json = nil;
-        id<MTLFunction> function = convert(a->dxil, a->len, a->err, sizeof(a->err), &json);
+        struct converted_fn cfn = {0};
+        id<MTLFunction> function = convert_as_ex(a->dxil, a->len, PLAIN, NULL, 0, a->err, sizeof(a->err), &json, &cfn);
         a->convert_us = (now_ns() - t) / 1000;
         if (!function) {
             a->ok = not_cached ? 2 : 0;
+            return 0;
+        }
+        if (warm_ir) {
+            a->handle = 0;
+            a->ok = 1;
             return 0;
         }
         three(json, "tg_size", &a->threads_x);
@@ -4262,7 +4161,7 @@ static NTSTATUS make_pipeline(void *p)
         NSError *error = nil;
         id<MTLComputePipelineState> pipeline = nil;
         if (@available(macOS 26.0, *)) {
-            if (a->len == 281460 && a->threads_x == 8 && a->threads_y == 8 && a->threads_z == 1) {
+            if (!prebuild_mode() && a->len == 281460 && a->threads_x == 8 && a->threads_y == 8 && a->threads_z == 1) {
                 pipeline = exchangePipeline((const void *)(uintptr_t)a->dxil);
                 // A cache-only probe must leave the variant pending for first use.
                 if (not_cached) {
@@ -4271,34 +4170,110 @@ static NTSTATUS make_pipeline(void *p)
                 }
             }
         }
-        if (!pipeline && use_binary_archive()) {
-            MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
-            cd.computeFunction = function;
-                        pthread_rwlock_rdlock(&archive_lock);
-            cd.binaryArchives = archive_lookup;
-            pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
-            if (pipeline) atomic_fetch_add(&archive_hits, 1);
-            pthread_rwlock_unlock(&archive_lock);
-            if (!pipeline) {
-                cd.binaryArchives = nil;
-                pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&error];
-                RETRY_COMPILE("compute", pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:&error]);
+        u64 tx = a->threads_x, ty = a->threads_y ? a->threads_y : 1, tz = a->threads_z ? a->threads_z : 1;
+        u64 cthreads = tx * ty * tz;
+        int mtl4_transient_fail = 0;
+#if WINMAC_HAVE_MTL4
+        if (!pipeline && mtl4_compiler_active && mtl4_compilers[ARCHIVE_KIND_COMPUTE][0]) {
+            if (@available(macOS 26.0, *)) {
+                MTL4ComputePipelineDescriptor *d4 = [MTL4ComputePipelineDescriptor new];
+                d4.computeFunctionDescriptor = mtl4_fn_desc(&cfn);
+                if (cthreads > 0 && cthreads <= 1024) {
+                    d4.maxTotalThreadsPerThreadgroup = (NSUInteger)cthreads;
+                    if ((cthreads & 31) == 0) d4.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+                }
+                apply_compute_hints(d4, tx, ty, tz);
+                int has_arc = use_mtl4_archive_kind(ARCHIVE_KIND_COMPUTE);
+                if (has_arc) pipeline = mtl4_lookup_compute_archive(d4);
                 if (pipeline) {
-                    pthread_rwlock_wrlock(&archive_lock);
-                    BOOL added = ([archive_batch addComputePipelineFunctionsWithDescriptor:cd error:nil]);
-                    if (added) mark_archive_dirty();
-                    pthread_rwlock_unlock(&archive_lock);
-                    if (added) atomic_fetch_add(&archive_added, 1);
-                    else atomic_fetch_add(&archive_failed, 1);
+                    atomic_fetch_add(&archive_hits, 1);
+                } else {
+                    if (has_arc) atomic_fetch_add(&archive_misses, 1);
+                    MTL4CompilerTaskOptions *opts4 = nil;
+                    if (has_arc) {
+                        opts4 = [MTL4CompilerTaskOptions new];
+                        opts4.lookupArchives = read_mtl4_archives_by_kind[ARCHIVE_KIND_COMPUTE];
+                    }
+                    __block int compiled_slot = 0;
+                    __block u64 dirty_after = 0;
+                    pipeline = compile_with_retry("compute-mtl4", &error, ^id(NSError **e) {
+                        int s = mtl4_acquire_slot_rdlock(ARCHIVE_KIND_COMPUTE);
+                        id<MTL4Compiler> comp4 = mtl4_compilers[ARCHIVE_KIND_COMPUTE][s];
+                        id<MTLComputePipelineState> pso = [comp4 newComputePipelineStateWithDescriptor:d4 compilerTaskOptions:opts4 error:e];
+                        if (pso && mtl4_serializers[ARCHIVE_KIND_COMPUTE][s]) {
+                            compiled_slot = s;
+                            dirty_after = atomic_fetch_add_explicit(&mtl4_slot_dirty[ARCHIVE_KIND_COMPUTE][s], 1, memory_order_acq_rel) + 1;
+                        }
+                        pthread_rwlock_unlock(&mtl4_slot_rwlock[ARCHIVE_KIND_COMPUTE][s]);
+                        return pso;
+                    });
+                    if (pipeline) {
+                        atomic_fetch_add(&archive_added, 1);
+                        if (dirty_after) schedule_mtl4_archive_flush(ARCHIVE_KIND_COMPUTE, compiled_slot, dirty_after);
+                    } else if (is_transient_compiler_error(error)) {
+                        mtl4_transient_fail = 1;
+                    } else {
+                        static _Atomic u64 mtl4_c_fb;
+                        if (atomic_fetch_add(&mtl4_c_fb, 1) < 8)
+                            fprintf(stderr, "winmac_metal: MTL4Compiler compute failed (%s); falling back to Metal 3\n",
+                                    error.localizedDescription.UTF8String ?: "?");
+                        error = nil;
+                    }
                 }
             }
-        } else if (!pipeline) {
-            pipeline = [device newComputePipelineStateWithFunction:function error:&error];
-            RETRY_COMPILE("compute", pipeline = [device newComputePipelineStateWithFunction:function error:&error]);
+        }
+#endif
+        if (!pipeline && !mtl4_transient_fail) {
+            MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+            cd.computeFunction = function;
+            if (cthreads > 0 && cthreads <= 1024) {
+                cd.maxTotalThreadsPerThreadgroup = (NSUInteger)cthreads;
+                if ((cthreads & 31) == 0) cd.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+            }
+            apply_compute_hints(cd, tx, ty, tz);
+            if (!mtl4_compiler_active && use_binary_archive_kind(ARCHIVE_KIND_COMPUTE)) {
+                cd.binaryArchives = read_archives_by_kind[ARCHIVE_KIND_COMPUTE];
+                pipeline = [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
+            }
+            if (pipeline) {
+                atomic_fetch_add(&archive_hits, 1);
+            } else {
+                if (!mtl4_compiler_active && use_binary_archive_kind(ARCHIVE_KIND_COMPUTE)) atomic_fetch_add(&archive_misses, 1);
+                cd.binaryArchives = nil;
+                if (!mtl4_compiler_active && prebuild_mode() && archive_write_enabled()) {
+                    if (!prebuild_archive_add(ARCHIVE_KIND_COMPUTE, "compute",
+                        ^BOOL(id<MTLBinaryArchive> wa, NSError **e) {
+                            return [wa addComputePipelineFunctionsWithDescriptor:cd error:e];
+                        }, &error)) {
+                        SAY(a->err, "pipeline: %s", error.localizedDescription.UTF8String ?: "?");
+                        return 0;
+                    }
+                    a->build_us = (now_ns() - t) / 1000;
+                    a->handle = 0;
+                    a->ok = 1;
+                    return 0;
+                }
+                pipeline = compile_with_retry("compute", &error, ^id(NSError **e) {
+                    return [device newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:nil error:e];
+                });
+                if (pipeline && !mtl4_compiler_active) {
+                    atomic_fetch_add(&archive_added, 1);
+                    enqueue_archive_add(ARCHIVE_KIND_COMPUTE, ^(id<MTLBinaryArchive> wa, NSString *wp) {
+                        NSError *e = nil;
+                        if (![wa addComputePipelineFunctionsWithDescriptor:cd error:&e])
+                            archive_warn(&archive_add_failures, "compute pipeline registration", wp, e.localizedDescription.UTF8String);
+                    });
+                }
+            }
         }
         a->build_us = (now_ns() - t) / 1000;
         if (!pipeline) {
             SAY(a->err, "pipeline: %s", error.localizedDescription.UTF8String ?: "?");
+            return 0;
+        }
+        if (mtl4_compiler_active && prebuild_mode()) {
+            a->handle = 0;
+            a->ok = 1;
             return 0;
         }
         a->handle = hand_out(pipeline);
@@ -4363,6 +4338,26 @@ static BOOL fg_composite_blend(const struct graphics_args *a)
     return a->colors[0] == MTLPixelFormatRGBA8Unorm && a->blend[0] == over;
 }
 
+#if WINMAC_HAVE_MTL4
+API_AVAILABLE(macos(26.0))
+static void mtl4_fill_color_attachments(MTL4RenderPipelineColorAttachmentDescriptorArray *colors, const struct graphics_args *a)
+{
+    for (int i = 0; i < 8; i++) {
+        if (!a->colors[i]) continue;
+        MTL4RenderPipelineColorAttachmentDescriptor *c = colors[i];
+        u64 b = a->blend[i];
+        c.pixelFormat = (MTLPixelFormat)a->colors[i];
+        c.blendingState = (b & 1) ? MTL4BlendStateEnabled : MTL4BlendStateDisabled;
+        c.sourceRGBBlendFactor = (MTLBlendFactor)(b >> 1 & 31);
+        c.destinationRGBBlendFactor = (MTLBlendFactor)(b >> 6 & 31);
+        c.rgbBlendOperation = (MTLBlendOperation)(b >> 11 & 7);
+        c.sourceAlphaBlendFactor = (MTLBlendFactor)(b >> 14 & 31);
+        c.destinationAlphaBlendFactor = (MTLBlendFactor)(b >> 19 & 31);
+        c.alphaBlendOperation = (MTLBlendOperation)(b >> 24 & 7);
+        c.writeMask = (MTLColorWriteMask)(b >> 27 & 15);
+    }
+}
+#endif
 static NTSTATUS make_graphics(void *p)
 {
     struct graphics_args *a = p;
@@ -4373,11 +4368,12 @@ static NTSTATUS make_graphics(void *p)
         u64 t = now_ns();
         NSString *json = nil;
         long vertex_output = 0;
+        struct converted_fn first_fn = {0}, geom_fn = {0}, frag_fn = {0};
         id<MTLFunction> first = a->kind == 3
-            ? convert_as(a->first, a->first_len, EMULATED_VERTEX, &vertex_output, 0, a->err, sizeof(a->err), NULL)
-            : convert(a->first, a->first_len, a->err, sizeof(a->err), &json);
+            ? convert_as_ex(a->first, a->first_len, EMULATED_VERTEX, &vertex_output, 0, a->err, sizeof(a->err), NULL, &first_fn)
+            : convert_as_ex(a->first, a->first_len, PLAIN, NULL, 0, a->err, sizeof(a->err), &json, &first_fn);
         id<MTLFunction> geometry = first && a->kind == 3
-            ? convert_as(a->geometry, a->geometry_len, EMULATED_GEOMETRY, &vertex_output, 0, a->err, sizeof(a->err), &json)
+            ? convert_as_ex(a->geometry, a->geometry_len, EMULATED_GEOMETRY, &vertex_output, 0, a->err, sizeof(a->err), &json, &geom_fn)
             : nil;
         // Dual-source blending: the first target's blending reads the
         // second source (MTLBlendFactorSource1Color to
@@ -4389,7 +4385,7 @@ static NTSTATUS make_graphics(void *p)
             dual |= factor >= 15 && factor <= 18;
         }
         id<MTLFunction> fragment = first && (a->kind != 3 || geometry) && a->fragment
-            ? convert_as(a->fragment, a->fragment_len, PLAIN, NULL, dual, a->err, sizeof(a->err), NULL) : nil;
+            ? convert_as_ex(a->fragment, a->fragment_len, PLAIN, NULL, dual, a->err, sizeof(a->err), NULL, &frag_fn) : nil;
         a->convert_us = (now_ns() - t) / 1000;
         if (!first || (a->kind == 3 && !geometry) || (a->fragment && !fragment)) {
             a->ok = not_cached ? 2 : 0;
@@ -4415,20 +4411,9 @@ static NTSTATUS make_graphics(void *p)
                 }
             };
             if (a->kind == 1) {
-                MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-                d.vertexFunction = first;
-                d.fragmentFunction = fragment;
-                targets(d.colorAttachments);
-                d.depthAttachmentPixelFormat = (MTLPixelFormat)a->depth;
-                d.stencilAttachmentPixelFormat = (MTLPixelFormat)a->stencil;
-                d.rasterSampleCount = a->samples ? a->samples : 1;
-                d.alphaToCoverageEnabled = a->alpha_to_coverage != 0;
-                d.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)a->topology;
-                // An input layout: Metal's vertex fetch, the converter's
-                // stage-in attributes from 11, the title's slot s at buffer
-                // 6 + s, strides given with each draw's buffers.
+                MTLVertexDescriptor *vdesc = nil;
                 if (a->inputs) {
-                    MTLVertexDescriptor *v = [MTLVertexDescriptor vertexDescriptor];
+                    vdesc = [MTLVertexDescriptor vertexDescriptor];
                     for (u64 i = 0; i < a->inputs && i < 16; i++) {
                         const struct vertex_input *e = &a->input[i];
                         char name[41];
@@ -4436,11 +4421,11 @@ static NTSTATUS make_graphics(void *p)
                         name[40] = 0;
                         long index = vertex_input_index(json, name);
                         if (index < 0) continue;
-                        MTLVertexAttributeDescriptor *at = v.attributes[11 + index];
+                        MTLVertexAttributeDescriptor *at = vdesc.attributes[11 + index];
                         at.format = (MTLVertexFormat)e->format;
                         at.offset = e->offset;
                         at.bufferIndex = 6 + e->slot;
-                        MTLVertexBufferLayoutDescriptor *l = v.layouts[6 + e->slot];
+                        MTLVertexBufferLayoutDescriptor *l = vdesc.layouts[6 + e->slot];
                         l.stride = MTLBufferLayoutStrideDynamic;
                         if (!e->instanced) {
                             l.stepFunction = MTLVertexStepFunctionPerVertex;
@@ -4452,65 +4437,168 @@ static NTSTATUS make_graphics(void *p)
                             l.stepRate = 0;
                         }
                     }
-                    d.vertexDescriptor = v;
                 }
-                if (use_binary_archive()) {
-                                        pthread_rwlock_rdlock(&archive_lock);
-                    d.binaryArchives = archive_lookup;
-                    pipeline = [device newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
-                    if (pipeline) atomic_fetch_add(&archive_hits, 1);
-                    pthread_rwlock_unlock(&archive_lock);
-                    if (!pipeline) {
+#if WINMAC_HAVE_MTL4
+                if (mtl4_compiler_active && mtl4_compilers[ARCHIVE_KIND_RENDER][0]) {
+                    if (@available(macOS 26.0, *)) {
+                        MTL4RenderPipelineDescriptor *d4 = [MTL4RenderPipelineDescriptor new];
+                        d4.vertexFunctionDescriptor = mtl4_fn_desc(&first_fn);
+                        d4.fragmentFunctionDescriptor = fragment ? mtl4_fn_desc(&frag_fn) : nil;
+                        mtl4_fill_color_attachments(d4.colorAttachments, a);
+                        d4.rasterSampleCount = a->samples ? a->samples : 1;
+                        d4.alphaToCoverageState = a->alpha_to_coverage ? MTL4AlphaToCoverageStateEnabled : MTL4AlphaToCoverageStateDisabled;
+                        d4.rasterizationEnabled = YES;
+                        d4.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)a->topology;
+                        if (vdesc) d4.vertexDescriptor = vdesc;
+                        pipeline = mtl4_build_render_pipeline(ARCHIVE_KIND_RENDER, "render-mtl4", d4, &error);
+                        if (pipeline && prebuild_mode()) {
+                            a->build_us = (now_ns() - t) / 1000;
+                            a->handle = 0;
+                            a->ok = 1;
+                            return 0;
+                        }
+                        if (!pipeline && is_transient_compiler_error(error)) {
+                            a->build_us = (now_ns() - t) / 1000;
+                            SAY(a->err, "pipeline: %s", error.localizedDescription.UTF8String ?: "?");
+                            return 0;
+                        }
+                        if (!pipeline) error = nil;
+                    }
+                }
+#endif
+                if (!pipeline) {
+                    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+                    d.vertexFunction = first;
+                    d.fragmentFunction = fragment;
+                    targets(d.colorAttachments);
+                    d.depthAttachmentPixelFormat = (MTLPixelFormat)a->depth;
+                    d.stencilAttachmentPixelFormat = (MTLPixelFormat)a->stencil;
+                    d.rasterSampleCount = a->samples ? a->samples : 1;
+                    d.alphaToCoverageEnabled = a->alpha_to_coverage != 0;
+                    d.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)a->topology;
+                    if (vdesc) d.vertexDescriptor = vdesc;
+                    if (!mtl4_compiler_active && use_binary_archive_kind(ARCHIVE_KIND_RENDER)) {
+                        d.binaryArchives = read_archives_by_kind[ARCHIVE_KIND_RENDER];
+                        pipeline = [device newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
+                    }
+                    if (pipeline) {
+                        atomic_fetch_add(&archive_hits, 1);
+                    } else {
+                        if (!mtl4_compiler_active && use_binary_archive_kind(ARCHIVE_KIND_RENDER)) atomic_fetch_add(&archive_misses, 1);
                         d.binaryArchives = nil;
-                        pipeline = [device newRenderPipelineStateWithDescriptor:d error:&error];
-                        RETRY_COMPILE("render", pipeline = [device newRenderPipelineStateWithDescriptor:d error:&error]);
-                        if (pipeline) {
-                            pthread_rwlock_wrlock(&archive_lock);
-                            BOOL added = ([archive_batch addRenderPipelineFunctionsWithDescriptor:d error:nil]);
-                            if (added) mark_archive_dirty();
-                            pthread_rwlock_unlock(&archive_lock);
-                            if (added) atomic_fetch_add(&archive_added, 1);
-                            else atomic_fetch_add(&archive_failed, 1);
+                        int has_color = 0;
+                        for (int ci = 0; ci < 8; ci++) if (a->colors[ci] && ((a->blend[ci] >> 27) & 15)) has_color = 1;
+                        if (!mtl4_compiler_active && prebuild_mode() && archive_write_enabled() && fragment && has_color) {
+                            if (!prebuild_archive_add(ARCHIVE_KIND_RENDER, "render",
+                                ^BOOL(id<MTLBinaryArchive> wa, NSError **e) {
+                                    return [wa addRenderPipelineFunctionsWithDescriptor:d error:e];
+                                }, &error)) {
+                                SAY(a->err, "pipeline: %s", error.localizedDescription.UTF8String ?: "?");
+                                return 0;
+                            }
+                            a->build_us = (now_ns() - t) / 1000;
+                            a->handle = 0;
+                            a->ok = 1;
+                            return 0;
+                        }
+                        pipeline = compile_with_retry("render", &error, ^id(NSError **e) {
+                            return [device newRenderPipelineStateWithDescriptor:d error:e];
+                        });
+                        if (pipeline && fragment && has_color && !mtl4_compiler_active) {
+                            atomic_fetch_add(&archive_added, 1);
+                            enqueue_archive_add(ARCHIVE_KIND_RENDER, ^(id<MTLBinaryArchive> wa, NSString *wp) {
+                                NSError *e = nil;
+                                if (![wa addRenderPipelineFunctionsWithDescriptor:d error:&e])
+                                    archive_warn(&archive_add_failures, "render pipeline registration", wp, e.localizedDescription.UTF8String);
+                            });
                         }
                     }
-                } else {
-                    pipeline = [device newRenderPipelineStateWithDescriptor:d error:&error];
-                    RETRY_COMPILE("render", pipeline = [device newRenderPipelineStateWithDescriptor:d error:&error]);
                 }
             } else if (a->kind == 2) {
                 three(json, "num_threads", a->threads);
-                MTLMeshRenderPipelineDescriptor *d = [MTLMeshRenderPipelineDescriptor new];
-                d.meshFunction = first;
-                d.fragmentFunction = fragment;
-                targets(d.colorAttachments);
-                d.depthAttachmentPixelFormat = (MTLPixelFormat)a->depth;
-                d.stencilAttachmentPixelFormat = (MTLPixelFormat)a->stencil;
-                d.rasterSampleCount = a->samples ? a->samples : 1;
-                d.alphaToCoverageEnabled = a->alpha_to_coverage != 0;
-                u64 threads = a->threads[0] * (a->threads[1] ? a->threads[1] : 1) * (a->threads[2] ? a->threads[2] : 1);
-                if (threads) d.maxTotalThreadsPerMeshThreadgroup = threads;
-                if (use_binary_archive()) {
-                                        pthread_rwlock_rdlock(&archive_lock);
-                    d.binaryArchives = archive_lookup;
-                    pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
-                    if (pipeline) atomic_fetch_add(&archive_hits, 1);
-                    pthread_rwlock_unlock(&archive_lock);
-                    if (!pipeline) {
+                u64 mx = a->threads[0], my = a->threads[1] ? a->threads[1] : 1, mz = a->threads[2] ? a->threads[2] : 1;
+                u64 threads = mx * my * mz;
+#if WINMAC_HAVE_MTL4
+                if (mtl4_compiler_active && mtl4_compilers[ARCHIVE_KIND_MESH][0]) {
+                    if (@available(macOS 26.0, *)) {
+                        MTL4MeshRenderPipelineDescriptor *d4 = [MTL4MeshRenderPipelineDescriptor new];
+                        d4.meshFunctionDescriptor = mtl4_fn_desc(&first_fn);
+                        d4.fragmentFunctionDescriptor = fragment ? mtl4_fn_desc(&frag_fn) : nil;
+                        mtl4_fill_color_attachments(d4.colorAttachments, a);
+                        d4.rasterSampleCount = a->samples ? a->samples : 1;
+                        d4.alphaToCoverageState = a->alpha_to_coverage ? MTL4AlphaToCoverageStateEnabled : MTL4AlphaToCoverageStateDisabled;
+                        d4.rasterizationEnabled = YES;
+                        if (threads) {
+                            d4.maxTotalThreadsPerMeshThreadgroup = threads;
+                            if ((threads & 31) == 0) d4.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = YES;
+                            apply_mesh_req_tpg(d4, mx, my, mz);
+                        }
+                        pipeline = mtl4_build_render_pipeline(ARCHIVE_KIND_MESH, "mesh-mtl4", d4, &error);
+                        if (pipeline && prebuild_mode()) {
+                            a->build_us = (now_ns() - t) / 1000;
+                            a->handle = 0;
+                            a->ok = 1;
+                            return 0;
+                        }
+                        if (!pipeline && is_transient_compiler_error(error)) {
+                            a->build_us = (now_ns() - t) / 1000;
+                            SAY(a->err, "pipeline: %s", error.localizedDescription.UTF8String ?: "?");
+                            return 0;
+                        }
+                        if (!pipeline) error = nil;
+                    }
+                }
+#endif
+                if (!pipeline) {
+                    MTLMeshRenderPipelineDescriptor *d = [MTLMeshRenderPipelineDescriptor new];
+                    d.meshFunction = first;
+                    d.fragmentFunction = fragment;
+                    targets(d.colorAttachments);
+                    d.depthAttachmentPixelFormat = (MTLPixelFormat)a->depth;
+                    d.stencilAttachmentPixelFormat = (MTLPixelFormat)a->stencil;
+                    d.rasterSampleCount = a->samples ? a->samples : 1;
+                    d.alphaToCoverageEnabled = a->alpha_to_coverage != 0;
+                    if (threads) {
+                        d.maxTotalThreadsPerMeshThreadgroup = threads;
+                        if ((threads & 31) == 0) d.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = YES;
+                        apply_mesh_req_tpg(d, mx, my, mz);
+                    }
+                    if (!mtl4_compiler_active && use_binary_archive_kind(ARCHIVE_KIND_MESH)) {
+                        d.binaryArchives = read_archives_by_kind[ARCHIVE_KIND_MESH];
+                        pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
+                    }
+                    if (pipeline) {
+                        atomic_fetch_add(&archive_hits, 1);
+                    } else {
+                        if (!mtl4_compiler_active && use_binary_archive_kind(ARCHIVE_KIND_MESH)) atomic_fetch_add(&archive_misses, 1);
                         d.binaryArchives = nil;
-                        pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
-                        RETRY_COMPILE("mesh", pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error]);
-                        if (pipeline) {
-                            pthread_rwlock_wrlock(&archive_lock);
-                            BOOL added = ([archive_batch addMeshRenderPipelineFunctionsWithDescriptor:d error:nil]);
-                            if (added) mark_archive_dirty();
-                            pthread_rwlock_unlock(&archive_lock);
-                            if (added) atomic_fetch_add(&archive_added, 1);
-                            else atomic_fetch_add(&archive_failed, 1);
+                        int has_color = 0;
+                        for (int ci = 0; ci < 8; ci++) if (a->colors[ci] && ((a->blend[ci] >> 27) & 15)) has_color = 1;
+                        if (!mtl4_compiler_active && prebuild_mode() && archive_write_enabled() && fragment && has_color) {
+                            if (!prebuild_archive_add(ARCHIVE_KIND_MESH, "mesh",
+                                ^BOOL(id<MTLBinaryArchive> wa, NSError **e) {
+                                    return [wa addMeshRenderPipelineFunctionsWithDescriptor:d error:e];
+                                }, &error)) {
+                                SAY(a->err, "pipeline: %s", error.localizedDescription.UTF8String ?: "?");
+                                return 0;
+                            }
+                            a->build_us = (now_ns() - t) / 1000;
+                            a->handle = 0;
+                            a->ok = 1;
+                            return 0;
+                        }
+                        pipeline = compile_with_retry("mesh", &error, ^id(NSError **e) {
+                            return [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:e];
+                        });
+                        if (pipeline && fragment && has_color && !mtl4_compiler_active) {
+                            atomic_fetch_add(&archive_added, 1);
+                            enqueue_archive_add(ARCHIVE_KIND_MESH, ^(id<MTLBinaryArchive> wa, NSString *wp) {
+                                NSError *e = nil;
+                                if (![wa addMeshRenderPipelineFunctionsWithDescriptor:d error:&e])
+                                    archive_warn(&archive_add_failures, "mesh pipeline registration", wp, e.localizedDescription.UTF8String);
+                            });
                         }
                     }
-                } else {
-                    pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
-                    RETRY_COMPILE("mesh", pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error]);
                 }
             } else if (a->kind == 3) {
                 long payload = number(json, "max_payload_size_in_bytes", 0);
@@ -4519,37 +4607,79 @@ static NTSTATUS make_graphics(void *p)
                     SAY(a->err, "geometry emulation sizes: vertex output %ld, payload %ld, primitives %ld", vertex_output, payload, prims);
                     return 0;
                 }
-                MTLMeshRenderPipelineDescriptor *d = [MTLMeshRenderPipelineDescriptor new];
-                d.objectFunction = first;
-                d.meshFunction = geometry;
-                d.fragmentFunction = fragment;
-                targets(d.colorAttachments);
-                d.depthAttachmentPixelFormat = (MTLPixelFormat)a->depth;
-                d.stencilAttachmentPixelFormat = (MTLPixelFormat)a->stencil;
-                d.rasterSampleCount = a->samples ? a->samples : 1;
-                d.alphaToCoverageEnabled = a->alpha_to_coverage != 0;
-                if (use_binary_archive()) {
-                                        pthread_rwlock_rdlock(&archive_lock);
-                    d.binaryArchives = archive_lookup;
-                    pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
-                    if (pipeline) atomic_fetch_add(&archive_hits, 1);
-                    pthread_rwlock_unlock(&archive_lock);
-                    if (!pipeline) {
+#if WINMAC_HAVE_MTL4
+                if (mtl4_compiler_active && mtl4_compilers[ARCHIVE_KIND_GEOM][0]) {
+                    if (@available(macOS 26.0, *)) {
+                        MTL4MeshRenderPipelineDescriptor *d4 = [MTL4MeshRenderPipelineDescriptor new];
+                        d4.objectFunctionDescriptor = mtl4_fn_desc(&first_fn);
+                        d4.meshFunctionDescriptor = mtl4_fn_desc(&geom_fn);
+                        d4.fragmentFunctionDescriptor = fragment ? mtl4_fn_desc(&frag_fn) : nil;
+                        mtl4_fill_color_attachments(d4.colorAttachments, a);
+                        d4.rasterSampleCount = a->samples ? a->samples : 1;
+                        d4.alphaToCoverageState = a->alpha_to_coverage ? MTL4AlphaToCoverageStateEnabled : MTL4AlphaToCoverageStateDisabled;
+                        d4.rasterizationEnabled = YES;
+                        pipeline = mtl4_build_render_pipeline(ARCHIVE_KIND_GEOM, "geom-mtl4", d4, &error);
+                        if (pipeline && prebuild_mode()) {
+                            a->build_us = (now_ns() - t) / 1000;
+                            a->handle = 0;
+                            a->ok = 1;
+                            return 0;
+                        }
+                        if (!pipeline && is_transient_compiler_error(error)) {
+                            a->build_us = (now_ns() - t) / 1000;
+                            SAY(a->err, "pipeline: %s", error.localizedDescription.UTF8String ?: "?");
+                            return 0;
+                        }
+                        if (!pipeline) error = nil;
+                    }
+                }
+#endif
+                if (!pipeline) {
+                    MTLMeshRenderPipelineDescriptor *d = [MTLMeshRenderPipelineDescriptor new];
+                    d.objectFunction = first;
+                    d.meshFunction = geometry;
+                    d.fragmentFunction = fragment;
+                    targets(d.colorAttachments);
+                    d.depthAttachmentPixelFormat = (MTLPixelFormat)a->depth;
+                    d.stencilAttachmentPixelFormat = (MTLPixelFormat)a->stencil;
+                    d.rasterSampleCount = a->samples ? a->samples : 1;
+                    d.alphaToCoverageEnabled = a->alpha_to_coverage != 0;
+                    if (!mtl4_compiler_active && use_binary_archive_kind(ARCHIVE_KIND_GEOM)) {
+                        d.binaryArchives = read_archives_by_kind[ARCHIVE_KIND_GEOM];
+                        pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
+                    }
+                    if (pipeline) {
+                        atomic_fetch_add(&archive_hits, 1);
+                    } else {
+                        if (!mtl4_compiler_active && use_binary_archive_kind(ARCHIVE_KIND_GEOM)) atomic_fetch_add(&archive_misses, 1);
                         d.binaryArchives = nil;
-                        pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
-                        RETRY_COMPILE("mesh", pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error]);
-                        if (pipeline) {
-                            pthread_rwlock_wrlock(&archive_lock);
-                            BOOL added = ([archive_batch addMeshRenderPipelineFunctionsWithDescriptor:d error:nil]);
-                            if (added) mark_archive_dirty();
-                            pthread_rwlock_unlock(&archive_lock);
-                            if (added) atomic_fetch_add(&archive_added, 1);
-                            else atomic_fetch_add(&archive_failed, 1);
+                        int has_color = 0;
+                        for (int ci = 0; ci < 8; ci++) if (a->colors[ci] && ((a->blend[ci] >> 27) & 15)) has_color = 1;
+                        if (!mtl4_compiler_active && prebuild_mode() && archive_write_enabled() && fragment && has_color) {
+                            if (!prebuild_archive_add(ARCHIVE_KIND_GEOM, "geom",
+                                ^BOOL(id<MTLBinaryArchive> wa, NSError **e) {
+                                    return [wa addMeshRenderPipelineFunctionsWithDescriptor:d error:e];
+                                }, &error)) {
+                                SAY(a->err, "pipeline: %s", error.localizedDescription.UTF8String ?: "?");
+                                return 0;
+                            }
+                            a->build_us = (now_ns() - t) / 1000;
+                            a->handle = 0;
+                            a->ok = 1;
+                            return 0;
+                        }
+                        pipeline = compile_with_retry("geom", &error, ^id(NSError **e) {
+                            return [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:e];
+                        });
+                        if (pipeline && fragment && has_color && !mtl4_compiler_active) {
+                            atomic_fetch_add(&archive_added, 1);
+                            enqueue_archive_add(ARCHIVE_KIND_GEOM, ^(id<MTLBinaryArchive> wa, NSString *wp) {
+                                NSError *e = nil;
+                                if (![wa addMeshRenderPipelineFunctionsWithDescriptor:d error:&e])
+                                    archive_warn(&archive_add_failures, "geom pipeline registration", wp, e.localizedDescription.UTF8String);
+                            });
                         }
                     }
-                } else {
-                    pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
-                    RETRY_COMPILE("mesh", pipeline = [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error]);
                 }
                 // Whole triangles: as many as the payload holds and an
                 // object thread group runs.
@@ -4570,6 +4700,11 @@ static NTSTATUS make_graphics(void *p)
             a->build_us = (now_ns() - t) / 1000;
             if (!pipeline) {
                 SAY(a->err, "pipeline: %s", error.localizedDescription.UTF8String ?: "?");
+                return 0;
+            }
+            if (prebuild_mode()) {
+                a->handle = 0;
+                a->ok = 1;
                 return 0;
             }
             // Attach the hint to the PSO itself. Reused handle addresses and
@@ -4849,6 +4984,7 @@ static id<MTLBuffer> sync_depth_scratch_buf(u64 bytes, NSMutableArray * __strong
     if (want < (1ull << 20)) want = 1ull << 20;
     id<MTLBuffer> next = [device newBufferWithLength:want options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
     if (!next) return nil;
+    make_resident(next);
     if (buf) {
         if (!*keep) *keep = [NSMutableArray new];
         [*keep addObject:buf];
@@ -4869,6 +5005,7 @@ static id<MTLBuffer> rect_expand_scratch_buf(u64 bytes, NSMutableArray * __stron
     if (want < (1ull << 20)) want = 1ull << 20;
     id<MTLBuffer> next = [device newBufferWithLength:want options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
     if (!next) return nil;
+    make_resident(next);
     if (buf) {
         if (!*keep) *keep = [NSMutableArray new];
         [*keep addObject:buf];
@@ -5499,8 +5636,8 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
     dispatch_once(&once, ^{
         ambient_cells = [device newBufferWithLength:(2 * 2304 + 2 + 2 * 144) * 16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
         ambient_points = [device newBufferWithLength:160 * 90 * 48 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
-        if (ambient_cells) memset(ambient_cells.contents, 0, ambient_cells.length);
-        if (ambient_points) memset(ambient_points.contents, 0, ambient_points.length);
+        if (ambient_cells) { memset(ambient_cells.contents, 0, ambient_cells.length); make_resident(ambient_cells); }
+        if (ambient_points) { memset(ambient_points.contents, 0, ambient_points.length); make_resident(ambient_points); }
         NSError *e = nil;
         // Safe math: the kernels' NaN checks (sane, clamp) must survive, or one NaN
         // from the title's images stays in the running mean and lights nothing.
@@ -5559,8 +5696,10 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
                     cached_raise_threads = supported ? MTLSizeMake(16, 48, 1) : MTLSizeMake(8, 8, 1);
                 }
                 if (cached_gather && cached_raise &&
-                    (cached_raise_threads.width || !ambient_large_groups || cached_raise.maxTotalThreadsPerThreadgroup >= 1024))
+                    (cached_raise_threads.width || !ambient_large_groups || cached_raise.maxTotalThreadsPerThreadgroup >= 1024)) {
                     ambient_depth = [device newBufferWithLength:160 * 90 * sizeof(float) options:MTLResourceStorageModePrivate];
+                    if (ambient_depth) make_resident(ambient_depth);
+                }
             }
             if (!ambient_depth)
                 fprintf(stderr, "winmac_metal: ambient depth cache unavailable, using original pipelines\n");
@@ -5838,6 +5977,7 @@ static id<MTLComputePipelineState> rt_view_pipeline(void)
         made = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
         if (!made) fprintf(stderr, "winmac_metal: the structure view's pipeline failed: %s\n", e.localizedDescription.UTF8String ?: "?");
         rt_view_counts = [device newBufferWithLength:16 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        if (rt_view_counts) make_resident(rt_view_counts);
     });
     return made;
 }
@@ -5856,6 +5996,7 @@ static id<MTLTexture> rt_view_texture(NSUInteger w, NSUInteger h, NSMutableArray
     d.storageMode = MTLStorageModePrivate;
     d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
     rt_view_tex = [device newTextureWithDescriptor:d];
+    if (rt_view_tex) make_resident(rt_view_tex);
     return rt_view_tex;
 }
 
@@ -6149,6 +6290,7 @@ static id<MTLComputePipelineState> rt_positions_pipeline(void)
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
 struct submit_args { u64 stream, words, ok, serial, bad; };
+struct wait_args { u64 serial, timeout_ms, done; };
 static id<MTLCounterSet> gt_set;
 // WINMAC_METAL_GPU_TIMES=1: GPU timestamps at the start and end of every
 // compute and render encoder, summed per kind and printed every 5 s with the
@@ -6159,12 +6301,22 @@ static id<MTLCounterSet> gt_set;
 struct gt_rec { uint32_t kind, calls, w, h, gx, gy, gz, tx, ty, tz; u64 pipe; uint32_t pipes; u64 last_pipe;
                 // What was encoded untimed since the encoder ahead: buffer copies, fills, texture copies (uploads, downloads), and the buffers' bytes.
                 uint32_t pre_copies, pre_fills, pre_tex; u64 pre_bytes; };
+static int gt_env_level(void)
+{
+    static int lvl = -1;
+    if (lvl < 0) {
+        const char *e = getenv("WINMAC_METAL_GPU_TIMES");
+        lvl = (e && e[0]) ? atoi(e) : 0;
+        if (lvl < 0) lvl = 0;
+    }
+    return lvl;
+}
 static int gt_enabled(void)
 {
     static int on = -1;
     if (on < 0) {
         on = 0;
-        if (getenv("WINMAC_METAL_GPU_TIMES") && [device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+        if (gt_env_level() > 0 && [device supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
             for (id<MTLCounterSet> cs in device.counterSets)
                 if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) { gt_set = cs; on = 1; }
         }
@@ -6182,17 +6334,32 @@ static struct {
     // Compute encoders summed by their first pipeline: encoders, dispatches, those with more than one pipeline, ms.
     struct { u64 pipe, enc, calls, mixed; double ms; uint32_t gx, gy, gz, tx, ty, tz; } pp[2048];
 } gt;
-static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n)
+static void gt_account_timestamps(const uint64_t *t, const struct gt_rec *rec, int n, int raw_ticks)
 {
-    NSData *data = [sb resolveCounterRange:NSMakeRange(0, 2 * (NSUInteger)n)];
-    if (!data || data.length < 16 * (NSUInteger)n) return;
-    const uint64_t *t = data.bytes;
+    if (!t || n <= 0) return;
     MTLTimestamp cpu = 0, gpu = 0;
-    [device sampleTimestamps:&cpu gpuTimestamp:&gpu];
+    if (!raw_ticks) [device sampleTimestamps:&cpu gpuTimestamp:&gpu];
     os_unfair_lock_lock(&gt_lock);
-    if (!gt.clock_set) { gt.clock_set = 1; gt.cpu0 = cpu; gt.gpu0 = gpu; }
-    else if (cpu > gt.cpu0 + 200000000ull && gpu > gt.gpu0) gt.ns_per_tick = (double)(cpu - gt.cpu0) / (double)(gpu - gt.gpu0);
-    if (gt.ns_per_tick > 0) {
+    double ns_per_tick = 0;
+    if (raw_ticks) {
+        static double gt_mtl4_ns_per_tick = 0;
+        if (gt_mtl4_ns_per_tick <= 0) {
+            if (@available(macOS 26.0, *)) {
+                if ([device respondsToSelector:@selector(queryTimestampFrequency)]) {
+                    uint64_t freq = [device queryTimestampFrequency];
+                    if (freq > 0) gt_mtl4_ns_per_tick = 1e9 / (double)freq;
+                }
+            }
+        }
+        ns_per_tick = gt_mtl4_ns_per_tick > 0 ? gt_mtl4_ns_per_tick : gt.ns_per_tick;
+    } else {
+        if (!gt.clock_set) { gt.clock_set = 1; gt.cpu0 = cpu; gt.gpu0 = gpu; }
+        else if (cpu > gt.cpu0 + 200000000ull && gpu > gt.gpu0) {
+            gt.ns_per_tick = (double)(cpu - gt.cpu0) / (double)(gpu - gt.gpu0);
+        }
+        ns_per_tick = gt.ns_per_tick;
+    }
+    if (ns_per_tick > 0) {
         // WINMAC_METAL_GPU_TIMES=4: every encoder of a submission with its start and length on the GPU's clock, in
         // the order encoded, and what was encoded untimed ahead of it, for four submissions of 60 encoders or more
         // (the 300th, 600th, 900th and 1,200th). For seeing whose time an interval is: the encoders run one after
@@ -6207,14 +6374,14 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
                   for (int j = 0; j < n; j++) { uint64_t a = t[2 * j], b = t[2 * j + 1]; if (!a || a == ~0ull || b == ~0ull || b < a) continue;
                       sum += (double)(b - a); if (a < base) base = a; if ((double)b > hi) hi = (double)b; }
                   fprintf(stderr, "winmac_metal: timeline %u: %d encoders in the submission, their times add up to %.2f ms, first start to last end %.2f ms\n",
-                          k, n, sum * gt.ns_per_tick / 1e6, (hi - (double)base) * gt.ns_per_tick / 1e6);
+                          k, n, sum * ns_per_tick / 1e6, (hi - (double)base) * ns_per_tick / 1e6);
                   for (int j = 0; j < n; j++) {
                       uint64_t a = t[2 * j], b = t[2 * j + 1];
                       if (rec[j].pre_copies || rec[j].pre_fills || rec[j].pre_tex)
                           fprintf(stderr, "winmac_metal:     untimed ahead of %d: %u buffer copies, %u fills (%.2f MiB together), %u texture copies\n",
                                   j, rec[j].pre_copies, rec[j].pre_fills, (double)rec[j].pre_bytes / 1048576.0, rec[j].pre_tex);
                       if (!a || a == ~0ull || b == ~0ull) { fprintf(stderr, "winmac_metal:   %d: no sample\n", j); continue; }
-                      double at = ((double)a - (double)base) * gt.ns_per_tick / 1e3, len = ((double)b - (double)a) * gt.ns_per_tick / 1e3;
+                      double at = ((double)a - (double)base) * ns_per_tick / 1e3, len = ((double)b - (double)a) * ns_per_tick / 1e3;
                       if (rec[j].kind == 0) fprintf(stderr, "winmac_metal:   %d: compute start %.0f us, %.0f us long, %u dispatches, first %ux%ux%u of %ux%ux%u, pipeline %#llx\n",
                                                     j, at, len, rec[j].calls, rec[j].gx, rec[j].gy, rec[j].gz, rec[j].tx, rec[j].ty, rec[j].tz, rec[j].pipe);
                       else fprintf(stderr, "winmac_metal:   %d: render %ux%u start %.0f us, %.0f us long, %u draws\n", j, rec[j].w, rec[j].h, at, len, rec[j].calls);
@@ -6224,7 +6391,7 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
         for (int i = 0; i < n; i++) {
             uint64_t a = t[2 * i], b = t[2 * i + 1];
             if (a == ~0ull || b == ~0ull || b < a) continue;
-            double ms = (double)(b - a) * gt.ns_per_tick / 1e6;
+            double ms = (double)(b - a) * ns_per_tick / 1e6;
             int k = rec[i].kind;
             gt.ms[k] += ms; gt.enc[k]++; gt.calls[k] += rec[i].calls;
             if (k == 1) {
@@ -6293,6 +6460,12 @@ static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, 
     }
     os_unfair_lock_unlock(&gt_lock);
 }
+static void gt_account(id<MTLCounterSampleBuffer> sb, const struct gt_rec *rec, int n)
+{
+    NSData *data = [sb resolveCounterRange:NSMakeRange(0, 2 * (NSUInteger)n)];
+    if (!data || data.length < 16 * (NSUInteger)n) return;
+    gt_account_timestamps((const uint64_t *)data.bytes, rec, n, 0);
+}
 
 static int bindings_enabled(void)
 {
@@ -6334,9 +6507,14 @@ static inline void bind_compute_args(id<MTLComputeCommandEncoder> encoder, const
     }
 }
 
+#include "mtl4-cmd-state.h"
+#include "mtl4-fx.h"
+#include "mtl4-cmd-submit.h"
+
 static NTSTATUS submit(void *p)
 {
     struct submit_args *a = p;
+    if (mtl4_cmd_active()) return submit_mtl4(a);
     @autoreleasepool {
         const u64 *w = (const u64 *)(uintptr_t)a->stream;
         // Encoded and committed under the submit lock, in one piece: fence
@@ -8544,10 +8722,10 @@ static NTSTATUS submit(void *p)
 
 // 8: waits until the GPU has finished serial `serial` or `timeout_ms` passed;
 // `done` is the last serial finished.
-struct wait_args { u64 serial, timeout_ms, done; };
 static NTSTATUS wait_serial(void *p)
 {
     struct wait_args *a = p;
+    if (mtl4_cmd_active()) return wait_mtl4(a);
     @autoreleasepool {
         u64 t0 = now_ns();
         [event waitUntilSignaledValue:a->serial timeoutMS:a->timeout_ms];
@@ -9381,17 +9559,40 @@ static NTSTATUS poll_mouse(void *p)
     return 0;
 }
 
-// Entry 24, called only after the offline pipeline workers have joined.
+// Entry 24, called after offline pipeline workers have joined.
 static NTSTATUS flush_archive(void *p)
 {
     @autoreleasepool {
         u64 *out = p;
-        if (!archive_save_queue) return 0;
-        dispatch_sync(archive_save_queue, ^{ save_archive_now(); });
-        out[0] = atomic_load(&archive_hits);
-        out[1] = atomic_load(&archive_added);
-        out[2] = atomic_load(&archive_failed);
-        out[3] = (out[0] || out[1]) && atomic_load(&archive_saved) == out[1];
+        flush_all_archives();
+        u64 hits = atomic_load(&archive_hits);
+        u64 added = atomic_load(&archive_added);
+        u64 failed = atomic_load(&archive_add_failures) + atomic_load(&archive_save_failures) + atomic_load(&archive_rename_failures);
+        u64 shards = atomic_load(&archive_shards_written);
+        out[0] = hits;
+        out[1] = added;
+        out[2] = failed;
+        out[3] = (hits > 0 || shards > 0 || (added > 0 && failed == 0)) ? 1 : 0;
+    }
+    return 0;
+}
+
+// Entry 25: binary archive and compiler summary (optional flush).
+struct archive_stats_args { u64 flush, enabled, hits, misses, shards_loaded, shards_written, add_failures, save_failures, rename_failures, compiler_mtl4; };
+static NTSTATUS archive_stats(void *p)
+{
+    @autoreleasepool {
+        struct archive_stats_args *a = p;
+        if (a->flush) flush_all_archives();
+        a->enabled = archive_write_enabled();
+        a->hits = atomic_load(&archive_hits);
+        a->misses = atomic_load(&archive_misses);
+        a->shards_loaded = atomic_load(&archive_shards_loaded);
+        a->shards_written = atomic_load(&archive_shards_written);
+        a->add_failures = atomic_load(&archive_add_failures);
+        a->save_failures = atomic_load(&archive_save_failures);
+        a->rename_failures = atomic_load(&archive_rename_failures);
+        a->compiler_mtl4 = mtl4_compiler_active ? 1 : 0;
     }
     return 0;
 }
@@ -9423,9 +9624,25 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     poll_mouse,
     flush_archive,
     wm_dualsense_call,
+    archive_stats,
 };
 OBJC
+/usr/bin/clang -include "$out/winmac-family.h" -arch x86_64 "$@" -O2 -g -fobjc-arc -fvisibility=hidden \
+    -iquote "$(dirname "$0")/../metal/frame-replay" \
+    -iquote "$(dirname "$0")/../metal/bridge" \
+    -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.so -o "$so" \
+    -I"$bridge" "$controller" $usb_flags -framework CoreAudio -framework GameController -framework CoreHaptics \
+    -I"$(dirname "$0")/../.." -x objective-c "$bridge_src" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit
 codesign -s - -f "$so" 2>/dev/null
+
+/usr/bin/clang -include "$out/winmac-family.h" -arch arm64 -mmacosx-version-min=15.0 -O2 -g -fobjc-arc -fvisibility=hidden \
+    -iquote "$(dirname "$0")/../metal/frame-replay" \
+    -iquote "$(dirname "$0")/../metal/bridge" \
+    -Wall -Wno-unused-function -dynamiclib -install_name @rpath/winmac_metal.dylib -o "$dylib" \
+    -I"$bridge" "$controller" $usb_flags -framework CoreAudio -framework GameController -framework CoreHaptics \
+    -I"$(dirname "$0")/../.." -x objective-c "$bridge_src" -framework Metal -framework MetalFX -framework QuartzCore -framework Foundation -framework AppKit
+codesign -s - -f "$dylib" 2>/dev/null
+rm -f "$bridge_src"
 
 "$cc" -O2 -shared -o "$dll" -x c - <<'C'
 /* The PE side of the Metal bridge: nothing but a module for Wine to bind
@@ -9445,3 +9662,4 @@ pe=$(od -An -t u4 -j 60 -N 4 "$dll" | tr -d ' ')
 [ "$pe" -ge 96 ] || { echo "$dll: PE header at $pe, inside the builtin mark" >&2; exit 1; }
 { printf 'Wine builtin DLL'; head -c 16 /dev/zero; } | dd of="$dll" bs=1 seek=64 conv=notrunc 2>/dev/null
 nm -gU "$so" | grep -q ___wine_unix_call_funcs || { echo "$so: no __wine_unix_call_funcs" >&2; exit 1; }
+nm -gU "$dylib" | grep -q ___wine_unix_call_funcs || { echo "$dylib: no __wine_unix_call_funcs" >&2; exit 1; }
