@@ -88,6 +88,7 @@ pub const SECTIONS: &[&str] = &[
     "subrender",
     "time_step",
     "upscaler",
+    "virtual_ui",
 ];
 /// The fewest bytes of a function's entry: a detour writes a five-byte jump.
 const ENTRY_MIN: usize = 5;

@@ -45,6 +45,7 @@ pub mod resolution;
 pub mod stream_budget;
 pub mod time_step;
 pub mod upscaler;
+pub mod virtual_ui;
 pub mod wide;
 #[cfg(windows)]
 mod patch;
