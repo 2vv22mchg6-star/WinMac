@@ -6154,6 +6154,11 @@ static NTSTATUS submit(void *p)
             } \
             ENC_NOTED(accel, 'A') \
             [accel waitForFence:fence]; }
+        // WINMAC_METAL_GPU_TIMES at 2 or more: bottom builds, bottom refits and top builds are timed apart
+        // (pipeline numbers GT_ACCEL, +1 and +2), each kind in an encoder of its own.
+#define GT_ACCEL_KIND(tag) if (accel && gt_cur && gt_env_level() >= 2 && gt_cur->pipe != (tag)) { END_ACCEL } \
+            ACCEL \
+            if (gt_cur && gt_env_level() >= 2) { gt_cur->pipe = (tag); gt_cur->last_pipe = (tag); }
         // A build's scratch: `need` bytes of `rt_scratch` at `rt_at`; the encoder ends first where the buffer is used up.
 #define RT_SCRATCH(need) u64 rt_need = ((need) + 255) & ~255ull, rt_at = 0; \
             if (rt_scratch && rt_scratch_used + rt_need > rt_scratch.length) { END_ACCEL rt_scratch_used = 0; } \
@@ -7909,7 +7914,7 @@ static NTSTATUS submit(void *p)
             case K_BUILD_BOTTOM: {
                 if (len < 6 || len != 6 + o[3] * RT_GEOMETRY_WORDS || !o[0] || !o[3] || !rt_scratch) { ok = 0; break; }
                 RT_SCRATCH(o[2])
-                ACCEL
+                GT_ACCEL_KIND((o[1] & 0x100) ? GT_ACCEL + 1 : GT_ACCEL)
                 if (gt_cur) gt_cur->calls++;
                 if (enc_note) {
                     [enc_note appendFormat:@" [bottom at %llu: %lu bytes, scratch %llu at %llu of %lu, %llu geometries:", at, (unsigned long)((id<MTLAccelerationStructure>)OBJ(o[0])).size, o[2], rt_at, (unsigned long)rt_scratch.length, o[3]];
@@ -7933,7 +7938,7 @@ static NTSTATUS submit(void *p)
             case K_BUILD_TOP: {
                 if (len != 9 || !o[0] || !o[3] || !o[5] || !rt_scratch) { ok = 0; break; }
                 RT_SCRATCH(o[2])
-                ACCEL
+                GT_ACCEL_KIND(GT_ACCEL + 2)
                 if (gt_cur) gt_cur->calls++;
                 if (enc_note) [enc_note appendFormat:@" [top at %llu: %lu bytes, scratch %llu at %llu of %lu, at most %llu instances, records from %llu of %lu]", at, (unsigned long)((id<MTLAccelerationStructure>)OBJ(o[0])).size, o[2], rt_at, (unsigned long)rt_scratch.length, o[7], o[4], (unsigned long)((id<MTLBuffer>)OBJ(o[3])).length];
                 [accel buildAccelerationStructure:OBJ(o[0]) descriptor:rt_top(o[3], o[4], o[5], o[6], o[7], o[1]) scratchBuffer:rt_scratch scratchBufferOffset:rt_at];
