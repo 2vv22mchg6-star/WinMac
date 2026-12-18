@@ -129,6 +129,32 @@ private struct Prerequisites: Sendable {
                 if hit:
                     print(f"{os.path.basename(path)} ({hit})")
                     sys.exit(0)
+            try:
+                if subprocess.run(["xcodebuild", "-version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                    xprefs = plistlib.loads(subprocess.check_output(["defaults", "export", "com.apple.dt.Xcode", "-"], stderr=subprocess.DEVNULL))
+                    paid = []
+                    for acct in xprefs.get("IDEProvisioningTeamByIdentifier", {}).values():
+                        for t in acct:
+                            tid = t.get("teamID")
+                            if not t.get("isFreeProvisioningTeam") and tid and tid not in paid:
+                                paid.append(tid)
+                    if paid:
+                        valid = {s for s, _ in ids}
+                        certs = subprocess.run(["security", "find-certificate", "-a", "-Z", "-c", "Apple Development", "-p"], capture_output=True, text=True).stdout
+                        cert_teams = set()
+                        for sha1, pem in re.findall(r"SHA-1 hash:\\s*([0-9A-Fa-f]{40})\\n(-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----)", certs, re.S):
+                            if sha1.upper() not in valid:
+                                continue
+                            subj = subprocess.run(["openssl", "x509", "-noout", "-subject", "-nameopt", "RFC2253"], input=pem, capture_output=True, text=True).stdout
+                            m = re.search(r"(?:^|[,=\\s])OU=([A-Z0-9]{10})\\b", subj)
+                            if m:
+                                cert_teams.add(m.group(1))
+                        for t in paid:
+                            if t in cert_teams:
+                                print(f"Xcode auto-provisioning (team {t})")
+                                sys.exit(0)
+            except Exception:
+                pass
             """
             if let match = output("/usr/bin/python3", ["-c", py, udid ?? ""])?.trimmingCharacters(in: .whitespacesAndNewlines),
                !match.isEmpty {
@@ -261,7 +287,7 @@ struct SetupGuide: View {
                         row("Signed ARM64 wine.app loader or Apple Developer profile", false)
                         Text("Option 1 (no Apple Developer account): choose a notarized wine.app or wine-arm64-loader.zip.")
                             .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        Text("Option 2 (self-sign): create a macOS provisioning profile with Cross-Architecture Support for this Mac, save it in ~/Downloads or select it below, then click Check again. First-time self-signing shows a macOS Keychain prompt (click Always Allow).")
+                        Text("Option 2 (self-sign): sign in to Xcode → Settings → Accounts with a paid Apple Developer team and create an Apple Development certificate (WinMac auto-provisions via xcodebuild), or choose a .provisionprofile below.")
                             .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         if let udid = info.udid { command(udid) }
                     }

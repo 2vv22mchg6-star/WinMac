@@ -40,6 +40,8 @@ Whenever an Apple sign-in step is missing, the script stops with exact numbered 
      WINE_SIGNED_LOADER="/path/to/wine.app" tools/macos/setup-arm64.sh
      ```
      `build-wine-arm64.sh` still compiles all of Wine 12 + WinMac's 8 patches + FEX from source, validates the loader's signature and entitlements, and swaps it into `target/wine-arm64/lib/wine/aarch64-unix/wine.app` with `ditto` (preserving its signature). Because a notarized loader with `disable-library-validation` loads locally built `ntdll.so`, `winmac_metal.so`, `libarm64ecfex.so`, `/usr/local/lib/libmetalirconverter.dylib`, and `libcrossarchitecture.so`, it never needs re-notarization when WinMac updates its patches.
+   - **Automatic — Xcode signed in to a paid Apple Developer team (no website steps):**
+     When no profile is found, `setup-arm64.sh` runs `tools/macos/provision-arm64-loader.sh`. It picks a paid team that is signed in to **Xcode → Settings → Accounts** and has an Apple Development certificate in the Keychain, and has `xcodebuild -allowProvisioningUpdates -allowProvisioningDeviceRegistration` register this Mac, the App ID `com.winmac.wine.<team id>` with Cross-Architecture Support and a development profile, saved to `~/.config/winmac-macos/`. The team ID makes the App ID unique to each team, and the same on every run, so running setup again reuses it. `WINE_TEAM_ID` picks a team when several qualify, `WINE_BUNDLE_ID` sets an App ID of your own, and `WINMAC_AUTO_PROVISION=0` turns this off. Free (Personal) teams cannot get the entitlement.
    - **Option B — Self-sign with your own Apple Developer account:**
      - **Certificate (once):** Open **Xcode → Settings → Accounts**, sign in with your Apple Developer account, click **Manage Certificates… → `+` → Apple Development**.
      - **Provisioning Profile (once):**
@@ -132,6 +134,7 @@ When staging GPTK 4.0 beta 4 manually (preserving Apple code signatures with `di
 | `WINMAC_LLVM_MINGW` | Override `llvm-mingw` root (default `target/llvm-mingw`) |
 | `WINMAC_MSC_LIB` | Override Metal Shader Converter dylib (defaults to `/usr/local/lib/libmetalirconverter.dylib` on ARM64) |
 | `WINE_SIGNED_LOADER` | Path to a pre-signed/notarized ARM64 `wine.app` (or `.zip` containing `wine.app`) used by `setup-arm64.sh` and `build-wine-arm64.sh` without requiring a local Apple Developer account |
+| `WINMAC_AUTO_PROVISION=0` | Disable automatic `xcodebuild -allowProvisioningUpdates` profile creation in `setup-arm64.sh` (`WINE_TEAM_ID` and `WINE_BUNDLE_ID` customize the paid team and App ID used by `provision-arm64-loader.sh`) |
 | `LMISXH_AKMOCL_EFLAGS=0` | Auto-set for ARM64 Wine (required by FEX-darwin on upstream Wine 12) |
 | `FEX_MULTIBLOCK=1`, `FEX_DISKCACHE=1`, `FEX_DISABLEL2CACHE=1`, `FEX_DISKCACHEMAXFILESIZE=4294967296` | Auto-set for ARM64 Wine; disabling FEX's L2 cache prevents 2,048-page cap thrashing on large executables |
 | `WINMAC_CACHE_DIR` | Override `%LOCALAPPDATA%\winmac\cache` (must be outside the repository; `winmac.sh` normalizes POSIX paths to `Z:\...`) to share the arch-independent DXIL shader cache (and, with a matching fat `WINMAC_MSC_LIB`, the `metal-cache-v2-*` pipeline archive) across Rosetta and ARM64 prefixes |

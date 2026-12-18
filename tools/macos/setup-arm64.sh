@@ -244,7 +244,8 @@ else
     # 6b. Jointly match a valid code-signing identity (Apple Development or Developer ID
     # Application) with a non-expired cross-architecture-support provisioning profile whose
     # DeveloperCertificates actually contain that identity's certificate SHA-1.
-    match_info="$(python3 - "$UDID" "${WINE_SIGNING_IDENTITY:-}" "${WINE_PROVISIONING_PROFILE:-}" <<'PY'
+    match_profile() {
+    python3 - "$UDID" "${WINE_SIGNING_IDENTITY:-}" "${WINE_PROVISIONING_PROFILE:-}" <<'PY'
 import datetime, glob, hashlib, os, plistlib, re, subprocess, sys
 
 udid, explicit_id, explicit_prof = (a.strip() for a in sys.argv[1:4])
@@ -329,7 +330,16 @@ elif wrong_udid:
 else:
     print("MISSING")
 PY
-)"
+    }
+    match_info="$(match_profile)"
+
+    # 6c. No usable profile: let Xcode make one with the paid team signed in to it
+    # (tools/macos/provision-arm64-loader.sh; App ID com.winmac.wine.<team id>), then
+    # look again. WINMAC_AUTO_PROVISION=0 skips this; a profile given explicitly is never replaced.
+    if [[ $match_info != OK$'\t'* && -z ${WINE_PROVISIONING_PROFILE:-} && ${WINMAC_AUTO_PROVISION:-1} != 0 ]] &&
+       "$ROOT/tools/macos/provision-arm64-loader.sh"; then
+      match_info="$(match_profile)"
+    fi
 
     case "$match_info" in
       OK$'\t'*)
@@ -368,6 +378,9 @@ PY
         print "    or re-run with:  WINE_SIGNED_LOADER=/path/to/wine.app tools/macos/setup-arm64.sh"
         print
         print -P "  %F{cyan}Option 2 (self-sign with your own Apple Developer account):%f"
+        print "    Easiest: sign in to Xcode -> Settings -> Accounts with a paid Apple Developer team, make an"
+        print "    Apple Development certificate there and run tools/macos/setup-arm64.sh again: setup has Xcode"
+        print "    register this Mac, the App ID and the profile by itself. Or by hand on the website:"
         print "    1. In Xcode -> Settings -> Accounts -> Manage Certificates, ensure an 'Apple Development' cert is installed"
         print "    2. Open https://developer.apple.com/account/resources/devices/list -> '+' -> register this Mac:"
         print "         Provisioning UDID: ${UDID:-<run: system_profiler SPHardwareDataType | grep 'Provisioning UDID'>}"
