@@ -31,6 +31,7 @@ mod subrender;
 mod tables;
 #[cfg(windows)]
 mod translate;
+mod handle_table;
 mod title_fixes;
 #[cfg(windows)]
 mod weather;
