@@ -434,11 +434,12 @@ static int fg_pass_capture_mtl4(
     [cap_retain addObject:snap_m];
     dispatch_semaphore_t csem = mtl4_pres_sem[cap_slot];
     MTL4CommitOptions *copts = [MTL4CommitOptions new];
+    uint32_t cap_qgen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed);
     [copts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
         (void)cap_retain;
         if (fb.error) {
             if (error_word) atomic_fetch_add(error_word, 1);
-            mtl4_note_fault("present_fg_pass_cap", frame_id, fb.error);
+            mtl4_note_fault_gen("present_fg_pass_cap", frame_id, cap_qgen, fb.error);
         }
         dispatch_semaphore_signal(csem);
     }];
