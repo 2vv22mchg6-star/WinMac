@@ -278,6 +278,12 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # other GPUs keep it off unless WINMAC_METALFX_FG_SPACING=1 is set.
   fg_family=$("$(dirname "$0")/../../target/metal/gpu-family" 2> /dev/null) || fg_family=0
   if [ "$fg_family" = 1010 ]; then d WINMAC_METALFX_FG_SPACING 1; else d WINMAC_METALFX_FG_SPACING 0; fi
+  # The translator's shorter 16-bit float roundings, the same bits as its default ones. Measured on a 24 GB M5 Pro
+  # (18 Dec 2026: hardware rays, FSR 4 Lite, 1920x1080, Balanced, frame generation off): GPU time 30.4 -> 27.6 ms a
+  # frame standing still and 43.9 -> 41.2 ms looking at a crowd, no GPU error. On by default on Apple family 10 only;
+  # other families are not measured and keep it off unless WINMAC_F16_LEAN=1 is set. The first launch with it
+  # translates every shader again. 0 turns it off.
+  if [ "$fg_family" = 1010 ]; then d WINMAC_F16_LEAN 1; fi
   d WINMAC_METALFX_FG_PROJECT 1
   d WINMAC_METALFX_FG_EDGE 1
   # A block of title memory is guarded and opened under the lock of its 4 MiB stripe instead of one guard lock held across
