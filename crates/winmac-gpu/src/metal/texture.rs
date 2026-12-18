@@ -599,6 +599,35 @@ fn evict_stale_pool() {
     }
 }
 
+/// Removes entries from `list` whose only remaining strong reference is the
+/// list itself (`Arc::strong_count == 1`), returning them so callers can drop
+/// them outside the list lock.
+fn prune_unreferenced<T>(list: &mut Vec<Arc<T>>) -> Vec<Arc<T>> {
+    let mut dropped = Vec::new();
+    let mut i = 0;
+    while i < list.len() {
+        if Arc::strong_count(&list[i]) == 1 {
+            dropped.push(list.swap_remove(i));
+        } else {
+            i += 1;
+        }
+    }
+    dropped
+}
+
+/// Drops usage-upgraded textures kept in [`REMADE`] once no heap slot or
+/// in-flight command buffer still holds a reference to them.
+fn evict_remade() {
+    let dropped = {
+        let mut remade = REMADE.lock().unwrap_or_else(|e| e.into_inner());
+        if remade.is_empty() {
+            return;
+        }
+        prune_unreferenced(&mut remade)
+    };
+    drop(dropped);
+}
+
 /// Evicts cold, unreferenced non-target `MetalTexture`s (`live_slots == 0`) from
 /// `TEXTURES`, releasing their backing slots in `tex_heaps` back to Metal.
 ///
@@ -610,6 +639,7 @@ pub(crate) fn evict_unused(frame: u64) {
     tidy_prepared(frame);
     evict_dead_targets(frame);
     evict_stale_pool();
+    evict_remade();
     super::poolheap::frame(frame);
     const UNUSED_HIGH: u64 = 256 << 20;
     const UNUSED_LOW: u64 = 64 << 20;
@@ -4605,5 +4635,21 @@ mod tests {
         assert_eq!(pool.len(), 2);
         assert!(drain_idle_front(&mut pool, 400, 2, 60, 2).is_empty());
         assert_eq!(pool.iter().map(|&(id, _)| id).collect::<Vec<_>>(), vec![5, 6]);
+    }
+
+    #[test]
+    fn prune_unreferenced_drops_only_unique_arcs() {
+        let kept = Arc::new(1u32);
+        let also_kept = Arc::clone(&kept);
+        let mut list = vec![Arc::new(0u32), kept, Arc::new(2u32)];
+        let dropped = prune_unreferenced(&mut list);
+        assert_eq!(list.len(), 1);
+        assert_eq!(*list[0], 1);
+        assert_eq!(dropped.len(), 2);
+        drop(also_kept);
+        let dropped_after = prune_unreferenced(&mut list);
+        assert!(list.is_empty());
+        assert_eq!(dropped_after.len(), 1);
+        assert_eq!(*dropped_after[0], 1);
     }
 }
