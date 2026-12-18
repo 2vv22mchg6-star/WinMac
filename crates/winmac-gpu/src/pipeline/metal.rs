@@ -73,6 +73,9 @@ pub(crate) struct MetalPipeline {
     variant_src: Option<VariantSource>,
     /// Pipelines made for target formats other than the ones the title's pipeline names ([`MetalPipeline::handle_for`]).
     variants: std::sync::Mutex<std::collections::HashMap<[u64; 8], Handle>>,
+    /// Emit a compute memory barrier immediately after dispatching this pipeline
+    /// (`WINMAC_METAL_BARRIER_AFTER_PIPES=<hash,...>`, default off).
+    pub(crate) barrier_after: bool,
 }
 
 /// The parts of a render pipeline that is made again for other target formats.
@@ -454,6 +457,7 @@ impl MetalPipeline {
                     if names_handles() {
                         tracing::info!(handle = format_args!("{:#x}", p.handle), ?shaders, threads = ?p.threads, "metal: compute pipeline made");
                     }
+                    let barrier_after = barrier_after_pipes().contains(&shaders[0].hash.to_ascii_lowercase());
                     Some(count_made(0, MetalPipeline {
                     compute: true,
                     mesh: false,
@@ -469,6 +473,7 @@ impl MetalPipeline {
                     static_samplers: compute_samplers,
                     variant_src: None,
                     variants: Default::default(),
+                    barrier_after,
                 }))
                 }
                 Err(_) if crate::metal::not_cached() => None,
@@ -588,8 +593,38 @@ impl MetalPipeline {
                 inputs: inputs.clone(),
             }),
             variants: Default::default(),
+            barrier_after: false,
         }))
     }
+}
+
+/// Parses a comma-separated list of compute shader hashes for
+/// `WINMAC_METAL_BARRIER_AFTER_PIPES` (case-insensitive, trimmed).
+fn parse_barrier_after_pipes(raw: &str) -> std::collections::HashSet<String> {
+    raw.split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Opt-in compute shader hashes (`WINMAC_METAL_BARRIER_AFTER_PIPES=<hash,...>`,
+/// default empty/off) after which Metal emits a targeted compute memory barrier.
+fn barrier_after_pipes() -> &'static std::collections::HashSet<String> {
+    static PIPES: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+    PIPES.get_or_init(|| {
+        let set = std::env::var("WINMAC_METAL_BARRIER_AFTER_PIPES")
+            .ok()
+            .map(|v| parse_barrier_after_pipes(&v))
+            .unwrap_or_default();
+        if !set.is_empty() {
+            tracing::info!(
+                count = set.len(),
+                "WINMAC_METAL_BARRIER_AFTER_PIPES: emitting targeted compute barrier after {} pipeline(s)",
+                set.len()
+            );
+        }
+        set
+    })
 }
 
 /// Whether pipelines are logged with the handle the bridge names them by: with
@@ -672,5 +707,15 @@ mod tests {
         assert_eq!((r.cull, r.winding, r.clip), (0, 1, 0));
         // D3D12's default blend: one, zero, add, every channel.
         assert_eq!(t.blend[0], blend_word(false, [1, 0, 0], [1, 0, 0], 15));
+    }
+
+    #[test]
+    fn parse_barrier_after_pipes_trims_and_lowercases() {
+        assert!(parse_barrier_after_pipes("").is_empty());
+        assert!(parse_barrier_after_pipes(" , , ").is_empty());
+        let set = parse_barrier_after_pipes(" D511F57AB09C0A90 , 214cae4f6e1ef745, ");
+        assert_eq!(set.len(), 2);
+        assert!(set.contains("d511f57ab09c0a90"));
+        assert!(set.contains("214cae4f6e1ef745"));
     }
 }
