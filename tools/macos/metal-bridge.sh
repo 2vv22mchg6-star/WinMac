@@ -4536,6 +4536,40 @@ static id<MTLComputePipelineState> spatial_upscale_pipeline(int dst_rgb9e5)
     return pipelines[dst_rgb9e5 ? 1 : 0];
 }
 
+// WINMAC_METALFX_TEMPORAL_CLAMP=1: clamp negative color values to zero before the temporal scaler.
+// On Apple Silicon with native f16 (WINMAC_METAL_F16_RNE=1), very dark pixels can acquire tiny
+// negative values from rounding; the temporal scaler's history blend amplifies these into green/
+// magenta fringes at object edges in night scenes. This pass removes them.
+static id<MTLComputePipelineState> mfx_temporal_clamp_pipeline(void)
+{
+    static id<MTLComputePipelineState> pso;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *source =
+            @"#include <metal_stdlib>\n"
+            @"using namespace metal;\n"
+            @"kernel void clamp(texture2d<float,access::read> color [[texture(0)]],\n"
+            @"                  texture2d<float,access::write> dst [[texture(1)]],\n"
+            @"                  uint2 p [[thread_position_in_grid]]) {\n"
+            @"    float4 c = color.read(p);\n"
+            @"    c.rgb = max(c.rgb, 0.0f);\n"
+            @"    dst.write(c, p);\n"
+            @"}";
+        NSError *error = nil;
+        id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&error];
+        if (lib) {
+            id<MTLFunction> f = [lib newFunctionWithName:@"clamp"];
+            if (f) pso = [device newComputePipelineStateWithFunction:f error:&error];
+            if (!pso) fprintf(stderr, "winmac_metal: temporal clamp pipeline: %s\n",
+                error.localizedDescription.UTF8String ?: "?");
+        } else {
+            fprintf(stderr, "winmac_metal: temporal clamp library: %s\n",
+                error.localizedDescription.UTF8String ?: "?");
+        }
+    });
+    return pso;
+}
+
 struct mfx_finish_args { uint32_t w, h; float sharpness, pad; };
 
 static id<MTLComputePipelineState> mfx_finish_pipeline(int idx)
@@ -6772,6 +6806,40 @@ static NTSTATUS submit(void *p)
                                 } else {
                                     exp_r16 = unit_exp;
                                 }
+                            }
+                            // Clamp negative color values before the temporal scaler (WINMAC_METALFX_TEMPORAL_CLAMP=1):
+                            // tiny negatives from f16 rounding amplify into green/magenta fringes in night scenes.
+                            id<MTLTexture> clamp_color = nil;
+                            if (color_view.pixelFormat == MTLPixelFormatRGBA16Float
+                                && getenv("WINMAC_METALFX_TEMPORAL_CLAMP") != NULL) {
+                                id<MTLComputePipelineState> cp = mfx_temporal_clamp_pipeline();
+                                if (cp) {
+                                    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                                                  width:color_view.width
+                                                                                                                 height:color_view.height
+                                                                                                              mipmapped:NO];
+                                    td.storageMode = MTLStorageModePrivate;
+                                    td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+                                    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+                                    clamp_color = [device newTextureWithDescriptor:td];
+                                    if (clamp_color) {
+                                        make_resident(clamp_color);
+                                        if (cb_retain) [cb_retain addObject:clamp_color];
+                                    }
+                                }
+                            }
+                            if (clamp_color) {
+                                COMPUTE
+                                [compute setComputePipelineState:mfx_temporal_clamp_pipeline()];
+                                RESET_COMPUTE_CACHE();
+                                [compute setTexture:color_view atIndex:0];
+                                [compute setTexture:clamp_color atIndex:1];
+                                [compute dispatchThreadgroups:
+                                    MTLSizeMake((color_view.width + 7) / 8,
+                                                (color_view.height + 7) / 8, 1)
+                                    threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                                compute_dirty = 1;
+                                color_view = clamp_color;
                             }
                             FLUSH_PRE_MFX();
                             mfx_temporal.colorTexture = color_view;
