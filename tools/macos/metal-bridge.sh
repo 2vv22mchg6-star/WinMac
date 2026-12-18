@@ -8907,11 +8907,22 @@ static NTSTATUS make_buffer_view(void *p)
     return 0;
 }
 
-// Shared buffer heap pool for PhysicalHeap sections <= 32 MiB (64 KiB aligned),
-// keeping the residency set small even when the title allocates many small
-// physical-page sections.
-static const NSUInteger BUF_HEAP_BYTES = 256ull << 20;
+// Shared buffer heap pool for PhysicalHeap sections, staging chunks, and
+// shadow slabs <= 32 MiB (64 KiB aligned). Smaller buffer heaps fragment
+// less and empty out sooner when pager steps or idle staging chunks are
+// released. WINMAC_METAL_BUF_HEAP_MB overrides (default 256, clamped 32..256).
 static const NSUInteger BUF_HEAP_MAX_ALLOC = 32ull << 20;
+static NSUInteger buf_heap_bytes(void)
+{
+    static NSUInteger v;
+    if (!v) {
+        const char *e = getenv("WINMAC_METAL_BUF_HEAP_MB");
+        int mb = e ? atoi(e) : 256;
+        if (mb <= 0) mb = 256;
+        v = (NSUInteger)(mb < 32 ? 32 : mb > 256 ? 256 : mb) << 20;
+    }
+    return v;
+}
 
 // 16: allocates a shared, untracked Metal buffer of `len` bytes (zeroed) for
 // backing a physical-page section, made resident (directly or via its heap).
@@ -8931,11 +8942,13 @@ static NTSTATUS make_buffer(void *p)
         MTLResourceOptions opts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
         id<MTLBuffer> b = nil;
         int pooled = 0;
-        // Suballocate 64 KiB-multiple sections up to 32 MiB from 256 MiB shared
-        // heaps; verify 16 KiB page alignment required by mach_vm_remap.
+        // Suballocate 64 KiB-multiple sections up to 32 MiB from shared heaps
+        // (256 MiB default, configurable via WINMAC_METAL_BUF_HEAP_MB); verify
+        // 16 KiB page alignment required by mach_vm_remap.
         if (!deferred && a->len <= BUF_HEAP_MAX_ALLOC && (a->len & 0xffffull) == 0) {
+            NSUInteger heap_bytes = buf_heap_bytes();
             MTLSizeAndAlign sa = [device heapBufferSizeAndAlignWithLength:a->len options:opts];
-            if (sa.size > 0 && sa.size <= BUF_HEAP_BYTES) {
+            if (sa.size > 0 && sa.size <= heap_bytes) {
                 os_unfair_lock_lock(&buf_heap_lock);
                 if (!buf_heaps) buf_heaps = [NSMutableArray new];
                 NSUInteger count = buf_heaps.count;
@@ -8957,7 +8970,7 @@ static NTSTATUS make_buffer(void *p)
                     hd.storageMode = MTLStorageModeShared;
                     hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
                     hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
-                    hd.size = BUF_HEAP_BYTES;
+                    hd.size = heap_bytes;
                     id<MTLHeap> h = [device newHeapWithDescriptor:hd];
                     if (h) {
                         make_resident(h);

@@ -1856,6 +1856,29 @@ fn the_devices_memory_is_told_with_its_heap_pools() {
     m.release(held.handle);
 }
 
+/// Shared buffer heaps (`WINMAC_METAL_BUF_HEAP_MB`, default 256 MiB, clamped
+/// 32..256 MiB): a 64 KiB-aligned buffer suballocates from `buf_heaps`, and
+/// once released an empty heap is returned when the governor target is below
+/// current use.
+#[test]
+fn buffer_heaps_suballocate_and_reclaim_when_empty() {
+    let Some(m) = bridge("buffer_heaps_suballocate_and_reclaim_when_empty") else { return };
+    let buf = m.new_buffer(64 << 10).expect("a 64 KiB shared buffer");
+    let detail = m.memory(0, true);
+    assert!(detail.buf >= 32 << 20 && detail.buf % (32 << 20) == 0, "buf heap granule: {detail:?}");
+    assert!(detail.buf_used >= 64 << 10, "held buffer in buf_heaps: {detail:?}");
+    if std::env::var("WINMAC_METAL_BUF_HEAP_MB").ok().as_deref() == Some("64") {
+        assert_eq!(detail.buf % (64 << 20), 0, "64 MiB buf heap granule: {detail:?}");
+    }
+    m.release(buf.handle);
+    let pressed = m.memory(1, true);
+    assert!(pressed.pruned >= detail.pruned, "pruned monotonic: {pressed:?}");
+    if std::env::var("WINMAC_METAL_BUF_HEAP_MB").ok().as_deref() == Some("64") && pressed.buf_used == 0 {
+        assert_eq!(pressed.buf, 0, "empty 64 MiB buf heap reclaimed: {pressed:?}");
+    }
+    m.memory(0, false);
+}
+
 /// The bridge's entry 21 (`WINMAC_METAL_ALIAS_SHARE`, `poolheap`): a
 /// placement heap, the size and alignment a texture takes in one, and
 /// textures placed in it. Two at one offset share memory (the copy into the
