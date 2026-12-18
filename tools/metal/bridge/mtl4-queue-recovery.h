@@ -1,6 +1,5 @@
 // Metal 4 live command queue recovery and per-submission GPU breadcrumb trail.
-// Adapted from larp-macos (https://github.com/zzoko/larp-macos,
-// `engine/macos/patches/0035-queue-recovery.patch`, GPL-3.0-or-later).
+// Adapted from earlier GPL-3.0-or-later projects (see NOTICE).
 //
 // Included by tools/metal/bridge/mtl4-cmd-state.h inside `#if WINMAC_HAVE_MTL4`.
 // All macOS 26+ APIs are guarded by API_AVAILABLE(macos(26.0)) so macOS 15.0

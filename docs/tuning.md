@@ -660,8 +660,7 @@ measurement of time blocked on compilation.
   fresh `MTL4CommandQueue` on the same device when macOS revokes it, hits
   repeated timeouts, or silently ignores submitted work while advancing fences
   (capped at 32 replacements before falling back to the halt breaker). Adapted
-  from `larp-macos` (`https://github.com/zzoko/larp-macos`,
-  `engine/macos/patches/0035-queue-recovery.patch`, GPL-3.0-or-later). Set `0`
+  from earlier GPL-3.0-or-later projects (see NOTICE). Set `0`
   to disable queue replacement and keep the immediate halt breaker.
 - **`WINMAC_MTL4_GPU_TRAIL`** *(default `1` when `WINMAC_METAL4_CMD=1`)*:
   Stamps a lightweight GPU breadcrumb serial at the end of each Metal 4
