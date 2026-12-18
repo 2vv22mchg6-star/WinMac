@@ -538,6 +538,16 @@ pub(crate) fn translation_build(options: winmac_shader::emit::Options) -> &'stat
     } else {
         key
     };
+    // And lockstep execz group skip (`WINMAC_HALVES_GROUP_SKIP=1`);
+    // off, it adds nothing.
+    let key = if options.halves_group_skip {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"halves group skip");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And buffer loads of the code's table (`WINMAC_CODE_TABLE_LOADS=1`);
     // off, nothing.
     let key = if options.code_table_loads {
@@ -761,6 +771,7 @@ pub(crate) fn runtime_options() -> winmac_shader::emit::Options {
         halves_whole_wave: crate::mac_switches::whole_wave(),
         // Per program (`host_shader_with`, `WINMAC_HALVES_WHOLE_WAVE_LDS`).
         halves_whole_wave_no_lds: false,
+        halves_group_skip: crate::mac_switches::group_skip(),
         code_table_loads: crate::mac_switches::code_table_loads(),
         cross_page_reads: crate::mac_switches::cross_page_reads(),
         // Per program (`host_shader_with`, `WINMAC_EXPOSURE_REALTIME`).
@@ -1851,5 +1862,16 @@ mod tests {
         assert_eq!(runs.load(Ordering::Relaxed), 1);
         assert_ne!(key_a, linked_key(&[7; 32], &[1; 32], Some(&[2; 32]), 1));
         assert_ne!(key_a, linked_key(&[7; 32], &[1; 32], None, 0));
+    }
+
+    #[test]
+    fn the_cache_keys_on_halves_group_skip() {
+        let off = winmac_shader::emit::Options::default();
+        let on = winmac_shader::emit::Options { halves_group_skip: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(
+            translation_build(off),
+            translation_build(winmac_shader::emit::Options { halves_group_skip: false, ..off })
+        );
     }
 }
