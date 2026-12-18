@@ -158,8 +158,10 @@ if { [ "${WINMAC_SET:-}" = m4max-seriesx ] || [ "${WINMAC_APPLE9_MAX:-0}" = 1 ];
     case "$family" in
         1009|1010)
             # Measured on Apple family 9 (M4 Max, 36 GB) and Apple family 10 (M5) with 0 GPU errors.
-            # Families 7 and 8 (M1/M2) keep converter bounds checks on.
-            d WINMAC_METAL_BOUNDS 0 ;;
+            # Families 7 and 8 (M1/M2) keep converter bounds checks, legacy sample workarounds, and yield.
+            d WINMAC_METAL_BOUNDS 0
+            d WINMAC_METAL_IR_FLAGS 0x696
+            d WINMAC_METAL_IR_YIELD 0 ;;
     esac
 fi
 d WINMAC_METAL_TEX_MIP_DROP 0
