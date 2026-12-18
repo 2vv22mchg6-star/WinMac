@@ -410,7 +410,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         int rt_ind_count = 0, blas_cb_count = 0;
         u64 acc_dst[256], acc_src[256];
         u64 acc_sb[256], acc_se[256];
-        int acc_n = 0;
+        int acc_n = 0, acc_has_blas = 0;
 
         // Compute & render CPU shadow caches.
         u64 cur_cpipe = 0, cur_ch0 = 0, cur_ch1 = 0, previous_indirect_buffer = 0;
@@ -501,7 +501,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             gt_n++; gt_cur = NULL; \
         } \
         ce4_stages_dirty = 0; ce4_bar_pending = 0; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; \
-        rt_ind_count = 0; acc_n = 0; rt_run.buffer = 0; \
+        rt_ind_count = 0; acc_n = 0; acc_has_blas = 0; rt_run.buffer = 0; \
         M4_BLIT_RESET(); M4_RESET_C(); \
     } \
 } while (0)
@@ -538,7 +538,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         if (ce4_bar_pending && profile_cpu) atomic_fetch_add(&bar_sent, 1); \
         ce4_bar_pending = 0; \
         ce4_stages_dirty &= ~(MTLStageBlit | MTLStageAccelerationStructure); \
-        M4_BLIT_RESET(); acc_n = 0; \
+        M4_BLIT_RESET(); acc_n = 0; acc_has_blas = 0; \
     } \
 } while (0)
 #define M4_PREP_BLIT() do { \
@@ -552,7 +552,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         if (ce4_bar_pending && profile_cpu) atomic_fetch_add(&bar_sent, 1); \
         ce4_bar_pending = 0; \
         ce4_stages_dirty &= ~(MTLStageDispatch | MTLStageAccelerationStructure); \
-        compute_dirty = 0; acc_n = 0; M4_BLIT_RESET(); \
+        compute_dirty = 0; acc_n = 0; acc_has_blas = 0; M4_BLIT_RESET(); \
     } \
 } while (0)
 #define M4_PREP_ACCEL() do { \
@@ -763,7 +763,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                         ce4_bar_pending |= bar_stages;
                         ce4_stages_dirty &= ~bar_stages;
                         if (bar_stages & MTLStageDispatch) compute_dirty = 0;
-                        if (bar_stages & MTLStageAccelerationStructure) acc_n = 0;
+                        if (bar_stages & MTLStageAccelerationStructure) { acc_n = 0; acc_has_blas = 0; }
                         if (bar_stages & MTLStageBlit) M4_BLIT_RESET();
                     } else if (profile_cpu) {
                         atomic_fetch_add(&bar_skipped, 1);
@@ -2050,6 +2050,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                beforeEncoderStages:MTLStageAccelerationStructure
                                  visibilityOptions:MTL4VisibilityOptionDevice];
                     acc_n = 0;
+                    acc_has_blas = 0;
                 }
                 MTL4PrimitiveAccelerationStructureDescriptor *desc = rt_bottom4(o + 5, o[3], o[1], o[4]);
                 MTL4BufferRange srange = MTL4BufferRangeMake(rt_scratch.gpuAddress + rt_at, rt_need);
@@ -2060,6 +2061,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     [ce4 buildAccelerationStructure:OBJ(o[0]) descriptor:desc scratchBuffer:srange];
                 }
                 acc_dst[acc_n] = o[0]; acc_src[acc_n] = 0; acc_sb[acc_n] = rt_at; acc_se[acc_n] = rt_at + rt_need; acc_n++;
+                acc_has_blas = 1;
                 ce4_stages_dirty |= MTLStageAccelerationStructure;
                 if (++blas_cb_count >= 128) {
                     M4_FLUSH_MID_CB(0);
@@ -2081,12 +2083,21 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 M4_PREP_ACCEL();
                 if (!ok) break;
                 M4_GT_OWNED(GT_ACCEL);
-                // TLAS reads previously built BLASes; always barrier after prior accel builds.
-                if (ce4_stages_dirty & MTLStageAccelerationStructure) {
+                // TLAS reads previously built BLASes; barrier after BLAS builds/copies or overlapping TLAS destination/scratch.
+                int top_haz = acc_has_blas;
+                if (!top_haz) {
+                    for (int i = 0; i < acc_n; i++) {
+                        if (acc_dst[i] == o[0] || acc_src[i] == o[0] || (rt_at < acc_se[i] && acc_sb[i] < rt_at + rt_need)) {
+                            top_haz = 1; break;
+                        }
+                    }
+                }
+                if ((top_haz || acc_n >= 256) && (ce4_stages_dirty & MTLStageAccelerationStructure)) {
                     [ce4 barrierAfterEncoderStages:MTLStageAccelerationStructure
                                beforeEncoderStages:MTLStageAccelerationStructure
                                  visibilityOptions:MTL4VisibilityOptionDevice];
                     acc_n = 0;
+                    acc_has_blas = 0;
                 }
                 MTL4IndirectInstanceAccelerationStructureDescriptor *tdesc =
                     rt_top4(o[3], o[4], o[5], o[6], o[7], o[1]);
@@ -2114,10 +2125,12 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                beforeEncoderStages:MTLStageAccelerationStructure
                                  visibilityOptions:MTL4VisibilityOptionDevice];
                     acc_n = 0;
+                    acc_has_blas = 0;
                 }
                 if (o[2]) [ce4 copyAndCompactAccelerationStructure:OBJ(o[1]) toAccelerationStructure:OBJ(o[0])];
                 else [ce4 copyAccelerationStructure:OBJ(o[1]) toAccelerationStructure:OBJ(o[0])];
                 acc_dst[acc_n] = o[0]; acc_src[acc_n] = o[1]; acc_sb[acc_n] = 0; acc_se[acc_n] = 0; acc_n++;
+                acc_has_blas = 1;
                 ce4_stages_dirty |= MTLStageAccelerationStructure;
                 break;
             }
@@ -2127,31 +2140,57 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 M4_GT_OWN(GT_ACCEL);
                 M4_PREP_ACCEL();
                 if (!ok) break;
-                if (ce4_stages_dirty & MTLStageAccelerationStructure) {
-                    [ce4 barrierAfterEncoderStages:MTLStageAccelerationStructure
-                               beforeEncoderStages:MTLStageAccelerationStructure
-                                 visibilityOptions:MTL4VisibilityOptionDevice];
-                    acc_n = 0;
-                }
                 if (mtl4_rt_size_off + 8 > MTL4_RT_SIZE_BUF_BYTES) {
                     M4_END_CE4();
                     mtl4_rt_size_off = 0;
                     M4_PREP_ACCEL();
                     if (!ok) break;
                 }
-                u64 sz_off = mtl4_rt_size_off;
-                mtl4_rt_size_off += 8;
-                // Metal 4 writes uint64_t (8 bytes); stage into mtl4_rt_size_buf then copy low 4 bytes
-                // so adjacent 4-byte SizeSlots in WinMac's buffer are never overwritten.
-                [ce4 writeCompactedAccelerationStructureSize:OBJ(o[0])
-                                                    toBuffer:MTL4BufferRangeMake(mtl4_rt_size_buf.gpuAddress + sz_off, 8)];
+                // Batch consecutive K_RT_SIZE commands so all compacted-size writes run in parallel
+                // behind one Accel->Accel barrier, followed by one Accel->Blit barrier and parallel 4-byte copies.
+                u64 avail = (MTL4_RT_SIZE_BUF_BYTES - mtl4_rt_size_off) / 8ull;
+                if (avail > 256ull) avail = 256ull;
+                u64 batch_n = 1;
+                while (batch_n < avail && at + batch_n * 4ull < a->words) {
+                    u64 nh = w[at + batch_n * 4ull];
+                    if ((nh & 0xffff) != K_RT_SIZE || ((nh >> 16) & 0xffff) != 4) break;
+                    const u64 *no = w + at + batch_n * 4ull + 1;
+                    if (!no[0] || !no[1] || no[2] % 4 || no[2] + 4 > ((id<MTLBuffer>)OBJ(no[1])).length) break;
+                    batch_n++;
+                }
+                if (ce4_stages_dirty & MTLStageAccelerationStructure) {
+                    [ce4 barrierAfterEncoderStages:MTLStageAccelerationStructure
+                               beforeEncoderStages:MTLStageAccelerationStructure
+                                 visibilityOptions:MTL4VisibilityOptionDevice];
+                    acc_n = 0;
+                    acc_has_blas = 0;
+                }
+                u64 base_sz_off = mtl4_rt_size_off;
+                mtl4_rt_size_off += batch_n * 8ull;
+                u64 sz_gpu = mtl4_rt_size_buf.gpuAddress;
+                for (u64 bi = 0; bi < batch_n; bi++) {
+                    const u64 *bo = w + at + bi * 4ull + 1;
+                    [ce4 writeCompactedAccelerationStructureSize:OBJ(bo[0])
+                                                        toBuffer:MTL4BufferRangeMake(sz_gpu + base_sz_off + bi * 8ull, 8)];
+                }
                 [ce4 barrierAfterEncoderStages:MTLStageAccelerationStructure
                            beforeEncoderStages:MTLStageBlit
                              visibilityOptions:MTL4VisibilityOptionDevice];
-                [ce4 copyFromBuffer:mtl4_rt_size_buf sourceOffset:(NSUInteger)sz_off
-                           toBuffer:OBJ(o[1]) destinationOffset:(NSUInteger)o[2] size:4];
-                ce4_stages_dirty |= MTLStageBlit;
-                blit_untracked = 1;
+                for (u64 bi = 0; bi < batch_n; bi++) {
+                    const u64 *bo = w + at + bi * 4ull + 1;
+                    __unsafe_unretained id<MTLBuffer> db = OBJ(bo[1]);
+                    u64 dlo = db.gpuAddress + bo[2], dhi = dlo + 4ull;
+                    if (!blit_coal || blit_untracked || m4_buf_has_hazard(&m4_buf_st, dlo, dhi, 1)) {
+                        if (ce4_stages_dirty & MTLStageBlit) M4_BLIT_BARRIER();
+                    }
+                    [ce4 copyFromBuffer:mtl4_rt_size_buf sourceOffset:(NSUInteger)(base_sz_off + bi * 8ull)
+                               toBuffer:db destinationOffset:(NSUInteger)bo[2] size:4];
+                    if (blit_coal) {
+                        if (!m4_buf_record(&m4_buf_st, dlo, dhi, 1)) blit_untracked = 1;
+                    }
+                    ce4_stages_dirty |= MTLStageBlit;
+                }
+                at += (batch_n - 1ull) * 4ull;
                 break;
             }
             case K_RT_VIEW: {
