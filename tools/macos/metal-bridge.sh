@@ -7171,6 +7171,18 @@ static NTSTATUS submit(void *p)
                                 [compute dispatchThreadgroups:MTLSizeMake((sw + 15) / 16, (sh + 15) / 16, 1)
                                         threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
                                 compute_dirty = 1;
+                                if (fg_project_enabled && !fg_project_failed && fg_risk_pso) {
+                                    [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+                                    id<MTLBuffer> result = fg_motion_risk(compute, snap_m, sa.mv_sx, sa.mv_sy);
+                                    if (result) {
+                                        [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                                            fg_motion_result(done.status != MTLCommandBufferStatusCompleted ||
+                                                             *(const uint32_t *)result.contents != 0);
+                                        }];
+                                    } else {
+                                        fg_motion_result(YES);
+                                    }
+                                }
                                 RESET_COMPUTE_CACHE();
                                 [cb_retain addObject:ow_slot->depth];
                                 [cb_retain addObject:ow_slot->motion];
