@@ -2251,6 +2251,8 @@ static id<MTLTexture> mfx_ensure_private_tex(
     return t;
 }
 
+#include "fg-pass-capture.h"
+
 #if WINMAC_HAVE_MFX_FG
 API_AVAILABLE(macos(26.0))
 static id<MTLFXFrameInterpolator> mfx_get_frame_interpolator(
@@ -2987,7 +2989,8 @@ static NTSTATUS present(void *p)
         u64 asked = now_ns();
         mfx_fg_init();
         int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
-                       && atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
+                       && (atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
+                           || atomic_load_explicit(&fg_pass_ready, memory_order_acquire))
                        && atomic_load_explicit(&fg_prev_ready, memory_order_acquire));
         u64 before_fg = pace_on() ? now_ns() : 0;
         id<CAMetalDrawable> drawable_interp = want_fg ? [layer nextDrawable] : nil;
@@ -3001,7 +3004,7 @@ static NTSTATUS present(void *p)
         }
         if (!drawable) {
             if (before_fg) pace_frame(a->frame, a->pipes_left, before_real-before_fg, real_ns, 0);
-            if (fg_project_enabled || fg_ui_split_enabled) {
+            if (fg_project_enabled || fg_ui_split_enabled || fg_pass_capture_enabled()) {
                 pthread_mutex_lock(&submit_lock);
                 if (fg_project_enabled) {
                     fg_drop_projection();
@@ -3011,6 +3014,7 @@ static NTSTATUS present(void *p)
                 } else if (fg_ui_split_enabled) {
                     fg_composite_target = nil;
                 }
+                if (fg_pass_capture_enabled()) fg_pass_reset_frame();
                 pthread_mutex_unlock(&submit_lock);
             }
             drawable_interp = nil;
@@ -3061,6 +3065,14 @@ static NTSTATUS present(void *p)
         id<MTLTexture> fg_seed_dst = nil;
         if (__builtin_expect(mfx_fg_enabled && mfx_fg_ok, 0)) {
             int has_snap = atomic_exchange_explicit(&fg_snap_valid, 0, memory_order_acq_rel);
+            if (fg_pass_capture_enabled()) {
+                if (!has_snap && src && pipeline) has_snap = fg_pass_capture_m3(src);
+                fg_pass_reset_frame();
+            }
+            if (fg_history_from_pass != fg_snap_from_pass) {
+                fg_need_reset = 1;
+                fg_history_from_pass = fg_snap_from_pass;
+            }
             NSUInteger snap_w = fg_snap_w, snap_h = fg_snap_h;
             fg_snap_w = 0;
             fg_snap_h = 0;
@@ -4564,6 +4576,15 @@ static NTSTATUS make_graphics(void *p)
             // parallel pipeline creation cannot leave a stale HUD match.
             if (fg_ui_split_enabled && fg_composite_blend(a))
                 objc_setAssociatedObject(pipeline, &fg_composite_tag, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if (fg_pass_capture_enabled() && a->fragment) {
+                unsigned cwrites = 0;
+                for (int ci = 0; ci < 8; ci++) {
+                    if (a->colors[ci] && ((a->blend[ci] >> 27) & 15)) cwrites |= (1u << ci);
+                }
+                if (cwrites) {
+                    objc_setAssociatedObject(pipeline, &fg_color_writes_key, @(cwrites), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
+            }
             a->handle = hand_out(pipeline);
             a->ok = 1;
         }
@@ -4597,6 +4618,9 @@ static NTSTATUS make_depth(void *p)
         }
         id<MTLDepthStencilState> state = [device newDepthStencilStateWithDescriptor:d];
         if (!state) return 0;
+        if (fg_pass_capture_enabled() && a->write && (MTLCompareFunction)a->compare != MTLCompareFunctionNever) {
+            objc_setAssociatedObject(state, &fg_depth_compare_key, @((unsigned)a->compare), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
         a->handle = hand_out(state);
         a->ok = 1;
     }
@@ -6423,12 +6447,17 @@ static NTSTATUS submit(void *p)
             default_depth = [device newDepthStencilStateWithDescriptor:dd];
         }
         u64 pass_w = 0, pass_h = 0;
+        MTLRenderPassDescriptor *fg_pass_desc = nil;
+        unsigned fg_pipe_writes = 0, fg_draw_writes = 0;
+        int fg_pipe_rev_z = -1, fg_draw_rev_z = -1;
 #define RESET_COMPUTE_CACHE() do { previous_indirect_buffer = 0; cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; } while (0)
 #define RESET_RENDER_CACHE() do { if (reuse_args) { has_info = object_scratch = false; memset(vertex_slots, 0, sizeof vertex_slots); } \
-    cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; } while (0)
+    cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; fg_pipe_writes = 0; fg_pipe_rev_z = -1; } while (0)
 #define END_COMPUTE if (compute) { if (compute_need_barrier && profile_cpu) atomic_fetch_add(&bar_skipped, 1); [compute updateFence:fence]; [compute endEncoding]; compute = nil; rt_run.buffer = 0; enc_is_decode = 0; compute_dirty = 0; compute_need_barrier = 0; compute_conc = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; RESET_COMPUTE_CACHE(); }
 #define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; }
-#define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; render_need_barrier = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
+#define END_RENDER if (render) { [render updateFence:fence afterStages:ALL_RENDER]; [render endEncoding]; \
+    if (fg_pass_desc) { fg_pass_note_m3_pass(fg_pass_desc, fg_draw_writes, fg_draw_rev_z); fg_pass_desc = nil; fg_draw_writes = 0; fg_draw_rev_z = -1; } \
+    render = nil; render_dirty = 0; render_need_barrier = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; RESET_RENDER_CACHE(); }
 #define FLUSH_COMPUTE_BARRIER() do { if (compute_need_barrier) { [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]; if (profile_cpu) atomic_fetch_add(&bar_sent, 1); compute_need_barrier = 0; compute_dirty = 0; } } while (0)
 #define FLUSH_RENDER_BARRIER() do { if (render_need_barrier) { [render memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures afterStages:ALL_RENDER beforeStages:ALL_RENDER]; render_need_barrier = 0; render_dirty = 0; } } while (0)
 #define COMPUTE if (compute && compute_conc != want_conc) { END_COMPUTE } \
@@ -6657,6 +6686,10 @@ static NTSTATUS submit(void *p)
             switch (kind) {
             case K_INDIRECT: {
                 if (len != 17) { ok = 0; break; }
+                if (o[0] != 2 && fg_pass_desc) {
+                    fg_draw_writes |= fg_pipe_writes | (fg_pipe_rev_z >= 0 ? FG_DEPTH_WRITE : 0u);
+                    if (fg_pipe_rev_z >= 0) fg_draw_rev_z = fg_pipe_rev_z;
+                }
                 FP_COUNT(o[0] == 2 ? o[8] : fp_rp);
                 u64 k = indirect_seen++, records = o[4];
                 if (!records) break;
@@ -6963,6 +6996,11 @@ static NTSTATUS submit(void *p)
             }
             case K_TEMPORAL_UPSCALE: {
                 if (len != 16) { ok = 0; break; }
+                if (fg_pass_capture_enabled()) {
+                    fg_temporal_seen = 1;
+                    fg_snap_from_pass = 0;
+                    atomic_store_explicit(&fg_pass_ready, 0, memory_order_release);
+                }
                 id<MTLTexture> color_tex = o[0] ? OBJ(o[0]) : nil;
                 id<MTLTexture> depth_tex = o[1] ? OBJ(o[1]) : nil;
                 id<MTLTexture> motion_tex = o[2] ? OBJ(o[2]) : nil;
@@ -7438,7 +7476,8 @@ static NTSTATUS submit(void *p)
                 }
                 if (len != 53) { ok = 0; break; }
                 if (fg_ui_split_enabled && mfx_fg_enabled
-                    && atomic_load_explicit(&fg_snap_valid, memory_order_acquire)) {
+                    && (atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
+                        || atomic_load_explicit(&fg_pass_ready, memory_order_acquire))) {
                     u64 pipe = fg_composite_pipeline(o, w, at + len, a->words);
                     if (pipe && objc_getAssociatedObject(OBJ(pipe), &fg_composite_tag)) {
                         id<MTLTexture> t = OBJ(o[0]);
@@ -7481,6 +7520,51 @@ static NTSTATUS submit(void *p)
                   } }
                 END_BLIT
                 END_RENDER
+                {
+                    struct fg_pass_targets *ow_slot = NULL;
+                    if (fg_pass_will_overwrite(o, &ow_slot) && ow_slot) {
+                        id<MTLComputePipelineState> spso = mfx_fg_snap_pipeline(0);
+                        NSUInteger sw = ow_slot->width, sh = ow_slot->height;
+                        if (spso && sw >= 64 && sh >= 64) {
+                            if (!cb_retain) cb_retain = [NSMutableArray new];
+                            id<MTLTexture> snap_d = mfx_ensure_private_tex(
+                                &fg_depth_r32f, &fg_depth_w, &fg_depth_h, &fg_depth_fmt, &fg_depth_usage,
+                                sw, sh, MTLPixelFormatR32Float,
+                                MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
+                            id<MTLTexture> snap_m = mfx_ensure_private_tex(
+                                &fg_motion_snap, &fg_mv_w, &fg_mv_h, &fg_mv_fmt, &fg_mv_usage,
+                                sw, sh, ow_slot->motion.pixelFormat,
+                                MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
+                            if (snap_d && snap_m) {
+                                int ov = fg_pass_reverse_z_override();
+                                int rev = (ov >= 0) ? ov : (ow_slot->depth_reversed == 1 ? 1 : 0);
+                                float smv_sx = fg_mv_scale_custom ? fg_mv_sx : 1.0f;
+                                float smv_sy = fg_mv_scale_custom ? fg_mv_sy : 1.0f;
+                                struct fg_snap_args sa = {
+                                    (uint32_t)sw, (uint32_t)sh, smv_sx, smv_sy,
+                                    (uint32_t)(rev ? 1u : 0u), fg_clean() ? 1u : 0u,
+                                };
+                                COMPUTE
+                                if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+                                [compute setComputePipelineState:spso];
+                                [compute setTexture:ow_slot->depth atIndex:0];
+                                [compute setTexture:ow_slot->motion atIndex:1];
+                                [compute setTexture:snap_d atIndex:2];
+                                [compute setTexture:snap_m atIndex:3];
+                                [compute setBytes:&sa length:sizeof(sa) atIndex:0];
+                                [compute dispatchThreadgroups:MTLSizeMake((sw + 15) / 16, (sh + 15) / 16, 1)
+                                        threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                                compute_dirty = 1;
+                                RESET_COMPUTE_CACHE();
+                                [cb_retain addObject:ow_slot->depth];
+                                [cb_retain addObject:ow_slot->motion];
+                                fg_pass_populate_snap_meta(ow_slot, rev);
+                                atomic_store_explicit(&fg_snap_valid, 1, memory_order_release);
+                                fg_pass_log_once("m3-pre-overwrite", ow_slot->depth, ow_slot->motion, rev, smv_sx, smv_sy);
+                            }
+                        }
+                    }
+                }
                 // The pass's indirect draws, clamped in one batched compute dispatch before it starts.
                 if (has_indirect_draws && clamped_at && scratch) {
                     u64 n_jobs = 0;
@@ -7684,6 +7768,11 @@ static NTSTATUS submit(void *p)
                 [render waitForFence:fence beforeStages:ALL_RENDER];
                 pass_w = o[48];
                 pass_h = o[49];
+                if (fg_pass_capture_enabled() && !fg_temporal_seen) {
+                    fg_pass_desc = pass;
+                    fg_draw_writes = 0;
+                    fg_draw_rev_z = -1;
+                }
                 break;
             }
             case K_END_PASS:
@@ -7695,6 +7784,12 @@ static NTSTATUS submit(void *p)
                 fp_rp = o[0];
                 if (cur_rpipe != o[0]) { [render setRenderPipelineState:OBJ(o[0])]; cur_rpipe = o[0]; }
                 if (cur_rdstate != o[1]) { [render setDepthStencilState:o[1] ? OBJ(o[1]) : default_depth]; cur_rdstate = o[1]; }
+                if (fg_pass_desc) {
+                    NSNumber *cw = objc_getAssociatedObject(OBJ(o[0]), &fg_color_writes_key);
+                    fg_pipe_writes = cw ? cw.unsignedIntValue : 0u;
+                    NSNumber *dc = o[1] ? objc_getAssociatedObject(OBJ(o[1]), &fg_depth_compare_key) : nil;
+                    fg_pipe_rev_z = dc ? fg_pass_reverse_for_compare(dc.unsignedIntegerValue) : -1;
+                }
                 break;
             case K_RASTER:
                 if (len != 8 || !render) { ok = 0; break; }
@@ -7805,6 +7900,10 @@ static NTSTATUS submit(void *p)
             case K_DRAW:
                 if (len != 6 || !render) { ok = 0; break; }
                 FLUSH_RENDER_BARRIER();
+                if (fg_pass_desc) {
+                    fg_draw_writes |= fg_pipe_writes | (fg_pipe_rev_z >= 0 ? FG_DEPTH_WRITE : 0u);
+                    if (fg_pipe_rev_z >= 0) fg_draw_rev_z = fg_pipe_rev_z;
+                }
                 render_dirty = 1;
                 FP_COUNT(fp_rp);
                 FP_ADD(fp_rp, o[3]);
@@ -7813,6 +7912,10 @@ static NTSTATUS submit(void *p)
             case K_DRAW_INDEXED:
                 if (len != 9 || !render) { ok = 0; break; }
                 FLUSH_RENDER_BARRIER();
+                if (fg_pass_desc) {
+                    fg_draw_writes |= fg_pipe_writes | (fg_pipe_rev_z >= 0 ? FG_DEPTH_WRITE : 0u);
+                    if (fg_pipe_rev_z >= 0) fg_draw_rev_z = fg_pipe_rev_z;
+                }
                 render_dirty = 1;
                 FP_COUNT(fp_rp);
                 FP_ADD(fp_rp, o[5]);
@@ -7937,6 +8040,10 @@ static NTSTATUS submit(void *p)
             }
             case K_DRAW_GEOMETRY: {
                 if (len != 11 || !render) { ok = 0; break; }
+                if (fg_pass_desc) {
+                    fg_draw_writes |= fg_pipe_writes | (fg_pipe_rev_z >= 0 ? FG_DEPTH_WRITE : 0u);
+                    if (fg_pipe_rev_z >= 0) fg_draw_rev_z = fg_pipe_rev_z;
+                }
                 FP_COUNT(fp_rp);
                 uint32_t count = (uint32_t)o[2], instances = (uint32_t)o[3];
                 uint32_t vertices = (uint32_t)o[7], prims = (uint32_t)o[8];
@@ -7967,6 +8074,10 @@ static NTSTATUS submit(void *p)
             }
             case K_DRAW_MESH:
                 if (len != 7 || !render) { ok = 0; break; }
+                if (fg_pass_desc) {
+                    fg_draw_writes |= fg_pipe_writes | (fg_pipe_rev_z >= 0 ? FG_DEPTH_WRITE : 0u);
+                    if (fg_pipe_rev_z >= 0) fg_draw_rev_z = fg_pipe_rev_z;
+                }
                 FP_COUNT(fp_rp);
                 FP_ADD(fp_rp, o[0] * o[1] * o[2]);
                 FLUSH_RENDER_BARRIER();
