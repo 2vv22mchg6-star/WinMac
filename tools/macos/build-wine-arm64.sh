@@ -52,17 +52,18 @@ validate_signed_loader() {
         echo "wine.app failed codesign --verify --deep: $app" >&2
         return 1
     }
-    local sig_info ent_info
+    local sig_info ent_info sdk_info
     sig_info="$(codesign -dv "$app" 2>&1 || true)"
     if print -r -- "$sig_info" | grep -q 'Signature=adhoc'; then
         echo "wine.app is ad-hoc signed; macOS 27 AMFI requires an Apple Developer or notarized Developer ID signature: $app" >&2
         return 1
     fi
     ent_info="$(codesign -d --entitlements - "$app" 2>&1 || true)"
-    python3 - "$sig_info" "$ent_info" "$app" <<'PY' || return 1
+    sdk_info="$(otool -arch arm64 -l "$app/Contents/MacOS/wine" 2>&1 || true)"
+    python3 - "$sig_info" "$ent_info" "$app" "$sdk_info" <<'PY' || return 1
 import re, sys
 
-sig, ent, app = sys.argv[1:4]
+sig, ent, app, sdk_info = sys.argv[1:5]
 hardened = bool(re.search(r"flags=0x[0-9a-fA-F]+\([^)]*runtime", sig))
 
 def has_true(key):
@@ -84,6 +85,30 @@ if hardened:
         print(f"warning: hardened-runtime wine.app does not set com.apple.security.cs.allow-jit or disable-executable-page-protection (FEX JIT may require one)", file=sys.stderr)
     if not has_true("com.apple.security.cs.allow-unsigned-executable-memory"):
         print(f"warning: hardened-runtime wine.app does not set com.apple.security.cs.allow-unsigned-executable-memory (FEX JIT may require it)", file=sys.stderr)
+
+in_ver = False
+sdk_ver = None
+for line in sdk_info.splitlines():
+    parts = line.split()
+    if len(parts) >= 2 and parts[0] == "Load" and parts[1] == "command":
+        in_ver = False
+    elif len(parts) >= 2 and parts[0] == "cmd" and parts[1] in ("LC_BUILD_VERSION", "LC_VERSION_MIN_MACOSX"):
+        in_ver = True
+    elif in_ver and len(parts) >= 2 and parts[0] == "sdk":
+        sdk_ver = parts[1]
+        break
+
+if sdk_ver:
+    m = re.match(r"^(\d+)(?:\.(\d+))?", sdk_ver)
+    if m and 0 < int(m.group(1)) < 13:
+        print(
+            f"wine.app was linked against macOS SDK {sdk_ver} (< 13.0): {app}\n"
+            "macOS 26.4+ enables legacy custom x18 ABI at startup for SDK < 13.0 executables, "
+            "causing Wine 12's os_set_custom_x18_abi_enabled(true) to trap on wineboot. "
+            "Rebuild or obtain a wine.app loader linked against macOS SDK 13.0+.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 PY
     SIGNED_LOADER_APP="$app"
 }

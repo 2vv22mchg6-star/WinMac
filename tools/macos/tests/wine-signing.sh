@@ -22,7 +22,27 @@ CARGO
 cat > "$fixture/bin/codesign" <<'CODESIGN'
 #!/bin/sh
 case "$1" in
-    --verify) test -f "$2.signed" ;;
+    --verify)
+        if [ "${2:-}" = "--deep" ]; then
+            test -f "$3.signed"
+        else
+            test -f "$2.signed"
+        fi
+        ;;
+    -dv)
+        printf '%s\n' 'CodeDirectory v=20500 size=100 flags=0x10000(runtime) hashes=1+7'
+        ;;
+    -d)
+        cat <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>com.apple.developer.cross-architecture-support</key><true/>
+<key>com.apple.security.cs.disable-library-validation</key><true/>
+<key>com.apple.security.cs.allow-jit</key><true/>
+<key>com.apple.security.cs.allow-unsigned-executable-memory</key><true/>
+</dict></plist>
+PLIST
+        ;;
     -f) touch "$4.signed"; printf '%s\n' "$4" >> "$SIGNING_LOG" ;;
     *) exit 1 ;;
 esac
@@ -107,4 +127,57 @@ HOME="$fixture/empty-home" PATH="$fixture/bin:/usr/bin:/bin" \
     sh "$fixture/tools/macos/winmac.sh" --version
 test ! -f "$fixture/arm64-signing.log"
 
-printf '%s\n' 'Wine signing: preloader signed once and ARM64 Wine fails fast when missing or unsigned'
+# SDK < 13.0 vs os_set_custom_x18_abi_enabled fail-fast guards.
+cat > "$fixture/bin/nm" <<'NM'
+#!/bin/sh
+if [ "${NM_X18:-0}" = 1 ]; then
+    printf '%s\n' '_os_set_custom_x18_abi_enabled'
+fi
+NM
+cat > "$fixture/bin/otool" <<'OTOOL'
+#!/bin/sh
+cat <<EOF
+Load command 11
+      cmd LC_BUILD_VERSION
+  cmdsize 32
+ platform 1
+    minos 15.0
+      sdk ${OTOOL_SDK:-27.2}
+EOF
+OTOOL
+chmod +x "$fixture/bin/nm" "$fixture/bin/otool"
+touch "$arm64_prefix/lib/wine/aarch64-unix/ntdll.so"
+
+# 6. winmac.sh rejects SDK 12.0 ARM64 loader when ntdll.so imports os_set_custom_x18_abi_enabled.
+if err=$(HOME="$fixture/empty-home" PATH="$fixture/bin:/usr/bin:/bin" \
+    NM_X18=1 OTOOL_SDK=12.0 \
+    WINE= WINMAC_WINE_ARM64=1 WINMAC_ARM64EC=0 WINMAC_GPU= WINMAC_SET= \
+    sh "$fixture/tools/macos/winmac.sh" --version 2>&1); then
+    echo "expected failure when ARM64 loader has SDK 12.0 with x18-toggling ntdll.so" >&2
+    exit 1
+fi
+printf '%s\n' "$err" | grep -q 'macOS SDK 12.0 (< 13.0)'
+
+# 7. winmac.sh accepts SDK 13.0 ARM64 loader when ntdll.so imports os_set_custom_x18_abi_enabled.
+HOME="$fixture/empty-home" PATH="$fixture/bin:/usr/bin:/bin" \
+    NM_X18=1 OTOOL_SDK=13.0 \
+    WINE= WINMAC_WINE_ARM64=1 WINMAC_ARM64EC=0 WINMAC_GPU= WINMAC_SET= \
+    sh "$fixture/tools/macos/winmac.sh" --version
+
+# 8. winmac.sh allows SDK 12.0 loader when ntdll.so does not import os_set_custom_x18_abi_enabled.
+HOME="$fixture/empty-home" PATH="$fixture/bin:/usr/bin:/bin" \
+    NM_X18=0 OTOOL_SDK=12.0 \
+    WINE= WINMAC_WINE_ARM64=1 WINMAC_ARM64EC=0 WINMAC_GPU= WINMAC_SET= \
+    sh "$fixture/tools/macos/winmac.sh" --version
+
+# 9. build-wine-arm64.sh --check-loader rejects SDK 12.0 and accepts SDK 15.0.
+if err=$(PATH="$fixture/bin:/usr/bin:/bin" OTOOL_SDK=12.0 \
+    zsh "$root/tools/macos/build-wine-arm64.sh" --check-loader "$arm64_app" 2>&1); then
+    echo "expected --check-loader failure for SDK 12.0 wine.app" >&2
+    exit 1
+fi
+printf '%s\n' "$err" | grep -q 'macOS SDK 12.0 (< 13.0)'
+PATH="$fixture/bin:/usr/bin:/bin" OTOOL_SDK=15.0 \
+    zsh "$root/tools/macos/build-wine-arm64.sh" --check-loader "$arm64_app" > /dev/null
+
+printf '%s\n' 'Wine signing: preloader signed once and ARM64 Wine fails fast when missing, unsigned, or linked with SDK < 13.0'

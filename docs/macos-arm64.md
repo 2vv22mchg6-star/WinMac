@@ -174,7 +174,7 @@ To host a tiny one-time `wine-arm64-loader.zip` so end users do not need a paid 
    - `com.apple.security.cs.disable-library-validation` = `true` *(required so Hardened Runtime allows `dlopen()` of locally built `ntdll.so`, `winmac_metal.so`, `libarm64ecfex.so`, `/usr/local/lib/libmetalirconverter.dylib`, and `libcrossarchitecture.so`)*
    - `com.apple.security.cs.allow-jit` = `true`
    - `com.apple.security.cs.allow-unsigned-executable-memory` = `true`
-3. Notarize and staple `wine.app`, archive with `ditto -c -k --keepParent wine.app wine-arm64-loader.zip`, and validate locally with:
+3. Link `wine.app` against macOS SDK 13.0 or newer (never legacy SDK 12.0, which forces custom `x18` ABI on at thread startup and traps Wine 12's `os_set_custom_x18_abi_enabled(true)` on macOS 26.4+). Notarize and staple `wine.app`, archive with `ditto -c -k --keepParent wine.app wine-arm64-loader.zip`, and validate locally with:
    ```sh
    tools/macos/build-wine-arm64.sh --check-loader wine-arm64-loader.zip
    ```
@@ -186,6 +186,7 @@ To host a tiny one-time `wine-arm64-loader.zip` so end users do not need a paid 
 | Symptom | Cause | Fix |
 |---|---|---|
 | `wine.app` killed immediately by AMFI / `CPProfileManager Code=-212` | Profile used Hardware UUID instead of Provisioning UDID, or `wine.app` was ad-hoc re-signed | Re-run `tools/macos/setup-arm64.sh` — it prints the exact **Provisioning UDID**, validates your profile against it, and never ad-hoc signs `wine.app` |
+| `EXCEPTION_ILLEGAL_INSTRUCTION` (`c000001d`) + `invalid frame` on `wineboot --init` (inside `os_set_custom_x18_abi_enabled`) | `wine` or `wine.app` loader was linked against macOS SDK < 13.0 (e.g. legacy `-platform_version macos 15.0 12.0`), which starts threads with custom `x18` ABI already enabled on macOS 26.4+ and aborts Wine 12's `os_set_custom_x18_abi_enabled(true)` toggle | Rebuild ARM64 Wine with `tools/macos/setup-arm64.sh` or use a `WINE_SIGNED_LOADER` linked against macOS SDK 13.0+ (check with `otool -arch arm64 -l <loader> \| grep -A 6 LC_BUILD_VERSION`) |
 | `dlopen(...libmetalirconverter.dylib): incompatible architecture (have 'x86_64', need 'arm64')` | `WINMAC_MSC_LIB` points at D3DMetal's x86_64-only copy | Install Apple's standalone Metal Shader Converter and use `WINMAC_MSC_LIB=/usr/local/lib/libmetalirconverter.dylib` |
 | `winmac_metal.dll loaded without its unix library` | Missing `arm64` bridge build or `x86_64` stub on `WINMAC_METAL_DLL` | Re-run `tools/macos/setup-arm64.sh` or `WINMAC_BRIDGE_ARCH=arm64 sh tools/macos/metal-bridge.sh target/metal-arm64 target/llvm-mingw/bin/arm64ec-w64-mingw32-clang` |
 | FEX aborts or hangs at startup on upstream Wine | `LMISXH_AKMOCL_EFLAGS` unset | Export `LMISXH_AKMOCL_EFLAGS=0` (`winmac.sh` and `test-wine.sh` set this automatically) |
