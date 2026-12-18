@@ -6812,20 +6812,17 @@ static NTSTATUS submit(void *p)
                             id<MTLTexture> clamp_color = nil;
                             if (color_view.pixelFormat == MTLPixelFormatRGBA16Float
                                 && getenv("WINMAC_METALFX_TEMPORAL_CLAMP") != NULL) {
-                                id<MTLComputePipelineState> cp = mfx_temporal_clamp_pipeline();
-                                if (cp) {
-                                    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
-                                                                                                                  width:color_view.width
-                                                                                                                 height:color_view.height
-                                                                                                              mipmapped:NO];
-                                    td.storageMode = MTLStorageModePrivate;
-                                    td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
-                                    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-                                    clamp_color = [device newTextureWithDescriptor:td];
-                                    if (clamp_color) {
-                                        make_resident(clamp_color);
-                                        if (cb_retain) [cb_retain addObject:clamp_color];
-                                    }
+                                MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                                                                                                              width:color_view.width
+                                                                                                             height:color_view.height
+                                                                                                          mipmapped:NO];
+                                td.storageMode = MTLStorageModePrivate;
+                                td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+                                td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+                                clamp_color = [device newTextureWithDescriptor:td];
+                                if (clamp_color) {
+                                    make_resident(clamp_color);
+                                    if (cb_retain) [cb_retain addObject:clamp_color];
                                 }
                             }
                             if (clamp_color) {
