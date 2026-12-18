@@ -544,6 +544,7 @@ impl Module {
                     (Bin::Or, _, Some(m)) if m == all => Some(b),
                     (Bin::Or, Some(m), _) if m == all => Some(a),
                     (Bin::And | Bin::Or, _, _) if a == b => Some(a),
+                    (Bin::Sub | Bin::Xor, _, _) if a == b => Some(self.k(ty, bits, 0)),
                     _ => None,
                 }
             }
@@ -734,6 +735,21 @@ impl Module {
                     _ => None,
                 }
             }
+            Op::Call(f, ref args) if args.len() == 2 => {
+                // Idempotent unary float ops: saturate(saturate(x)) == saturate(x) and fabs(fabs(x)) == fabs(x).
+                let op_k = self.int_k(args[0]).map(|k| k.1);
+                if matches!(op_k, Some(6 | 7))
+                    && matches!(self.funcs[f as usize].name.as_str(), "dx.op.unary.f32" | "dx.op.unary.f16")
+                    && let V::Inst(inner) = args[1]
+                    && let Op::Call(f2, ref args2) = self.insts[inner as usize].op
+                    && f2 == f
+                    && args2.len() == 2
+                    && self.int_k(args2[0]).map(|k| k.1) == op_k
+                {
+                    return Some(args[1]);
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -772,10 +788,12 @@ impl Module {
         Some(match &inst.op {
             Op::Bin(op, a, b) => {
                 // Integer sums, products and bit operations whichever way
-                // round; float ones as written (which NaN an operation of
-                // two NaNs gives is the hardware's choice by operand).
-                let commutes = matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
-                    && self.int_bits(inst.ty).is_some();
+                // round; float add/mul also commute under fast_math_flags.
+                let commutes = (matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
+                    && self.int_bits(inst.ty).is_some())
+                    || (self.fast_math_flags != 0
+                        && matches!(op, Bin::Add | Bin::Mul)
+                        && matches!(self.types[inst.ty.0 as usize], TypeDef::Float | TypeDef::Half));
                 let (a, b) = if commutes && b < a {
                     (*b, *a)
                 } else {
