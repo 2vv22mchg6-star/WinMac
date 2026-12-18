@@ -182,7 +182,12 @@ static int msc_pool_compute_workers(long ncpu, u64 mem_bytes, u64 ws_bytes, int 
     int mid_mem = (mem_bytes > 0) ? (mem_bytes <= (24ull << 30)) : (ws_bytes > 0 && ws_bytes <= (18ull << 30));
     long def;
     if (low_mem) {
-        def = prebuild ? 3 : 2;
+        if (prebuild) {
+            def = (ncpu < 6) ? ncpu : 6;
+            if (def < 4) def = (ncpu < 4) ? ncpu : 4;
+        } else {
+            def = 2;
+        }
         if (def > ncpu) def = ncpu;
         if (def < 1) def = 1;
         return (int)def;

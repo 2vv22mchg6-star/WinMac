@@ -65,9 +65,9 @@ static int load_converter(void) { return 0; }
 #include "msc-pool.h"
 int main(void) {
     assert(msc_pool_compute_workers(10, 16ull << 30, 10ull << 30, 0, 1) == 2);
-    assert(msc_pool_compute_workers(10, 16ull << 30, 10ull << 30, 1, 1) == 3);
+    assert(msc_pool_compute_workers(10, 16ull << 30, 10ull << 30, 1, 1) == 6);
     assert(msc_pool_compute_workers(10, 16ull << 30, 10ull << 30, 0, 0) == 0);
-    assert(msc_pool_compute_workers(10, 16ull << 30, 10ull << 30, 1, 0) == 3);
+    assert(msc_pool_compute_workers(10, 16ull << 30, 10ull << 30, 1, 0) == 6);
     assert(msc_pool_compute_workers(10, 24ull << 30, 16ull << 30, 0, 1) == 6);
     assert(msc_pool_compute_workers(10, 24ull << 30, 16ull << 30, 1, 1) == 6);
     assert(msc_pool_compute_workers(16, 64ull << 30, 51ull << 30, 0, 1) == 12);

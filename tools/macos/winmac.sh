@@ -245,8 +245,8 @@ if [ "${1:-}" = run ] && [ "${2:-}" = --execute ] && [ "${WINMAC_GPU:-}" = metal
                 ncpu=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
                 if [ "$mem_gb" -ge 24 ] 2>/dev/null && [ "$ncpu" -ge 4 ] 2>/dev/null; then
                     jobs=$ncpu
-                elif [ "$mem_gb" -gt 16 ] 2>/dev/null && [ "$ncpu" -ge 6 ] 2>/dev/null; then
-                    jobs=6
+                elif [ "$ncpu" -ge 8 ] 2>/dev/null; then
+                    jobs=8
                 else
                     jobs=4
                 fi

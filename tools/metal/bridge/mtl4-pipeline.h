@@ -494,7 +494,7 @@ static long compiler_xpc_default_jobs(long ncpu, u64 mem_bytes, u64 ws_bytes, in
     if (ncpu < 1) ncpu = 1;
     int low_mem = host_is_low_mem(mem_bytes, ws_bytes);
     if (low_mem) {
-        long def = prebuild ? 3 : 2;
+        long def = prebuild ? 4 : 2;
         if (def > ncpu) def = ncpu;
         if (def < 1) def = 1;
         return def;
@@ -893,7 +893,7 @@ static void init_cache(const char *given, BOOL archive_write)
     }
 
     int low_mem_m3 = host_is_low_mem(host_physical_mem_bytes(), device ? (u64)device.recommendedMaxWorkingSetSize : 0);
-    prebuild_active_slots = low_mem_m3 ? 2 : PREBUILD_SLOTS;
+    prebuild_active_slots = low_mem_m3 ? 4 : PREBUILD_SLOTS;
     u64 tail_cap = archive_tail_max_bytes();
     u64 total_loaded = legacy.count;
     for (int kind = 0; kind < ARCHIVE_KINDS; kind++) {
