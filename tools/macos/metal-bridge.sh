@@ -594,6 +594,7 @@ static void make_resident(id<MTLAllocation> allocation)
 static int mtl4_cmd_active(void);
 static void mtl4_cmd_init(void);
 static int mtl4_fx_enabled(void);
+static void mtl4_fg_project_release(void);
 static void mtl4_sync_to_m3(id<MTLCommandBuffer> m3_cb);
 static void mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb);
 struct present_args;
@@ -1652,7 +1653,10 @@ static NTSTATUS panel(void *p)
                 atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
                 fg_need_reset = 1;
                 fg_drop_projection();
-                if (!mfx_fg_enabled) fg_project_release();
+                if (!mfx_fg_enabled) {
+                    mtl4_fg_project_release();
+                    fg_project_release();
+                }
                 fprintf(stderr, "winmac_metal: MetalFX frame interpolation %s (the settings)\n", mfx_fg_enabled ? "on" : "off");
             }
             pthread_mutex_unlock(&submit_lock);
@@ -2327,7 +2331,7 @@ static NTSTATUS present(void *p)
         // be committed in the order its fence waits were encoded, or one
         // waits for an update committed after it and the queue stalls.
         pthread_mutex_lock(&submit_lock);
-        if (mtl4_cmd_active() && mtl4_fx_enabled() && !fg_project_enabled
+        if (mtl4_cmd_active() && mtl4_fx_enabled()
             && !replay_request(a->frame) && !frame_levels_on()) {
             if (present_mtl4_body(a, drawable, drawable_interp, target, fit, viewport,
                                   pipeline, start, before_fg, before_real, real_ns)) {
