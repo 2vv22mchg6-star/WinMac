@@ -2918,7 +2918,7 @@ impl StagingBatch {
                 self.done.push(chunk);
             }
         }
-        (!self.done.is_empty()).then_some(Staging { _chunks: self.done, _late: None })
+        (!self.done.is_empty()).then_some(Staging { _chunks: self.done, _late: None, _page_patches: None })
     }
 }
 
@@ -2929,6 +2929,8 @@ pub(crate) struct Staging {
     _chunks: Vec<StagingChunk>,
     /// Late entries the GPU writes from it (`WINMAC_METAL_LATE_ENTRIES`).
     _late: Option<crate::descriptor::metal::Published>,
+    /// GPU-ordered page-table patches written from this staging memory.
+    _page_patches: Option<super::pages::PagePatchPublished>,
 }
 
 // SAFETY: plain memory of ours and retained Metal buffers.
@@ -2941,13 +2943,18 @@ pub(crate) fn stage(bytes: usize) -> Option<(Handle, *mut u8, Staging)> {
     let chunk = StagingChunk::sized(bytes.max(1).next_multiple_of(SMALL_CHUNK_BYTES))?;
     let raw = chunk.raw();
     let (handle, at) = (raw.handle, raw.at);
-    Some((handle, at, Staging { _chunks: vec![chunk], _late: None }))
+    Some((handle, at, Staging { _chunks: vec![chunk], _late: None, _page_patches: None }))
 }
 
 impl Staging {
     /// Keeps `late` until the GPU ran what reads this memory.
     pub(crate) fn keep(&mut self, late: crate::descriptor::metal::Published) {
         self._late = Some(late);
+    }
+
+    /// Keeps `patches` until the GPU ran the page-table copies reading this memory.
+    pub(crate) fn keep_page_patches(&mut self, patches: super::pages::PagePatchPublished) {
+        self._page_patches = Some(patches);
     }
 }
 
@@ -3680,6 +3687,7 @@ impl MetalTexture {
         };
         type Band = Option<(std::ops::Range<u32>, std::ops::Range<usize>)>;
         let mut changed_pages: Vec<(usize, usize, usize, u64)> = Vec::new();
+        let mut unmapped_pages: Vec<(usize, usize, usize)> = Vec::new();
         let mut plan: Vec<(usize, Band)> = Vec::new();
         let mut first_upload_subs: Vec<usize> = Vec::new();
         if is_tracked {
@@ -3693,9 +3701,30 @@ impl MetalTexture {
                     st.unmapped.insert(p);
                 }
             }
+            let min_mip = {
+                let v = self.min_viewed_mip.load(Ordering::Acquire);
+                if v == u8::MAX || u32::from(v) >= mips { 0 } else { u32::from(v) }
+            };
             if !tried && copy.is_empty() {
-                st.hashes.fill(1);
-                st.page_hashes.fill(1);
+                // Only mark viewed mips as zero/unmapped; leave finer unviewed mips
+                // at sentinel `0` so lowering `min_viewed_mip` later still inspects them.
+                for sub in 0..sub_count {
+                    if (sub as u32 % mips) >= min_mip {
+                        st.hashes[sub] = 1;
+                        let (a, b) = span(sub);
+                        let p0 = (memory + a) / page;
+                        let p1 = (memory + b).div_ceil(page);
+                        for p in p0..p1 {
+                            if p >= first_page && p - first_page < num_pages {
+                                let pi = p - first_page;
+                                let (olo, ohi) = page_range(pi);
+                                if olo >= a && ohi <= b {
+                                    st.page_hashes[pi] = 1;
+                                }
+                            }
+                        }
+                    }
+                }
                 self.tried.store(true, Ordering::Relaxed);
                 self.uploading.store(false, Ordering::Release);
                 TILED.with(|buf| {
@@ -3706,13 +3735,37 @@ impl MetalTexture {
                 });
                 return;
             }
-            let min_mip = {
-                let v = self.min_viewed_mip.load(Ordering::Acquire);
-                if v == u8::MAX || u32::from(v) >= mips { 0 } else { u32::from(v) }
-            };
+            // If `take_split` consumed dirty writes into finer mips (`mip < min_mip`)
+            // while they were clamped out, invalidate their hashes so revealing those
+            // mips later never misses the streamed data.
+            if tried && min_mip > 0 && (!copy.is_empty() || !zero.is_empty()) {
+                for sub in 0..sub_count {
+                    if (sub as u32 % mips) >= min_mip {
+                        continue;
+                    }
+                    let (a, b) = span(sub);
+                    let (a0, b0) = (memory + a, memory + b);
+                    if copy.iter().chain(zero).any(|&(f, e)| f < b0 && a0 < e) {
+                        st.hashes[sub] = 0;
+                        let p0 = a0 / page;
+                        let p1 = b0.div_ceil(page);
+                        for p in p0..p1 {
+                            if p >= first_page && p - first_page < num_pages {
+                                let pi = p - first_page;
+                                let (olo, ohi) = page_range(pi);
+                                if olo >= a && ohi <= b {
+                                    st.page_hashes[pi] = 0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             // On re-uploads, hash each touched 64 KiB page slice belonging to this
             // texture first so false-dirty, shared-page and unchanged re-faults
-            // skip detiling and GPU blits altogether.
+            // skip detiling and GPU blits altogether. Unmapped pages are tracked
+            // separately and excluded from `real_changed` so partial stream-out
+            // never blits black row bands over already-uploaded GPU textures.
             let real_changed: Vec<(usize, usize)> = if tried {
                 let mut dirty_pis: Vec<usize> = Vec::new();
                 for &(f, e) in copy.iter().chain(zero) {
@@ -3737,17 +3790,19 @@ impl MetalTexture {
                         if off_lo >= off_hi {
                             continue;
                         }
-                        let new_hash = if st.unmapped.contains(&p) {
-                            1
-                        } else {
-                            crate::host::copy_mapped(
-                                tiled[off_lo..off_hi].as_mut_ptr(),
-                                (memory + off_lo) as *const u8,
-                                off_hi - off_lo,
-                                false,
-                            );
-                            verify_page_hash(&tiled[off_lo..off_hi], st.page_hashes[pi], fast, &mut zero_hits)
-                        };
+                        if st.unmapped.contains(&p) {
+                            if st.page_hashes[pi] != 1 {
+                                unmapped_pages.push((pi, off_lo, off_hi));
+                            }
+                            continue;
+                        }
+                        crate::host::copy_mapped(
+                            tiled[off_lo..off_hi].as_mut_ptr(),
+                            (memory + off_lo) as *const u8,
+                            off_hi - off_lo,
+                            false,
+                        );
+                        let new_hash = verify_page_hash(&tiled[off_lo..off_hi], st.page_hashes[pi], fast, &mut zero_hits);
                         if st.page_hashes[pi] == new_hash {
                             continue;
                         }
@@ -3768,6 +3823,19 @@ impl MetalTexture {
             } else {
                 Vec::new()
             };
+            if !unmapped_pages.is_empty() {
+                for &(pi, olo, ohi) in &unmapped_pages {
+                    st.page_hashes[pi] = 1;
+                    for sub in 0..sub_count {
+                        if st.hashes[sub] > 1 {
+                            let (a, b) = span(sub);
+                            if olo < b && a < ohi {
+                                st.hashes[sub] = 2;
+                            }
+                        }
+                    }
+                }
+            }
             // Nothing changed and every viewed subresource has its first
             // upload's hash: the plan below would come out empty.
             if tried
