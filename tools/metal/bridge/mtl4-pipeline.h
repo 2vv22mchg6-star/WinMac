@@ -494,7 +494,7 @@ static long compiler_xpc_default_jobs(long ncpu, u64 mem_bytes, u64 ws_bytes, in
     if (ncpu < 1) ncpu = 1;
     int low_mem = host_is_low_mem(mem_bytes, ws_bytes);
     if (low_mem) {
-        long def = prebuild ? 4 : 2;
+        long def = prebuild ? 4 : 3;
         if (def > ncpu) def = ncpu;
         if (def < 1) def = 1;
         return def;

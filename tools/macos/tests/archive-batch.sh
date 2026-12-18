@@ -70,7 +70,7 @@ int main(int argc, char **argv)
         assert(!external_cache_path([sneaky_repo stringByAppendingPathComponent:@"cache"]));
 
         // RAM-scaled compiler XPC concurrency defaults across 16 GB, 24 GB, and 64 GB tiers.
-        assert(compiler_xpc_default_jobs(10, 16ull << 30, 10ull << 30, 0) == 2);
+        assert(compiler_xpc_default_jobs(10, 16ull << 30, 10ull << 30, 0) == 3);
         assert(compiler_xpc_default_jobs(10, 16ull << 30, 10ull << 30, 1) == 4);
         assert(compiler_xpc_default_jobs(10, 24ull << 30, 16ull << 30, 0) == 5);
         assert(compiler_xpc_default_jobs(10, 24ull << 30, 16ull << 30, 1) == 7);
