@@ -483,3 +483,47 @@ fn f16_lean_and_native_f16_reduce_instruction_count() {
         native.shape.instructions
     );
 }
+
+#[test]
+fn native_f16_lowers_clamped_and_fast_minmax_ops() {
+    // v_fma_f16 v0, v1, v2, v3 clamp (VOP3 0x34B, bit 15 clamp)
+    let fma_clamp: [u32; 2] = [0xD74B_8000, 0x101 | (0x102 << 9) | (0x103 << 18)];
+    let base_c = lowered(&fma_clamp, Mac::default());
+    let native_c = lowered(&fma_clamp, Mac { native_f16: true, ..Mac::default() });
+    assert!(
+        native_c.shape.instructions + 10 < base_c.shape.instructions,
+        "native_f16 should lower clamped v_fma_f16 natively: {} -> {}",
+        base_c.shape.instructions,
+        native_c.shape.instructions
+    );
+    // v_max_f16 v0, v1, v2 (VOP3 0x139)
+    let max_f16: [u32; 2] = [0xD539_0000, 0x101 | (0x102 << 9)];
+    let base_m = lowered(&max_f16, Mac { native_f16: true, ..Mac::default() });
+    let fast_m = lowered(&max_f16, Mac { native_f16: true, fast_minmax: true, ..Mac::default() });
+    assert!(
+        fast_m.shape.instructions + 10 < base_m.shape.instructions,
+        "native_f16 + fast_minmax should lower v_max_f16 natively: {} -> {}",
+        base_m.shape.instructions,
+        fast_m.shape.instructions
+    );
+    // v_pk_fma_f16 v0, v1, v2, v3 clamp (VOP3P 0x00E, bit 15 clamp)
+    let pk_fma_clamp: [u32; 2] = [0xCC0E_8000, 0x101 | (0x102 << 9) | (0x103 << 18)];
+    let base_p = lowered(&pk_fma_clamp, Mac::default());
+    let native_p = lowered(&pk_fma_clamp, Mac { native_f16: true, ..Mac::default() });
+    assert!(
+        native_p.shape.instructions + 20 < base_p.shape.instructions,
+        "native_f16 should lower clamped v_pk_fma_f16 natively: {} -> {}",
+        base_p.shape.instructions,
+        native_p.shape.instructions
+    );
+    // v_pk_max_f16 v0, v1, v2 (VOP3P 0x012)
+    let pk_max: [u32; 2] = [0xCC12_0000, 0x101 | (0x102 << 9)];
+    let base_pm = lowered(&pk_max, Mac { native_f16: true, ..Mac::default() });
+    let fast_pm = lowered(&pk_max, Mac { native_f16: true, fast_minmax: true, ..Mac::default() });
+    assert!(
+        fast_pm.shape.instructions + 20 < base_pm.shape.instructions,
+        "native_f16 + fast_minmax should lower v_pk_max_f16 natively: {} -> {}",
+        base_pm.shape.instructions,
+        fast_pm.shape.instructions
+    );
+}

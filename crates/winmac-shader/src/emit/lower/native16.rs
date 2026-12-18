@@ -66,20 +66,31 @@ impl Lower<'_> {
         self.s.op(self.cur, "tertiary.f16", Attr::ReadNone, ht, 46, &[a, b, c])
     }
 
+    /// Clamps a `half` to `[0, 1]` (`dx.op.unary.f16`, Saturate = 7).
+    pub(super) fn saturate_half(&mut self, x: V) -> V {
+        let ht = self.s.m.half();
+        self.s.op(self.cur, "unary.f16", Attr::ReadNone, ht, 7, &[x])
+    }
+
+    /// Maximum (`max`) or minimum of two halves (`dx.op.binary.f16`, FMax = 35, FMin = 36).
+    pub(super) fn max_min_half(&mut self, max: bool, a: V, b: V) -> V {
+        let ht = self.s.m.half();
+        self.s.op(self.cur, "binary.f16", Attr::ReadNone, ht, if max { 35 } else { 36 }, &[a, b])
+    }
+
     /// Scalar native binary16 lowering for [`Lower::valu16`]. Returns `None`
     /// when the instruction is not eligible for native binary16 arithmetic.
     pub(super) fn try_native16_scalar(&mut self, inst: &Inst, name: &str, guard: Option<V>) -> Option<Result<(), Why>> {
         let Fields::Valu(v) = &inst.fields else {
             return None;
         };
-        if !(self.native16()
-            && v.omod == 0
-            && !v.clamp
-            && matches!(
-                name,
-                "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16" | "v_fma_f16" | "v_fmac_f16"
-            ))
-        {
+        let is_arith = matches!(
+            name,
+            "v_add_f16" | "v_sub_f16" | "v_subrev_f16" | "v_mul_f16" | "v_fma_f16" | "v_fmac_f16"
+        );
+        let is_minmax = self.x.mac.fast_minmax
+            && matches!(name, "v_min_f16" | "v_max_f16" | "v_min3_f16" | "v_max3_f16" | "v_med3_f16");
+        if !(self.native16() && v.omod == 0 && (is_arith || is_minmax)) {
             return None;
         }
         Some(self.lower_native16_scalar(inst, name, guard))
@@ -95,11 +106,30 @@ impl Lower<'_> {
             Ok(l.half_with(h, v.abs >> k & 1 != 0, v.neg >> k & 1 != 0))
         };
         let (a, b) = (half(self, 0)?, half(self, 1)?);
-        let r = match name {
+        let mut r = match name {
             "v_add_f16" => self.s.m.bin(c, Bin::Add, a, b),
             "v_sub_f16" => self.s.m.bin(c, Bin::Sub, a, b),
             "v_subrev_f16" => self.s.m.bin(c, Bin::Sub, b, a),
             "v_mul_f16" => self.s.m.bin(c, Bin::Mul, a, b),
+            "v_max_f16" => self.max_min_half(true, a, b),
+            "v_min_f16" => self.max_min_half(false, a, b),
+            "v_max3_f16" => {
+                let d = half(self, 2)?;
+                let t = self.max_min_half(true, a, b);
+                self.max_min_half(true, t, d)
+            }
+            "v_min3_f16" => {
+                let d = half(self, 2)?;
+                let t = self.max_min_half(false, a, b);
+                self.max_min_half(false, t, d)
+            }
+            "v_med3_f16" => {
+                let d = half(self, 2)?;
+                let hi = self.max_min_half(true, a, b);
+                let lo = self.max_min_half(false, a, b);
+                let mid = self.max_min_half(false, hi, d);
+                self.max_min_half(true, lo, mid)
+            }
             _ => {
                 let acc = if name == "v_fmac_f16" {
                     // The accumulator is the destination's half that is written.
@@ -122,6 +152,9 @@ impl Lower<'_> {
                 self.fma_half(a, b, acc)
             }
         };
+        if v.clamp {
+            r = self.saturate_half(r);
+        }
         let bits = self.bits_of(r);
         self.write_half(inst, bits, guard)
     }
@@ -136,10 +169,9 @@ impl Lower<'_> {
         float: bool,
         guard: Option<V>,
     ) -> Option<Result<(), Why>> {
-        let Fields::Valu(v) = &inst.fields else {
-            return None;
-        };
-        if !(float && !v.clamp && matches!(op, "add_f16" | "mul_f16" | "fma_f16" | "fmac_f16") && self.native16()) {
+        let is_arith = matches!(op, "add_f16" | "mul_f16" | "fma_f16" | "fmac_f16");
+        let is_minmax = self.x.mac.fast_minmax && matches!(op, "min_f16" | "max_f16");
+        if !(float && (is_arith || is_minmax) && self.native16()) {
             return None;
         }
         Some(self.lower_native16_packed(inst, op, n, guard))
@@ -162,11 +194,16 @@ impl Lower<'_> {
                 let neg = if high { v.neg_hi } else { v.neg };
                 xs.push(self.half_with(h, false, neg >> k & 1 != 0));
             }
-            let r = match op {
+            let mut r = match op {
                 "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
                 "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
+                "max_f16" => self.max_min_half(true, xs[0], xs[1]),
+                "min_f16" => self.max_min_half(false, xs[0], xs[1]),
                 _ => self.fma_half(xs[0], xs[1], xs[2]),
             };
+            if v.clamp {
+                r = self.saturate_half(r);
+            }
             halves.push(self.bits_of(r));
         }
         let k16 = self.s.m.i32(16);
