@@ -183,6 +183,11 @@ private let originalFolder: String? = {
     return "'" + folder.replacingOccurrences(of: "'", with: "'\\''") + "'"
 }()
 
+private struct LoaderCheck: Equatable, Sendable {
+    let url: URL
+    let problem: String?
+}
+
 struct SetupGuide: View {
     @ObservedObject var s: Session
     let showSession: () -> Void
@@ -192,6 +197,7 @@ struct SetupGuide: View {
     @State private var expand = false
     @State private var confirmFSR = false
     @State private var confirmARM64 = false
+    @State private var loaderCheck: LoaderCheck?
     // The optional FSR 4 step was put off. It stays on this page as one line and can be installed any time.
     @AppStorage("fsrSkipped") private var fsrSkipped = false
     @AppStorage("arm64Skipped") private var arm64Skipped = false
@@ -215,6 +221,8 @@ struct SetupGuide: View {
         let crossArch = s.arm64CrossArch
         let supported = Settings.arm64Supported
         let activeGptk = s.arm64Dmg ?? s.dmg ?? prerequisites?.autoGptk
+        let activeLoader = s.arm64Loader ?? prerequisites?.autoLoader
+        let loaderTaskID = (installed || !supported) ? "" : "\(revision):\(activeLoader?.path ?? "")"
         Panel {
             HStack {
                 Text("Native ARM64 Wine").font(.title3.bold())
@@ -257,8 +265,9 @@ struct SetupGuide: View {
                     .fixedSize(horizontal: false, vertical: true)
                 if let info = prerequisites {
                     let space = (info.freeGB ?? 20) >= 20 || installed
-                    let hasLoader = s.arm64Loader != nil || info.autoLoader != nil
-                    let hasSigning = hasLoader || info.signingMatch != nil || s.arm64Profile != nil
+                    let loader = s.arm64Loader ?? info.autoLoader
+                    let loaderValid = loader != nil && loaderCheck?.url == loader && loaderCheck?.problem == nil
+                    let hasSigning = loader != nil ? loaderValid : (info.signingMatch != nil || s.arm64Profile != nil)
                     row("Xcode Command Line Tools", info.tools)
                     if !info.tools { command("xcode-select --install") }
                     row("Homebrew", info.brew)
@@ -277,8 +286,20 @@ struct SetupGuide: View {
                         }
                     }
                     Divider()
-                    if let loader = s.arm64Loader ?? info.autoLoader {
-                        row("Pre-signed wine.app loader: \(loader.lastPathComponent)", true)
+                    if let loader {
+                        if loaderCheck?.url != loader {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.small)
+                                Text("Checking wine.app loader: \(loader.lastPathComponent)…")
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else if let problem = loaderCheck?.problem {
+                            row("Incompatible wine.app loader: \(loader.lastPathComponent)", false)
+                            Text(problem)
+                                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            row("Pre-signed wine.app loader: \(loader.lastPathComponent)", true)
+                        }
                     } else if let match = info.signingMatch {
                         row("Self-signing ready: \(match)", true)
                     } else if let prof = s.arm64Profile {
@@ -322,6 +343,15 @@ struct SetupGuide: View {
                     ProgressView("Checking ARM64 prerequisites…")
                 }
             }
+        }
+        .task(id: loaderTaskID) {
+            guard !installed, supported, let loader = s.arm64Loader ?? prerequisites?.autoLoader else {
+                loaderCheck = nil
+                return
+            }
+            loaderCheck = nil
+            let problem = await Task.detached { Settings.arm64LoaderProblem(root: root, loader: loader) }.value
+            if !Task.isCancelled { loaderCheck = LoaderCheck(url: loader, problem: problem) }
         }
         .alert(installed ? "Update Native ARM64 Wine?" : "Install Native ARM64 Wine?", isPresented: $confirmARM64) {
             Button("Cancel", role: .cancel) {}

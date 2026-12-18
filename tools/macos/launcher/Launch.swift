@@ -817,6 +817,31 @@ struct Settings: Codable {
         p.environment = env
         return p
     }
+
+    /// Validates a pre-signed ARM64 wine.app or .zip via tools/macos/build-wine-arm64.sh --check-loader.
+    /// Returns nil when valid, or the script's stderr diagnostic on failure.
+    static func arm64LoaderProblem(root: URL, loader: URL) -> String? {
+        let script = root.appendingPathComponent("tools/macos/build-wine-arm64.sh")
+        guard FileManager.default.fileExists(atPath: script.path) else { return nil }
+        let p = Process()
+        let err = Pipe()
+        p.currentDirectoryURL = root
+        p.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        p.arguments = [script.path, "--check-loader", loader.path]
+        p.environment = baseEnvironment
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = err
+        do { try p.run() } catch { return error.localizedDescription }
+        let data = err.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard p.terminationStatus != 0 else { return nil }
+        let msg = String(decoding: data, as: UTF8.self)
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+        return msg.isEmpty ? "wine.app loader check failed (exit \(p.terminationStatus))" : msg
+    }
 }
 
 // A trusted local wrapper can seed a separate set of launcher preferences.

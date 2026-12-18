@@ -793,6 +793,21 @@ struct LauncherTests {
         let fakeProf = temp.appendingPathComponent("test.provisionprofile")
         let arm64Run = try run(Settings.arm64SetupProcess(root: repo, dmg: image, signedLoader: fakeLoader, profile: fakeProf))
         precondition(arm64Run == "\(image.path)\n\(fakeLoader.path)\n\(fakeProf.path)\n", arm64Run)
+
+        let checkScript = scripts.appendingPathComponent("build-wine-arm64.sh")
+        try """
+        if [[ "${1:-}" == "--check-loader" && "$(basename "${2:-}")" == "good-wine.app" ]]; then
+            echo "valid signed ARM64 wine.app loader: $2"
+            exit 0
+        fi
+        echo "wine.app was linked against macOS SDK 12.0 (< 13.0): ${2:-}" >&2
+        exit 1
+        """.write(to: checkScript, atomically: true, encoding: .utf8)
+        let goodLoader = temp.appendingPathComponent("good-wine.app")
+        let badLoader = temp.appendingPathComponent("bad-wine.app")
+        precondition(Settings.arm64LoaderProblem(root: repo, loader: goodLoader) == nil)
+        let badProblem = Settings.arm64LoaderProblem(root: repo, loader: badLoader)
+        precondition(badProblem?.contains("macOS SDK 12.0 (< 13.0)") == true, badProblem ?? "nil")
         print("Launcher tests passed with \(given.count) replacements of a folder given")
     }
 }
