@@ -455,6 +455,7 @@ static double pool_gib(NSMutableArray<id<MTLHeap>> *pool, int *n)
 // GPU memory and residency summary, reported on GPU errors and refused wraps.
 // The alias pool's placement heaps alive now and their bytes (entry 21; WINMAC_METAL_ALIAS_SHARE).
 static _Atomic long long placed_heaps, placed_heap_bytes;
+static id<MTLBuffer> rt_diag_buf;
 static void say_memory(const char *when)
 {
     int nt = 0, nr = 0, nb = 0;
@@ -469,6 +470,13 @@ static void say_memory(const char *when)
     fprintf(stderr, "winmac_metal: memory at %s: device %.1f GiB allocated of %.1f GiB working set; residency set %.1f GiB in %llu allocations\n",
             when, device.currentAllocatedSize / 1073741824.0, device.recommendedMaxWorkingSetSize / 1073741824.0,
             resident / 1073741824.0, count);
+    if (rt_diag_buf) {
+        const uint32_t *rd = (const uint32_t *)rt_diag_buf.contents;
+        if (rd[0] || rd[1] || rd[2] || rd[3] || rd[4] || rd[5]) {
+            fprintf(stderr, "winmac_metal: rt sanitize (total): plain16_oob=%u plain32_oob=%u bad_quant=%u packed_oob=%u bad_float3=%u bad_tri_inf_huge=%u\n",
+                    rd[0], rd[1], rd[2], rd[3], rd[4], rd[5]);
+        }
+    }
 }
 
 // WINMAC_METAL_CPU_TIMES=1: time spent waiting for the residency lock and adding in make_resident, and committing the set in submit.
@@ -4613,7 +4621,7 @@ enum {
     K_BUILD_TOP = 30, // structure, usage, scratch bytes, instance buffer, offset, count buffer, offset, most instances
     K_RT_VIEW = 31, // top-level structure, counts buffer (0: none), offset, width | height << 32, centre x | y, half span | top z,
                     // low z | high z (float bits): the map of WINMAC_METAL_RT_VIEW into the view texture
-    K_RT_DECODE = 32, // pass (0: packed indices, 1: quantised positions), source buffer, offset, output buffer, offset,
+    K_RT_DECODE = 32, // pass (0: packed indices, 1: quantised positions, 2: plain 16-bit indices, 3: plain 32-bit indices, 4: float3 positions), source buffer, offset, output buffer, offset,
                       // count (triangles, vertices), argument (corner swap, stride), most (the vertices an index may name; 0: any),
                       // the buffer unmapped title memory resolves to (0: none; from such a source every read is 0):
                       // a console input format decoded for the build that follows (rt_decode)
@@ -5898,9 +5906,12 @@ static const char *const RT_DECODE_SOURCE =
     "    return i < a.limit ? src[i] : 0u;\n"
     "}\n"
     "static inline uint u16at(const device uint *src, constant Args &a, uint o) {\n"
-    "    return (word(src, a, o & ~3u) >> ((o & 2u) * 8u)) & 0xFFFFu;\n"
+    "    uint abs_b = a.bias + o;\n"
+    "    uint i = abs_b >> 2;\n"
+    "    uint w = i < a.limit ? src[i] : 0u;\n"
+    "    return (w >> ((abs_b & 2u) * 8u)) & 0xFFFFu;\n"
     "}\n"
-    "static uint3 corners(const device uint *src, constant Args &a, uint t, uint first, uint words) {\n"
+    "static uint3 corners(const device uint *src, constant Args &a, uint t, uint first, uint words, device atomic_uint *diag) {\n"
     "    if (t >= a.count || t >= words) return uint3(0u);\n"
     "    uint tri = word(src, a, first + 4u * t);\n"
     "    uint rec = 12u + 16u * (tri >> 21);\n"
@@ -5909,22 +5920,28 @@ static const char *const RT_DECODE_SOURCE =
     "    uint c0 = tri & 0x7Fu, c1 = (tri >> 7) & 0x7Fu, c2 = (tri >> 14) & 0x7Fu;\n"
     "    if (a.arg != 0u) { uint c = c0; c0 = c2; c2 = c; }\n"
     "    uint3 i = uint3(u16at(src, a, at + 2u * (base + c0)), u16at(src, a, at + 2u * (base + c1)), u16at(src, a, at + 2u * (base + c2)));\n"
-    "    return (a.most != 0u && any(i >= uint3(a.most))) ? uint3(0u) : i;\n"
+    "    if (a.most != 0u && any(i >= uint3(a.most))) {\n"
+    "        atomic_fetch_add_explicit(&diag[3], 1u, memory_order_relaxed);\n"
+    "        return uint3(0u);\n"
+    "    }\n"
+    "    return i;\n"
     "}\n"
     "kernel void rt_indices(const device uint *src [[buffer(0)]], device uint *out [[buffer(1)]],\n"
-    "                       constant Args &a [[buffer(2)]], uint p [[thread_position_in_grid]]) {\n"
+    "                       constant Args &a [[buffer(2)]], device atomic_uint *diag [[buffer(3)]],\n"
+    "                       uint p [[thread_position_in_grid]]) {\n"
     "    if (2u * p >= a.count) return;\n"
     "    uint blocks = word(src, a, 0u) & 0x1FFFFu;\n"
     "    uint words = word(src, a, 4u);\n"
     "    uint first = 12u + 16u * blocks;\n"
-    "    uint3 x = corners(src, a, 2u * p, first, words);\n"
-    "    uint3 y = corners(src, a, 2u * p + 1u, first, words);\n"
+    "    uint3 x = corners(src, a, 2u * p, first, words, diag);\n"
+    "    uint3 y = corners(src, a, 2u * p + 1u, first, words, diag);\n"
     "    out[3u * p] = x.x | (x.y << 16);\n"
     "    out[3u * p + 1u] = x.z | (y.x << 16);\n"
     "    out[3u * p + 2u] = y.y | (y.z << 16);\n"
     "}\n"
     "kernel void rt_positions(const device uint *src [[buffer(0)]], device uint *out [[buffer(1)]],\n"
-    "                         constant Args &a [[buffer(2)]], uint v [[thread_position_in_grid]]) {\n"
+    "                         constant Args &a [[buffer(2)]], device atomic_uint *diag [[buffer(3)]],\n"
+    "                         uint v [[thread_position_in_grid]]) {\n"
     "    if (v >= a.count) return;\n"
     "    float3 offset = float3(as_type<float>(word(src, a, 0u)), as_type<float>(word(src, a, 4u)), as_type<float>(word(src, a, 8u)));\n"
     "    uint mode = word(src, a, 12u);\n"
@@ -5934,13 +5951,87 @@ static const char *const RT_DECODE_SOURCE =
     "    float3 m = q * scale;\n"
     "    float3 p = m + offset;\n"
     "    float3 o = mode == 0u ? p.zyx : (mode == 1u ? p.yzx : p);\n"
-    "    out[3u * v] = as_type<uint>(o.x);\n"
-    "    out[3u * v + 1u] = as_type<uint>(o.y);\n"
-    "    out[3u * v + 2u] = as_type<uint>(o.z);\n"
+    "    if (!all(isfinite(o)) || any(abs(o) > 100000.0f)) {\n"
+    "        atomic_fetch_add_explicit(&diag[2], 1u, memory_order_relaxed);\n"
+    "        out[3u * v] = 0x7FC00000u;\n"
+    "        out[3u * v + 1u] = 0x7FC00000u;\n"
+    "        out[3u * v + 2u] = 0x7FC00000u;\n"
+    "    } else {\n"
+    "        out[3u * v] = as_type<uint>(o.x);\n"
+    "        out[3u * v + 1u] = as_type<uint>(o.y);\n"
+    "        out[3u * v + 2u] = as_type<uint>(o.z);\n"
+    "    }\n"
+    "}\n"
+    "static uint3 plain16_tri(const device uint *src, constant Args &a, uint t, device atomic_uint *diag) {\n"
+    "    if (t >= a.count) return uint3(0u);\n"
+    "    uint o = 6u * t;\n"
+    "    uint3 i = uint3(u16at(src, a, o), u16at(src, a, o + 2u), u16at(src, a, o + 4u));\n"
+    "    if (a.most != 0u && any(i >= uint3(a.most))) {\n"
+    "        atomic_fetch_add_explicit(&diag[0], 1u, memory_order_relaxed);\n"
+    "        return uint3(0u);\n"
+    "    }\n"
+    "    return i;\n"
+    "}\n"
+    "kernel void rt_plain_indices16(const device uint *src [[buffer(0)]], device uint *out [[buffer(1)]],\n"
+    "                               constant Args &a [[buffer(2)]], device atomic_uint *diag [[buffer(3)]],\n"
+    "                               uint p [[thread_position_in_grid]]) {\n"
+    "    if (2u * p >= a.count) return;\n"
+    "    uint3 x = plain16_tri(src, a, 2u * p, diag);\n"
+    "    uint3 y = plain16_tri(src, a, 2u * p + 1u, diag);\n"
+    "    out[3u * p] = x.x | (x.y << 16);\n"
+    "    out[3u * p + 1u] = x.z | (y.x << 16);\n"
+    "    out[3u * p + 2u] = y.y | (y.z << 16);\n"
+    "}\n"
+    "kernel void rt_plain_indices32(const device uint *src [[buffer(0)]], device uint *out [[buffer(1)]],\n"
+    "                               constant Args &a [[buffer(2)]], device atomic_uint *diag [[buffer(3)]],\n"
+    "                               uint t [[thread_position_in_grid]]) {\n"
+    "    if (t >= a.count) return;\n"
+    "    uint o = 12u * t;\n"
+    "    uint3 i = uint3(word(src, a, o), word(src, a, o + 4u), word(src, a, o + 8u));\n"
+    "    if (a.most != 0u && any(i >= uint3(a.most))) {\n"
+    "        atomic_fetch_add_explicit(&diag[1], 1u, memory_order_relaxed);\n"
+    "        i = uint3(0u);\n"
+    "    }\n"
+    "    out[3u * t] = i.x;\n"
+    "    out[3u * t + 1u] = i.y;\n"
+    "    out[3u * t + 2u] = i.z;\n"
+    "}\n"
+    "kernel void rt_float3_positions(const device uint *src [[buffer(0)]], device uint *out [[buffer(1)]],\n"
+    "                                constant Args &a [[buffer(2)]], device atomic_uint *diag [[buffer(3)]],\n"
+    "                                uint v [[thread_position_in_grid]]) {\n"
+    "    if (v >= a.count) return;\n"
+    "    uint base = a.arg * v;\n"
+    "    uint ux = word(src, a, base);\n"
+    "    uint uy = word(src, a, base + 4u);\n"
+    "    uint uz = word(src, a, base + 8u);\n"
+    "    float3 p = float3(as_type<float>(ux), as_type<float>(uy), as_type<float>(uz));\n"
+    "    if (!all(isfinite(p)) || any(abs(p) > 100000.0f)) {\n"
+    "        atomic_fetch_add_explicit(&diag[4], 1u, memory_order_relaxed);\n"
+    "        out[3u * v] = 0x7FC00000u;\n"
+    "        out[3u * v + 1u] = 0x7FC00000u;\n"
+    "        out[3u * v + 2u] = 0x7FC00000u;\n"
+    "    } else {\n"
+    "        out[3u * v] = ux;\n"
+    "        out[3u * v + 1u] = uy;\n"
+    "        out[3u * v + 2u] = uz;\n"
+    "    }\n"
     "}\n";
+#define WINMAC_HAVE_RT_DIAG 1
+static id<MTLBuffer> rt_diag_buffer(void)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        rt_diag_buf = [device newBufferWithLength:64 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+        if (rt_diag_buf) {
+            memset(rt_diag_buf.contents, 0, 64);
+            make_resident(rt_diag_buf);
+        }
+    });
+    return rt_diag_buf;
+}
 static id<MTLComputePipelineState> rt_decode_pipeline(u64 pass)
 {
-    static id<MTLComputePipelineState> made[2];
+    static id<MTLComputePipelineState> made[5];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
@@ -5948,14 +6039,14 @@ static id<MTLComputePipelineState> rt_decode_pipeline(u64 pass)
         opts.mathMode = MTLMathModeSafe;
         id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:RT_DECODE_SOURCE] options:opts error:&e];
         if (!l) fprintf(stderr, "winmac_metal: the structure inputs' decode library failed: %s\n", e.localizedDescription.UTF8String ?: "?");
-        static const char *const names[2] = { "rt_indices", "rt_positions" };
-        for (int i = 0; i < 2; i++) {
+        static const char *const names[5] = { "rt_indices", "rt_positions", "rt_plain_indices16", "rt_plain_indices32", "rt_float3_positions" };
+        for (int i = 0; i < 5; i++) {
             id<MTLFunction> f = [l newFunctionWithName:[NSString stringWithUTF8String:names[i]]];
             made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
             if (!made[i]) fprintf(stderr, "winmac_metal: the decode pipeline %s failed: %s\n", names[i], e.localizedDescription.UTF8String ?: "?");
         }
     });
-    return pass < 2 ? made[pass] : nil;
+    return pass < 5 ? made[pass] : nil;
 }
 
 // WINMAC_METAL_RT_POSITIONS_MB: a bottom level's copy of its triangles' positions for the replacements that read the
@@ -6008,7 +6099,8 @@ static const char *const RT_POSITIONS_SOURCE =
     "    return a.index_size == 2u ? (w >> ((b & 2u) * 8u)) & 0xFFFFu : w;\n"
     "}\n"
     "kernel void rt_positions(const device uint *vb [[buffer(0)]], const device uint *ib [[buffer(1)]], const device float *tf [[buffer(2)]],\n"
-    "                         device uint *out [[buffer(3)]], constant Args &a [[buffer(4)]], uint t [[thread_position_in_grid]]) {\n"
+    "                         device uint *out [[buffer(3)]], constant Args &a [[buffer(4)]], device atomic_uint *diag [[buffer(5)]],\n"
+    "                         uint t [[thread_position_in_grid]]) {\n"
     "    if (t >= a.triangles) return;\n"
     "    uint at = (a.area + 36u * (a.first + t)) >> 2;\n"
     "    for (uint c = 0u; c < 3u; c++) {\n"
@@ -6019,6 +6111,9 @@ static const char *const RT_POSITIONS_SOURCE =
     "            q.y = dot(float3(tf[4], tf[5], tf[6]), p) + tf[7];\n"
     "            q.z = dot(float3(tf[8], tf[9], tf[10]), p) + tf[11];\n"
     "            p = q;\n"
+    "        }\n"
+    "        if (any(isinf(p)) || any(abs(p) > 100000.0f)) {\n"
+    "            atomic_fetch_add_explicit(&diag[5], 1u, memory_order_relaxed);\n"
     "        }\n"
     "        out[at + 3u * c] = as_type<uint>(p.x);\n"
     "        out[at + 3u * c + 1u] = as_type<uint>(p.y);\n"
@@ -8125,12 +8220,14 @@ static NTSTATUS submit(void *p)
                 break;
             }
             case K_RT_DECODE: {
-                if (len != 10 || o[0] > 1 || !o[1] || !o[3]) { ok = 0; break; }
+                if (len != 10 || o[0] > 4 || !o[1] || !o[3]) { ok = 0; break; }
                 id<MTLComputePipelineState> dp = rt_decode_pipeline(o[0]);
                 __unsafe_unretained id<MTLBuffer> dsrc = OBJ(o[1]), dout = OBJ(o[3]);
-                // A pair of triangles is 12 bytes of output, and so is a vertex.
-                u64 dthreads = o[0] == 0 ? (o[5] + 1) / 2 : o[5];
+                // A pair of 16-bit triangles is 12 bytes of output, as is one vertex or one 32-bit triangle.
+                u64 dthreads = (o[0] == 0 || o[0] == 2) ? (o[5] + 1) / 2 : o[5];
                 if (!dp || !dthreads) break;
+                id<MTLBuffer> rdiag = rt_diag_buffer();
+                if (!rdiag) { ok = 0; break; }
                 // The source is bound on 16 bytes and the rest is the kernel's bias.
                 u64 dat = o[2] & ~15ull;
                 if (o[2] >= dsrc.length || o[4] % 4 || o[4] + 12 * dthreads > dout.length || o[5] > 0xffffffffull) { ok = 0; break; }
@@ -8145,8 +8242,9 @@ static NTSTATUS submit(void *p)
                 GT_OWN(GT_DECODE + o[0])
                 COMPUTE
                 GT_OWNED(GT_DECODE + o[0])
+                static const char *const dnames[5] = { "indices", "positions", "plain16", "plain32", "float3" };
                 if (enc_notes && !enc_is_decode) { ENC_NOTED(compute, 'D') enc_is_decode = 1; }
-                if (enc_note && enc_is_decode) [enc_note appendFormat:@" [%s at %llu: %llu from %llu (bound at %llu, %llu words) of %lu%s, to %llu of %lu, argument %llu, most %llu]", o[0] ? "positions" : "indices", at, o[5], o[2], dat, dlimit, (unsigned long)dsrc.length, dlimit ? "" : " UNMAPPED", o[4], (unsigned long)dout.length, o[6], o[7]];
+                if (enc_note && enc_is_decode) [enc_note appendFormat:@" [%s at %llu: %llu from %llu (bound at %llu, %llu words) of %lu%s, to %llu of %lu, argument %llu, most %llu]", dnames[o[0]], at, o[5], o[2], dat, dlimit, (unsigned long)dsrc.length, dlimit ? "" : " UNMAPPED", o[4], (unsigned long)dout.length, o[6], o[7]];
                 int independent = rt_overlap && rt_independent(&rt_run, GT_DECODE + o[0], o[3],
                     o[4], o[4] + 12 * dthreads, o[1] == o[3]);
                 if (!independent) {
@@ -8157,6 +8255,7 @@ static NTSTATUS submit(void *p)
                 [compute setBuffer:dsrc offset:dat atIndex:0];
                 [compute setBuffer:dout offset:o[4] atIndex:1];
                 [compute setBytes:&da length:sizeof da atIndex:2];
+                [compute setBuffer:rdiag offset:0 atIndex:3];
                 [compute dispatchThreadgroups:MTLSizeMake((dthreads + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                 // The builds that follow read what this wrote: they are in an encoder of their own, which waits
                 // for this one's fence (ACCEL ends it). Another decode pass writes elsewhere and needs no barrier.
@@ -8213,11 +8312,14 @@ static NTSTATUS submit(void *p)
                     [compute setComputePipelineState:pp];
                     RESET_COMPUTE_CACHE();
                 }
+                id<MTLBuffer> rdiag = rt_diag_buffer();
+                if (!rdiag) { ok = 0; break; }
                 [compute setBuffer:pvb offset:pvat atIndex:0];
                 [compute setBuffer:pib ? pib : pvb offset:pib ? piat : pvat atIndex:1];
                 [compute setBuffer:g[9] ? OBJ(g[9]) : pvb offset:g[9] ? g[10] : pvat atIndex:2];
                 [compute setBuffer:ppool offset:o[1] atIndex:3];
                 [compute setBytes:&pa length:sizeof pa atIndex:4];
+                [compute setBuffer:rdiag offset:0 atIndex:5];
                 [compute dispatchThreadgroups:MTLSizeMake((ptriangles + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                 compute_dirty = 1;
                 break;
