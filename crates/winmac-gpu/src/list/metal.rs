@@ -2552,6 +2552,7 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
         r.current.keep.push(target);
         r.note_texback(desc.output);
     });
+    crate::frame_budget::temporal(desc.input_size, desc.output_size);
     true
 }
 

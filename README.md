@@ -231,6 +231,12 @@ On some Macs (reported on M3 Max and M4 Max), far trees, forests and buildings v
 
 What it costs: nothing measurable on an M3 Max (24.1 fps with it, 21 to 26 fps without). On a 24 GB M5 Pro with hardware rays, FSR 4 and frame generation at 1920x1080, it took the game from 25.1 fps to between 20.7 and 22.1 fps. If you do not see the blinking, leave it off.
 
+### Sustained GPU load below 30 rendered fps
+
+**Applies to Apple family 10, measured on M5 Pro only.** Other chips are untested.
+
+For testing at 1920×1080 with balanced scaling, `WINMAC_FRAME_BUDGET=adaptive` lets the title change the internal size after sustained GPU load. Output and lighting stay the same. The smaller image is softer, and each switch stutters for about a quarter of a second while the title rebuilds targets. This experiment is off by default. Remove the variable to return to fixed scaling or use `WINMAC_FRAME_BUDGET=observe` for timing alone. See the [measurements and limitations](docs/metal-frame-budget.md).
+
 ### Black squares on water, or nearby foliage popping in and out
 
 **Applies to:** measured on Apple family 10 (M5 Pro, 24 GB) only; other families are not tested.
