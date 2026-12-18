@@ -66,6 +66,19 @@ case "${WINMAC_FSR4:-0}" in
         ;;
 esac
 d() { eval "[ -n \"\${$1+x}\" ]" || export "$1=$2"; }
+# Pre-load a named switch set before launcher defaults so sets can configure
+# console profile, output size, and Metal switches while explicit caller env vars still win.
+if [ -n "${WINMAC_SET:-}" ] && [ -f "$REPO/tools/macos/sets/$WINMAC_SET.txt" ]; then
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        case "$_line" in
+            ''|'#'*) continue ;;
+        esac
+        _name=${_line%%=*}
+        case "$_name" in
+            WINMAC_*|WINE*) d "$_name" "${_line#*=}" ;;
+        esac
+    done < "$REPO/tools/macos/sets/$WINMAC_SET.txt"
+fi
 d WINMAC_GPU metal
 if [ "$WINE_IS_ARM64" = 1 ]; then
     BRIDGE_DIR="${BRIDGE_DIR:-metal-arm64}"
@@ -138,6 +151,15 @@ if [ "${WINMAC_APPLE78:-0}" = 1 ] && [ "$WINMAC_GPU" = metal ]; then
             if [ "$family" = 1008 ]; then d WINMAC_METAL_DIRECT_INDIRECT_COMPUTE 4; fi
             echo "WinMac: Apple GPU family $family, M1/M2 profile enabled" >&2 ;;
         0|'') echo "WinMac: GPU family unavailable, skipping M1/M2 profile. Rebuild the Metal bridge." >&2 ;;
+    esac
+fi
+if { [ "${WINMAC_SET:-}" = m4max-seriesx ] || [ "${WINMAC_APPLE9_MAX:-0}" = 1 ]; } && [ "$WINMAC_GPU" = metal ]; then
+    family=$("$REPO/target/$BRIDGE_DIR/gpu-family" 2>/dev/null) || family=0
+    case "$family" in
+        1009|1010)
+            # Measured on Apple family 9 (M4 Max, 36 GB) and Apple family 10 (M5) with 0 GPU errors.
+            # Families 7 and 8 (M1/M2) keep converter bounds checks on.
+            d WINMAC_METAL_BOUNDS 0 ;;
     esac
 fi
 d WINMAC_METAL_TEX_MIP_DROP 0

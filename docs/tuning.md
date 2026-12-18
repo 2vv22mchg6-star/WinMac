@@ -194,6 +194,27 @@ the reused direction buffer before the screen probes evaluate ray requests.
 Both reflection outputs remain enabled. Look for `Metal initialized probe
 ray directions` in the log. Omit the switch for a control run.
 
+### M4 Max Series X ray-tracing preset (`WINMAC_SET=m4max-seriesx`)
+
+**Applies to:** Apple family 9 (measured on M4 Max, 36 GB, macOS 27.2.1 only). Other Apple Silicon families are unchanged unless opted in; `WINMAC_METAL_BOUNDS=0` is gated on Apple GPU families 9 and 10 (`1009`/`1010`), keeping bounds checks on for families 7 and 8 (M1/M2).
+
+```sh
+tools/macos/play-seriesx-rt.sh "/path/to/<title executable>.exe"
+```
+
+Or equivalently `RAYS=1 WINMAC_SET=m4max-seriesx tools/macos/repro-native.sh "/path/to/<title executable>.exe"` (also selectable in **WinMac.app** under **Performance & memory preset → M4 Max Series X RT**). It pairs the Series X profile with hardware ray tracing (`RAYS=1`), MetalFX temporal upscaling (`WINMAC_UPSCALER=metalfx`, `WINMAC_UPSCALER_MODE=balanced`), `WINMAC_OUTPUT=2560x1440` + `WINMAC_VIRTUAL_4K_UI=1`, the Metal 4 live command queue + inline `MTL4FX` + Metal 4 pipeline compiler (`WINMAC_METAL4_CMD=1`, `WINMAC_MTL4_FX=1`, `WINMAC_METAL_MTL4_COMPILER=1`), native binary16 + fast math/minmax + wave64 group skips + DXIL cleanup, targeted compute barriers (`WINMAC_METAL_SERIAL_COMPUTE=0`, `WINMAC_METAL_BARRIER_AFTER_PIPES=d511f57ab09c0a90`), and 1 GiB DirectStorage decode caching. The first launch warms a separate shader and Metal 4 pipeline cache (`WINMAC_PREWARM_JOBS=10`).
+
+Measured on an M4 Max (36 GB, warm cache, 0 GPU errors, 0 hitches):
+
+| Mode | Render → Output | Real FPS (FG off) | Displayed FPS (MetalFX 4 FG on) | GPU ms |
+|---|---|---:|---:|---:|
+| Baseline Series X 4K (`RAYS=1`, Metal 3) | 2226×1252 → 3840×2160 | 13.8–14.5 | — | 67–77 ms |
+| `m4max-seriesx` at 4K (`WINMAC_OUTPUT=3840x2160 WINMAC_VIRTUAL_4K_UI=0`) | 2226×1252 → 3840×2160 | 17.2–18.5 | 32.5–33.7 | 53–58 ms |
+| `m4max-seriesx` default (1440p + Virtual 4K UI) | 1484×834 → 2560×1440 | 24.1–27.8 | 45.4–50.3 | 35–42 ms |
+| `m4max-seriesx` at 1080p unlocked (`WINMAC_OUTPUT=1920x1080 WINMAC_FRAME_HZ=60`) | 1120×624 → 1920×1080 | 32.0–35.0 | 60+ | 28–31 ms |
+
+If distant trees or buildings blink for a frame on Apple family 9 (M3/M4), put `WINMAC_WAIT_FOR_CULL=1` in front of the command.
+
 ### Experimental M1 and M2 profile
 
 Rebuild the Metal bridge, then start with
@@ -431,7 +452,7 @@ If memory is tight or textures turn to coloured noise:
 | `WINMAC_WAIT_FOR_CULL` | off | Set to `1` if distant scenery blinks out for a frame. Waits for the GPU before meshlet culling, which can reduce FPS. An explicit `WINMAC_DRAIN_BEFORE` overrides it, including an empty value. |
 | `WINMAC_DRAW_SCALE` | `0.7` | How far the world's detail is drawn, as a part of the title's own, 0.2 to 1.5. Lower is lighter, and far things appear later. `1` leaves it alone |
 | `WINMAC_F16_LEAN` | `1` | Shorter exact f16 nearest-even narrowing (f32 addition) and round-to-odd fused `v_fma_f16`, the same bits as the default forms (separate shader cache key, so the first launch translates every shader again). Measured on a 24 GB M5 Pro only, hardware rays, FSR 4, 1920×1080 Balanced, frame generation off: GPU time 30.4 → 27.6 ms a frame standing still (one interleaved pair) and 43.9 → 41.2 ms facing a crowd (separate launches). On for every family because the results are the same; families 7 to 9 (M1 to M4) are not measured for speed (#374). `0` turns it off. |
-| `WINMAC_NATIVE_F16` | `1` on Apple family 10 (M5), off on other GPUs | Scalar and packed f16 add/sub/mul/fma/fmac as native DXIL binary16 arithmetic (`half` ALU, separate shader cache key, so the first launch translates every shader again). Exact where the GPU rounds once to nearest even and keeps denormals. Measured on a 24 GB M5 Pro only, facing a crowd, with per-program GPU timing: the title's matrix-multiply programs 2.19 → 0.46 ms a frame and all its compute-graph programs 3.41 → 1.69 ms, no GPU error, no visible change. Families 7 to 9 are not checked: set `1` to try it, `0` turns it off. |
+| `WINMAC_NATIVE_F16` | `1` on Apple family 10 (M5), off on other GPUs | Scalar and packed f16 add/sub/mul/fma/fmac (including clamped `v.clamp` forms, and f16 `min`/`max`/`min3`/`max3`/`med3` when paired with `WINMAC_FAST_MINMAX=1`) as native DXIL binary16 arithmetic (`half` ALU, separate shader cache key, so the first launch translates every shader again). Exact where the GPU rounds once to nearest even and keeps denormals. Measured on a 24 GB M5 Pro (facing a crowd, per-program GPU timing: matrix-multiply programs 2.19 → 0.46 ms, compute-graph programs 3.41 → 1.69 ms, no GPU error, no visible change) and on Apple family 9 (M4 Max 36 GB) as part of `m4max-seriesx` (+26% real GPU FPS at Series X 4K with `RAYS=1`). Families 7 and 8 (M1, M2) are not checked: set `1` to try it, `0` turns it off. |
 | `WINMAC_FAST_MINMAX` | off | `1` lowers float `min`/`max`/`med3` directly to DXIL `FMin`/`FMax` without bitcast denormal flushes or signed-zero ordering (separate shader cache key). Not measured on any Apple family yet. |
 | `WINMAC_HALVES_GROUP_SKIP` | off | `1` (with `WINMAC_HALVES_WHOLE_WAVE=1`) preserves non-trivial opened `s_cbranch_execz` skips as threadgroup-uniform lockstep branches so empty threadgroups skip the body in hardware (separate shader cache key). Not measured on any Apple family yet. |
 | `WINMAC_WINE_ARM64` | off | `1`: run on native ARM64 macOS Wine 12 + `arm64ec-pc-windows-msvc` instead of Rosetta CrossOver Wine. Requires the ARM64 Wine build, standalone Metal Shader Converter, and ARM64EC SDK ([macos-arm64.md](macos-arm64.md)) |

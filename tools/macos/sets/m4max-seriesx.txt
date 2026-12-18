@@ -1,0 +1,64 @@
+# Optimized Xbox Series X + hardware ray-tracing switch set for Apple M4 Max
+# (Apple GPU family 9, 36 GB+, macOS 26+).
+# Applies to: Apple family 9 (measured on M4 Max 36 GB only).
+#
+# Use with:
+#   tools/macos/play-seriesx-rt.sh "/path/to/<title executable>.exe"
+# or:
+#   RAYS=1 WINMAC_SET=m4max-seriesx tools/macos/repro-native.sh "/path/to/<title executable>.exe"
+#
+# Any variable set in the environment wins over its line here:
+# - 1080p >30 FPS real rendered (60+ FPS with FG):
+#     WINMAC_OUTPUT=1920x1080 WINMAC_FRAME_HZ=60 tools/macos/play-seriesx-rt.sh "<exe>"
+# - Native 4K (~33 FPS displayed with FG):
+#     WINMAC_OUTPUT=3840x2160 WINMAC_VIRTUAL_4K_UI=0 tools/macos/play-seriesx-rt.sh "<exe>"
+# - If distant trees/buildings blink on M3/M4 (Apple family 9), add WINMAC_WAIT_FOR_CULL=1.
+#
+# Note: WINMAC_METAL_BOUNDS=0 is applied by repro-native.sh only on Apple GPU
+# families 9 and 10 so Apple families 7 and 8 (M1/M2) keep converter bounds checks.
+
+# Series X profile routed through MetalFX temporal at 2560x1440 with Virtual 4K UI
+# (1484x834 internal -> 2560x1440; measured 24-28 FPS real, 45-50 FPS with MetalFX 4 FG).
+WINMAC_CONSOLE=series-x
+WINMAC_OUTPUT=2560x1440
+WINMAC_VIRTUAL_4K_UI=1
+WINMAC_UPSCALER=metalfx
+WINMAC_UPSCALER_MODE=balanced
+
+# Inline Metal 4 command queue, MetalFX 4 upscaler/frame generation, and Metal 4 pipeline compiler.
+WINMAC_METAL4_CMD=1
+WINMAC_MTL4_FX=1
+WINMAC_METAL_MTL4_COMPILER=1
+WINMAC_METALFX_FG=1
+WINMAC_METALFX_FG_HITCH_SKIP=1
+
+# Native binary16 ALU, float/minmax shortcuts, wave64 lockstep group skips, and full DXIL cleanup.
+WINMAC_NATIVE_F16=1
+WINMAC_METAL_F16_RNE=1
+WINMAC_F16_LEAN=1
+WINMAC_FAST_MATH=1
+WINMAC_FAST_FLUSH=1
+WINMAC_FAST_MINMAX=1
+WINMAC_HALVES_FAST_FIRST=1
+WINMAC_HALVES_GROUP_SKIP=1
+WINMAC_SHADER_CLEAN=1
+WINMAC_METAL_REFLECTION_OPT=1
+WINMAC_SHADOW_26=1
+
+# Targeted compute barriers (replaces whole-frame direct-dispatch pipeline barriers).
+WINMAC_METAL_SERIAL_COMPUTE=0
+WINMAC_METAL_BARRIER_AFTER_PIPES=d511f57ab09c0a90
+WINMAC_METAL_SINGLE_CLAMP=1
+
+# CPU, bridge, streaming, and DirectStorage throughput (sized for 36 GB+ Macs).
+WINMAC_METAL_TEX_HEAP_CACHE=1
+WINMAC_METAL_SYNC_SCRATCH=1
+WINMAC_PACKET_REUSE=1
+WINMAC_METAL_HEAP_ASSIST=1
+WINMAC_DSTORAGE_ZLIB=1
+WINMAC_DSTORAGE_MEMCACHE=1
+WINMAC_DSTORAGE_MEMCACHE_MB=1024
+WINMAC_DSTORAGE_BATCH=1
+WINMAC_HANDLE_FIX=1
+WINMAC_XINPUT_ASYNC=1
+WINMAC_PREWARM_JOBS=10
