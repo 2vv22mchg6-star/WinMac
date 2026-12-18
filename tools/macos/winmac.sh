@@ -25,16 +25,25 @@ if [ -z "${WINE:-}" ]; then
         for cand in "$ROOT/target/wine-arm64/bin/wine" "$HOME/Library/Caches/winmac-macos-arm64/target/wine-arm64/bin/wine"; do
             [ -x "$cand" ] && { WINE="$cand"; break; }
         done
-    fi
-    if [ -z "${WINE:-}" ]; then
+        if [ -z "${WINE:-}" ]; then
+            echo "WINMAC_WINE_ARM64=1 requested, but native ARM64 Wine is not installed." >&2
+            echo "Run tools/macos/setup-arm64.sh first, or unset WINMAC_WINE_ARM64 to run with Rosetta 2." >&2
+            exit 1
+        fi
+    else
         WINE="$ROOT/target/wine-cx/bin/wine"
         [ -x "$WINE" ] || WINE="$HOME/Library/Caches/winmac-macos/target/wine-cx/bin/wine"
     fi
 fi
-[ -x "$WINE" ] || { echo "no Wine at $WINE: run tools/macos/build-crossover-wine.sh (or tools/macos/build-wine-arm64.sh for ARM64) first" >&2; exit 1; }
+[ -x "$WINE" ] || { echo "no Wine at $WINE: run tools/macos/build-crossover-wine.sh (or tools/macos/setup-arm64.sh for ARM64) first" >&2; exit 1; }
 WINE_IS_ARM64=0
 if file -bL "$WINE" 2>/dev/null | head -n 1 | grep -q 'arm64'; then
     WINE_IS_ARM64=1
+fi
+if [ "${WINMAC_WINE_ARM64:-0}" = 1 ] && [ "$WINE_IS_ARM64" = 0 ]; then
+    echo "WINMAC_WINE_ARM64=1 requested, but $WINE is not an arm64 Wine binary." >&2
+    echo "Unset WINE (and run tools/macos/setup-arm64.sh) or unset WINMAC_WINE_ARM64 to run with Rosetta 2." >&2
+    exit 1
 fi
 SDK_DIR="${WINMAC_ARM64EC_SDK:-$HOME/Library/Caches/winmac-macos-arm64/arm64ec-sdk}"
 if [ -z "${WINMAC_ARM64EC+x}" ] && [ "$WINE_IS_ARM64" = 1 ] \
@@ -101,6 +110,16 @@ if [ "$WINE_IS_ARM64" = 0 ]; then
         codesign --verify "$loader" 2> /dev/null || codesign -f -s - "$loader" > /dev/null 2>&1 ||
             echo "winmac.sh: could not sign $loader; MetalFX temporal upscaling will fall back to spatial" >&2
     done
+else
+    arm64_app="$(dirname "$WINE")/../lib/wine/aarch64-unix/wine.app"
+    if [ ! -x "$arm64_app/Contents/MacOS/wine" ]; then
+        echo "native ARM64 Wine loader is missing at $arm64_app: run tools/macos/setup-arm64.sh first (or unset WINMAC_WINE_ARM64 to run with Rosetta 2)" >&2
+        exit 1
+    fi
+    if ! codesign --verify "$arm64_app" 2> /dev/null; then
+        echo "native ARM64 Wine loader at $arm64_app is not validly signed: run tools/macos/setup-arm64.sh first (or unset WINMAC_WINE_ARM64 to run with Rosetta 2)" >&2
+        exit 1
+    fi
 fi
 # Ask Cargo where it builds executables, including any configured target directory.
 metadata=$(cargo metadata --format-version 1 --no-deps)
