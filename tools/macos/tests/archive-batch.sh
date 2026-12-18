@@ -80,7 +80,11 @@ int main(int argc, char **argv)
 
         if (strcmp(mode, "m3_preserve") == 0) {
             init_cache(cache_dir, YES);
-            assert(mtl4_compiler_active == 0);
+            const char *asked = getenv("WINMAC_METAL_MTL4_COMPILER");
+            if (asked && !strcmp(asked, "0")) assert(mtl4_compiler_active == 0);
+            // Apple family 10 moves to Metal 4 where it can; other families keep the warm Metal 3 archive.
+            else if (gpu_family == 1010) assert(mtl4_compiler_active == mtl4_compiler_enabled());
+            else assert(mtl4_compiler_active == 0);
             return 0;
         }
 
@@ -129,6 +133,7 @@ clang -fobjc-arc -DWINMAC_HAVE_MTL4=1 -iquote tools/metal/bridge \
 
 WINMAC_METAL_MTL4_COMPILER=0 "$tmp/check" m3 "$tmp" "$REPO"
 WINMAC_PREBUILD=1 WINMAC_PREWARM=auto "$tmp/check" m3_preserve "$tmp" "$REPO"
+WINMAC_METAL_MTL4_COMPILER=0 WINMAC_PREBUILD=1 WINMAC_PREWARM=auto "$tmp/check" m3_preserve "$tmp" "$REPO"
 WINMAC_PREBUILD=1 WINMAC_PREWARM=pipelines "$tmp/check" m4_write "$tmp" "$REPO"
 WINMAC_PREBUILD=1 "$tmp/check" m4_write "$tmp2" "$REPO"
 "$tmp/check" m4_read "$tmp2" "$REPO"

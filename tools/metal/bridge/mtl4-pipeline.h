@@ -643,7 +643,17 @@ static void init_cache(const char *given, BOOL archive_write)
 
     // Preserve existing warm Metal 3 caches on gameplay launches and shader-only
     // `auto`/`1`/`only` prewarms (which only warm .ir + compute PSOs).
-    if (mtl4_compiler_active && !mtl4_compiler_explicit() && (!prebuild_mode() || is_shader_only_prewarm())) {
+    // Apple family 10 (M5) moves to Metal 4 instead: measured there on an M5 Pro with the same frame rate and GPU
+    // time as Metal 3 and about 10 s faster loads. Families 7-9 keep a warm Metal 3 archive until it is measured.
+    // WINMAC_METAL_MTL4_COMPILER=0 keeps Metal 3 on any family.
+    if (mtl4_compiler_active && !mtl4_compiler_explicit() && gpu_family == 1010) {
+        NSString *m4_dir = [base stringByAppendingPathComponent:m4_tag];
+        NSString *m3_dir = [base stringByAppendingPathComponent:m3_tag];
+        if (!dir_has_archive_shards(m4_dir) && dir_has_archive_shards(m3_dir))
+            fprintf(stderr, "winmac_metal: Apple family 10: moving from the Metal 3 pipeline archive to Metal 4 (one-time pipeline builds; WINMAC_METAL_MTL4_COMPILER=0 keeps Metal 3)\n");
+    }
+    if (mtl4_compiler_active && !mtl4_compiler_explicit() && gpu_family != 1010
+        && (!prebuild_mode() || is_shader_only_prewarm())) {
         NSString *m4_dir = [base stringByAppendingPathComponent:m4_tag];
         NSString *m3_dir = [base stringByAppendingPathComponent:m3_tag];
         if (!dir_has_archive_shards(m4_dir) && dir_has_archive_shards(m3_dir)) {

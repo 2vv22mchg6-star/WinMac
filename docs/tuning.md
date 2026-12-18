@@ -533,6 +533,7 @@ Balanced, FSR 4, `RAYS=1`). Each one can be turned off on its own if it misbehav
 | `WINMAC_VIEW_SHAPE_PADDING` | `=0` | Unused fields of a view are zeroed so the view-shape table stays small |
 | `WINMAC_PREWARM_METAL`, `WINMAC_NATIVE_PREBUILD` | `=0` | Shader preparation also builds Metal compute pipelines, natively on Apple Silicon |
 | `WINMAC_METAL_REQ_TPG` | `=0` | Compute pipelines declare their threadgroup size to Metal |
+| `WINMAC_METAL_MTL4_COMPILER` | `=0` | Apple family 10 (M5): pipelines are compiled and cached with Metal 4, also when a warm Metal 3 archive exists (the first launch after the switch builds pipelines again). Same frame rate and GPU time as Metal 3 on an M5 Pro, about 10 s faster loads. Families 7–9 keep a warm Metal 3 archive and move to Metal 4 only with `=1` or Prepare all pipelines; not measured there |
 | `WINMAC_METALFX_FG_UI_SPLIT` | (off by default) | Opt-in; see the frame generation rows above |
 
 ## 7. `settings.ini`
