@@ -170,9 +170,11 @@ static BOOL fg_ui_split_enabled;
 static char fg_composite_tag;
 static BOOL fg_ui_split_env(BOOL proj, const char *uopt)
 {
+    // Opt-in: on main the split ran only with M5 projection. Unset stays off on every chip until it is
+    // measured per Apple family (an FG-on run on M5, family 10, was 0.8 fps slower with it on by default).
     if (proj) return YES;
-    if (!uopt || !uopt[0]) return YES;
-    return strcmp(uopt, "0") != 0 && strcasecmp(uopt, "off") != 0 && strcasecmp(uopt, "false") != 0;
+    if (!uopt || !uopt[0]) return NO;
+    return strcmp(uopt, "1") == 0 || strcasecmp(uopt, "on") == 0 || strcasecmp(uopt, "true") == 0;
 }
 #ifdef WINMAC_HAVE_FSR4
 // mac: WINMAC_FSR4=1 or 412 (in a bridge built with WINMAC_BUILD_FSR4=1): FSR 4.1.2 INT8 Lite upscales in MetalFX

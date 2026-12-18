@@ -54,10 +54,11 @@ int main(void)
     u64 twice[] = {OP(K_RENDER_PIPELINE, 3), 9, 0, OP(K_DRAW, 6), 3, 0, 6, 1, 0,
                    OP(K_DRAW, 6), 3, 0, 6, 1, 0, OP(K_END_PASS, 1)};
     assert(!fg_composite_pipeline(pass, twice, 0, 16));
-    // Single-plane UI split is decoupled from M5-only projection and defaults on.
-    assert(fg_ui_split_env(NO, NULL));
-    assert(fg_ui_split_env(NO, ""));
+    // Single-plane UI split is decoupled from M5-only projection and is opt-in.
+    assert(!fg_ui_split_env(NO, NULL));
+    assert(!fg_ui_split_env(NO, ""));
     assert(fg_ui_split_env(NO, "1"));
+    assert(fg_ui_split_env(NO, "on"));
     assert(!fg_ui_split_env(NO, "0"));
     assert(!fg_ui_split_env(NO, "off"));
     assert(!fg_ui_split_env(NO, "false"));
