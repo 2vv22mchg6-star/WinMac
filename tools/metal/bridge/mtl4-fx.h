@@ -862,7 +862,7 @@ static BOOL present_mtl4_body_impl(
     }
     if (fps_overlay_enabled() && fps_hud_pipeline) {
         struct fps_hud_uniform hud;
-        fill_fps_hud(&hud, (float)viewport.width, (float)viewport.height, mfx_fg_enabled && mfx_fg_ok);
+        fill_fps_hud(&hud, mfx_fg_enabled && mfx_fg_ok);
         fg_hud_last = hud;
         fg_hud_saved = 1;
         uint64_t ha = mtl4_pres_push(rubuf, &ruused, &hud, sizeof(hud));
