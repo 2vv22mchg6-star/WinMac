@@ -293,11 +293,6 @@ static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSE
     return 0;
 }
 
-static int mtl4_note_fault(const char *where, u64 serial, NSError *err) API_AVAILABLE(macos(26.0))
-{
-    return mtl4_note_fault_gen(where, serial, 0, err);
-}
-
 static int mtl4_wait_sem(dispatch_semaphore_t sem, const char *where)
 {
     int limit_s = mtl4_wait_secs();
