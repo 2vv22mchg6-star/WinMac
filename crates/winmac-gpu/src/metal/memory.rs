@@ -2073,6 +2073,9 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
     if (frame.is_multiple_of(15) || for_target) && frame > 0 {
         super::texture::evict_unused(frame);
     }
+    if (frame.is_multiple_of(30) || for_target) && frame > 0 {
+        crate::descriptor::metal::evict_unused_typed(frame);
+    }
     let Some(m) = super::metal() else { return };
     let done = m.completed();
     drain_deferred_ids();
