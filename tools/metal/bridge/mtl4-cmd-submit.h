@@ -33,17 +33,26 @@ static void mtl4_dispatch_clamp_batch(
         threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 }
 
-static int mtl4_pass_has_inpass_split(const u64 *w, u64 from, u64 words)
+static void mtl4_scan_pass(const u64 *w, u64 from, u64 words, u64 initial_ds,
+                           BOOL *will_split_out, uint8_t *ds_flags_out)
 {
     int saw_draw = 0;
+    BOOL will_split = NO;
+    u64 scan_ds = (initial_ds == ~0ull) ? 0 : initial_ds;
+    uint8_t used_ds = 0;
     for (u64 i = from; i < words;) {
         u64 h = w[i], k = h & 0xffff, l = (h >> 16) & 0xffff;
         if (!l || l > words - i) break;
         if (k == K_END_PASS || k == K_PASS) break;
-        if (k == K_DRAW || k == K_DRAW_INDEXED || k == K_DRAW_MESH || k == K_DRAW_GEOMETRY
+        if (k == K_RENDER_PIPELINE && l == 3) {
+            scan_ds = w[i + 2];
+        } else if (k == K_DRAW || k == K_DRAW_INDEXED || k == K_DRAW_MESH || k == K_DRAW_GEOMETRY
             || (k == K_INDIRECT && l == 17 && w[i + 1] != 2)) {
             saw_draw = 1;
-        } else if (k == K_BARRIER && saw_draw) {
+            used_ds |= ds_state_flags(scan_ds);
+        } else if (k == K_BARRIER && saw_draw && !will_split) {
+            u64 bf = (l == 2) ? w[i + 1] : (0x0fULL | (0x0fULL << 4) | (1ULL << 8));
+            if (!((bf & 8ULL) && (bf & 128ULL))) { i += l; continue; }
             u64 j = i + l;
             while (j < words && (w[j] & 0xffff) == K_BARRIER) {
                 u64 jl = (w[j] >> 16) & 0xffff;
@@ -52,17 +61,24 @@ static int mtl4_pass_has_inpass_split(const u64 *w, u64 from, u64 words)
             }
             if (j < words) {
                 u64 nk = w[j] & 0xffff;
-                if (nk != K_END_PASS && nk != K_PASS) return 1;
+                if (nk != K_END_PASS && nk != K_PASS) will_split = YES;
             }
         }
         i += l;
     }
-    return 0;
+    if (will_split_out) *will_split_out = will_split;
+    if (ds_flags_out) *ds_flags_out = used_ds;
 }
 
 static MTL4RenderPassDescriptor *mtl4_make_render_pass_desc(
-    const u64 *o, BOOL reopen_load, BOOL will_split) API_AVAILABLE(macos(26.0))
+    const u64 *o, BOOL reopen_load, BOOL will_split, uint8_t ds_flags) API_AVAILABLE(macos(26.0))
 {
+    static int ds_dontcare = -1;
+    if (ds_dontcare < 0) {
+        const char *e = getenv("WINMAC_MTL4_DS_DONTCARE");
+        ds_dontcare = (!e || strcmp(e, "0") != 0) ? 1 : 0;
+    }
+    if (!ds_dontcare) ds_flags = DS_WRITE_DEPTH | DS_READ_DEPTH | DS_WRITE_STENCIL | DS_READ_STENCIL;
     MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
     static const MTLLoadAction loads[3] = { MTLLoadActionLoad, MTLLoadActionClear, MTLLoadActionDontCare };
     static const MTLStoreAction stores[2] = { MTLStoreActionStore, MTLStoreActionDontCare };
@@ -86,8 +102,14 @@ static MTL4RenderPassDescriptor *mtl4_make_render_pass_desc(
         da.texture = OBJ(dp[0]);
         da.level = dp[1] & 0xffff;
         da.slice = (dp[1] >> 16) & 0xffff;
-        da.loadAction = reopen_load ? MTLLoadActionLoad : loads[(dp[2] & 0xff) % 3];
-        da.storeAction = will_split ? MTLStoreActionStore : stores[((dp[2] >> 8) & 0xff) % 2];
+        MTLLoadAction dload = reopen_load ? MTLLoadActionLoad : loads[(dp[2] & 0xff) % 3];
+        MTLStoreAction dstore = will_split ? MTLStoreActionStore : stores[((dp[2] >> 8) & 0xff) % 2];
+        if (!will_split && dload == MTLLoadActionLoad && !(ds_flags & DS_WRITE_DEPTH)) {
+            dstore = MTLStoreActionDontCare;
+            if (!(ds_flags & DS_READ_DEPTH)) dload = MTLLoadActionDontCare;
+        }
+        da.loadAction = dload;
+        da.storeAction = dstore;
         double cd = as_float(dp[3]);
         if (da.loadAction == MTLLoadActionClear
             && da.texture.pixelFormat == MTLPixelFormatDepth16Unorm
@@ -102,8 +124,14 @@ static MTL4RenderPassDescriptor *mtl4_make_render_pass_desc(
         sa.texture = OBJ(st[0]);
         sa.level = st[1] & 0xffff;
         sa.slice = (st[1] >> 16) & 0xffff;
-        sa.loadAction = reopen_load ? MTLLoadActionLoad : loads[(st[2] & 0xff) % 3];
-        sa.storeAction = will_split ? MTLStoreActionStore : stores[((st[2] >> 8) & 0xff) % 2];
+        MTLLoadAction sload = reopen_load ? MTLLoadActionLoad : loads[(st[2] & 0xff) % 3];
+        MTLStoreAction sstore = will_split ? MTLStoreActionStore : stores[((st[2] >> 8) & 0xff) % 2];
+        if (!will_split && sload == MTLLoadActionLoad && !(ds_flags & DS_WRITE_STENCIL)) {
+            sstore = MTLStoreActionDontCare;
+            if (!(ds_flags & DS_READ_STENCIL)) sload = MTLLoadActionDontCare;
+        }
+        sa.loadAction = sload;
+        sa.storeAction = sstore;
         sa.clearStencil = (uint32_t)st[3];
     }
     pass.renderTargetWidth = (NSUInteger)o[48];
@@ -401,7 +429,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         id<MTL4ComputeCommandEncoder> ce4 = nil;
         id<MTL4RenderCommandEncoder> r4 = nil;
         MTLStages ce4_stages_dirty = 0;
-        MTLStages ce4_bar_pending = 0;
+        MTLStages ce4_bar_disp = 0, ce4_bar_blit = 0, ce4_bar_accel = 0;
+        int ce4_vis_disp = 0, ce4_vis_blit = 0, ce4_vis_accel = 0;
         int blit_untracked = 0;
         int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0;
         int compute_wrote_since_enc = 0, ind_c_saw_barrier = 0;
@@ -490,7 +519,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 } while (0)
 #define M4_END_CE4() do { \
     if (ce4) { \
-        if (ce4_bar_pending && profile_cpu) atomic_fetch_add(&bar_skipped, 1); \
+        if ((ce4_bar_disp | ce4_bar_blit | ce4_bar_accel) && profile_cpu) atomic_fetch_add(&bar_skipped, 1); \
         [ce4 updateFence:mtl4_fence afterEncoderStages:M4_CE_ALL3]; \
         [ce4 endEncoding]; \
         ce4 = nil; \
@@ -500,7 +529,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n + 1)]; \
             gt_n++; gt_cur = NULL; \
         } \
-        ce4_stages_dirty = 0; ce4_bar_pending = 0; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; \
+        ce4_stages_dirty = 0; ce4_bar_disp = 0; ce4_bar_blit = 0; ce4_bar_accel = 0; \
+        ce4_vis_disp = 0; ce4_vis_blit = 0; ce4_vis_accel = 0; \
+        compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; \
         rt_ind_count = 0; acc_n = 0; acc_has_blas = 0; rt_run.buffer = 0; \
         M4_BLIT_RESET(); M4_RESET_C(); \
     } \
@@ -524,49 +555,58 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                        visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias]; \
             mtl4_need_queue_bar = 0; \
         } \
-        ce4_stages_dirty = 0; ce4_bar_pending = 0; render_bar_pending = 0; M4_BLIT_RESET(); \
+        ce4_stages_dirty = 0; ce4_bar_disp = 0; ce4_bar_blit = 0; ce4_bar_accel = 0; \
+        ce4_vis_disp = 0; ce4_vis_blit = 0; ce4_vis_accel = 0; render_bar_pending = 0; M4_BLIT_RESET(); \
     } \
 } while (0)
 #define M4_PREP_DISPATCH() do { \
     M4_OPEN_CE4(); \
     if (!ok) break; \
-    MTLStages _w = ce4_bar_pending | (ce4_stages_dirty & (MTLStageBlit | MTLStageAccelerationStructure)); \
+    MTLStages _x = ce4_stages_dirty & (MTLStageBlit | MTLStageAccelerationStructure); \
+    MTLStages _w = ce4_bar_disp | _x; \
     if (_w) { \
+        MTL4VisibilityOptions _v = (_x || ce4_vis_disp) ? MTL4VisibilityOptionDevice : MTL4VisibilityOptionNone; \
         [ce4 barrierAfterEncoderStages:_w \
-                   beforeEncoderStages:M4_CE_ALL3 \
-                     visibilityOptions:MTL4VisibilityOptionDevice]; \
-        if (ce4_bar_pending && profile_cpu) atomic_fetch_add(&bar_sent, 1); \
-        ce4_bar_pending = 0; \
-        ce4_stages_dirty &= ~(MTLStageBlit | MTLStageAccelerationStructure); \
-        M4_BLIT_RESET(); acc_n = 0; acc_has_blas = 0; \
+                   beforeEncoderStages:MTLStageDispatch \
+                     visibilityOptions:_v]; \
+        if (ce4_bar_disp && profile_cpu) atomic_fetch_add(&bar_sent, 1); \
+        ce4_bar_disp = 0; ce4_vis_disp = 0; \
+        if (_w & MTLStageBlit) { ce4_stages_dirty &= ~MTLStageBlit; M4_BLIT_RESET(); } \
+        if (_w & MTLStageAccelerationStructure) { ce4_stages_dirty &= ~MTLStageAccelerationStructure; acc_n = 0; acc_has_blas = 0; } \
     } \
 } while (0)
 #define M4_PREP_BLIT() do { \
     M4_OPEN_CE4(); \
     if (!ok) break; \
-    MTLStages _w = ce4_bar_pending | (ce4_stages_dirty & (MTLStageDispatch | MTLStageAccelerationStructure)); \
+    MTLStages _x = ce4_stages_dirty & (MTLStageDispatch | MTLStageAccelerationStructure); \
+    MTLStages _w = ce4_bar_blit | _x; \
     if (_w) { \
+        MTL4VisibilityOptions _v = (_x || ce4_vis_blit) ? MTL4VisibilityOptionDevice : MTL4VisibilityOptionNone; \
         [ce4 barrierAfterEncoderStages:_w \
-                   beforeEncoderStages:M4_CE_ALL3 \
-                     visibilityOptions:MTL4VisibilityOptionDevice]; \
-        if (ce4_bar_pending && profile_cpu) atomic_fetch_add(&bar_sent, 1); \
-        ce4_bar_pending = 0; \
-        ce4_stages_dirty &= ~(MTLStageDispatch | MTLStageAccelerationStructure); \
-        compute_dirty = 0; acc_n = 0; acc_has_blas = 0; M4_BLIT_RESET(); \
+                   beforeEncoderStages:MTLStageBlit \
+                     visibilityOptions:_v]; \
+        if (ce4_bar_blit && profile_cpu) atomic_fetch_add(&bar_sent, 1); \
+        ce4_bar_blit = 0; ce4_vis_blit = 0; \
+        if (_w & MTLStageDispatch) { ce4_stages_dirty &= ~MTLStageDispatch; compute_dirty = 0; } \
+        if (_w & MTLStageAccelerationStructure) { ce4_stages_dirty &= ~MTLStageAccelerationStructure; acc_n = 0; acc_has_blas = 0; } \
+        if (_w & MTLStageBlit) { M4_BLIT_RESET(); } \
     } \
 } while (0)
 #define M4_PREP_ACCEL() do { \
     M4_OPEN_CE4(); \
     if (!ok) break; \
-    MTLStages _w = ce4_bar_pending | (ce4_stages_dirty & (MTLStageDispatch | MTLStageBlit)); \
+    MTLStages _x = ce4_stages_dirty & (MTLStageDispatch | MTLStageBlit); \
+    MTLStages _w = ce4_bar_accel | _x; \
     if (_w) { \
+        MTL4VisibilityOptions _v = (_x || ce4_vis_accel) ? MTL4VisibilityOptionDevice : MTL4VisibilityOptionNone; \
         [ce4 barrierAfterEncoderStages:_w \
-                   beforeEncoderStages:(ce4_bar_pending ? M4_CE_ALL3 : MTLStageAccelerationStructure) \
-                     visibilityOptions:MTL4VisibilityOptionDevice]; \
-        if (ce4_bar_pending && profile_cpu) atomic_fetch_add(&bar_sent, 1); \
-        ce4_bar_pending = 0; \
-        ce4_stages_dirty &= ~(MTLStageDispatch | MTLStageBlit); \
-        compute_dirty = 0; M4_BLIT_RESET(); \
+                   beforeEncoderStages:MTLStageAccelerationStructure \
+                     visibilityOptions:_v]; \
+        if (ce4_bar_accel && profile_cpu) atomic_fetch_add(&bar_sent, 1); \
+        ce4_bar_accel = 0; ce4_vis_accel = 0; \
+        if (_w & MTLStageDispatch) { ce4_stages_dirty &= ~MTLStageDispatch; compute_dirty = 0; } \
+        if (_w & MTLStageBlit) { ce4_stages_dirty &= ~MTLStageBlit; M4_BLIT_RESET(); } \
+        if (_w & MTLStageAccelerationStructure) { acc_n = 0; acc_has_blas = 0; } \
     } \
 } while (0)
 #define M4_BLIT_BARRIER() do { \
@@ -753,23 +793,47 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 break;
             }
             case K_BARRIER: {
-                if (len != 1) { ok = 0; break; }
+                if (len != 1 && len != 2) { ok = 0; break; }
+                u64 bflags = (len == 2) ? o[0] : (0x0fULL | (0x0fULL << 4) | (1ULL << 8));
+                MTLStages b_ce = 0, a_ce = 0;
+                if (bflags & 1ULL) b_ce |= MTLStageDispatch;
+                if (bflags & 2ULL) b_ce |= MTLStageBlit;
+                if (bflags & 4ULL) b_ce |= MTLStageAccelerationStructure;
+                if (bflags & 16ULL) a_ce |= MTLStageDispatch;
+                if (bflags & 32ULL) a_ce |= MTLStageBlit;
+                if (bflags & 64ULL) a_ce |= MTLStageAccelerationStructure;
+                int vis_dev = (bflags & (1ULL << 8)) ? 1 : 0;
                 if (ce4) {
-                    ind_c_saw_barrier = 1;
-                    MTLStages bar_stages = blit_coal
-                        ? (ce4_stages_dirty & (MTLStageDispatch | MTLStageAccelerationStructure))
-                        : ce4_stages_dirty;
-                    if (bar_stages) {
-                        ce4_bar_pending |= bar_stages;
-                        ce4_stages_dirty &= ~bar_stages;
-                        if (bar_stages & MTLStageDispatch) compute_dirty = 0;
-                        if (bar_stages & MTLStageAccelerationStructure) { acc_n = 0; acc_has_blas = 0; }
-                        if (bar_stages & MTLStageBlit) M4_BLIT_RESET();
+                    if (a_ce & MTLStageDispatch) ind_c_saw_barrier = 1;
+                    MTLStages mask = b_ce;
+                    if (blit_coal && (len == 1 || (b_ce == MTLStageBlit && a_ce == MTLStageBlit)))
+                        mask &= ~MTLStageBlit;
+                    MTLStages bar_stages = ce4_stages_dirty & mask;
+                    if (bar_stages && a_ce) {
+                        int added = 0;
+                        if (a_ce & MTLStageDispatch) {
+                            if ((ce4_bar_disp & bar_stages) != bar_stages || (vis_dev && !ce4_vis_disp)) added = 1;
+                            ce4_bar_disp |= bar_stages;
+                            if (vis_dev) ce4_vis_disp = 1;
+                            if (bar_stages & MTLStageDispatch) compute_dirty = 0;
+                        }
+                        if (a_ce & MTLStageBlit) {
+                            if ((ce4_bar_blit & bar_stages) != bar_stages || (vis_dev && !ce4_vis_blit)) added = 1;
+                            ce4_bar_blit |= bar_stages;
+                            if (vis_dev) ce4_vis_blit = 1;
+                        }
+                        if (a_ce & MTLStageAccelerationStructure) {
+                            if ((ce4_bar_accel & bar_stages) != bar_stages || (vis_dev && !ce4_vis_accel)) added = 1;
+                            ce4_bar_accel |= bar_stages;
+                            if (vis_dev) ce4_vis_accel = 1;
+                        }
+                        if (!added && profile_cpu) atomic_fetch_add(&bar_skipped, 1);
                     } else if (profile_cpu) {
                         atomic_fetch_add(&bar_skipped, 1);
                     }
+                    if ((bflags & 8ULL) && (bflags & 128ULL)) render_bar_pending = 1;
                 } else if (r4) {
-                    if (render_dirty && r_draws > 0) {
+                    if (((bflags & 8ULL) && (bflags & 128ULL)) && render_dirty && r_draws > 0) {
                         // Metal 4 TBDR forbids intra-pass fragment barriers; split the render pass.
                         u64 peek = at + len;
                         while (peek < a->words && (w[peek] & 0xffff) == K_BARRIER) {
@@ -807,8 +871,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                 [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n + 1)];
                                 gt_n++; gt_cur = NULL;
                             }
-                            BOOL more_splits = mtl4_pass_has_inpass_split(w, peek, a->words) ? YES : NO;
-                            MTL4RenderPassDescriptor *reopen = mtl4_make_render_pass_desc(saved_begin, YES, more_splits);
+                            BOOL more_splits = NO; uint8_t reopen_ds = 0;
+                            mtl4_scan_pass(w, peek, a->words, saved_rds, &more_splits, &reopen_ds);
+                            MTL4RenderPassDescriptor *reopen = mtl4_make_render_pass_desc(saved_begin, YES, more_splits, reopen_ds);
                             if (gt4_heap && gt_n < GT_MAX) {
                                 [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n)];
                                 gt_cur = &gt_rec[gt_n]; memset(gt_cur, 0, sizeof(*gt_cur)); M4_GT_PRE();
@@ -847,12 +912,12 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             render_dirty = 0;
                             r_draws = 0;
                         }
-                    } else if (!pass_waited_all_render && mtl4_rfence_armed) {
+                    } else if (((bflags & 8ULL) && (bflags & 128ULL)) && !pass_waited_all_render && mtl4_rfence_armed) {
                         [r4 waitForFence:mtl4_rfence beforeEncoderStages:M4_ALL_RENDER];
                         pass_waited_all_render = 1;
                     }
                 } else {
-                    render_bar_pending = 1;
+                    if ((bflags & 8ULL) && (bflags & 128ULL)) render_bar_pending = 1;
                 }
                 break;
             }
@@ -1341,25 +1406,78 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     }
                 }
                 // Pre-pass batched indirect draw clamping & rectangle expansion.
+                // When WINMAC_MTL4_HOIST_DRAW_CLAMPS=1 (default), hoist indirect draw clamps
+                // across consecutive render passes with no intervening buffer writers so back-to-back
+                // render passes stay TBDR-pipelined without compute encoder interruptions.
                 if (has_indirect_draws && clamped_at && scratch) {
-                    u64 n_jobs = 0;
-                    for (u64 i = at + len; i < a->words;) {
-                        u64 h = w[i], l = (h >> 16) & 0xffff;
-                        if (l == 0 || (h & 0xffff) == K_END_PASS || (h & 0xffff) == K_PASS) break;
-                        if ((h & 0xffff) == K_INDIRECT && l == 17 && w[i + 1] != 2 && w[i + 5] && w[i + 2]) n_jobs++;
+                    static int hoist_draws = -1;
+                    if (hoist_draws < 0) {
+                        const char *e = getenv("WINMAC_MTL4_HOIST_DRAW_CLAMPS");
+                        hoist_draws = (!e || strcmp(e, "0") != 0) ? 1 : 0;
+                    }
+                    // Scan current pass first; only hoist into subsequent passes if this pass has
+                    // unclamped indirect draws or ce4 is already open.
+                    u64 pass0_jobs = 0;
+                    for (u64 i = at + len, k = indirect_seen; i < a->words;) {
+                        u64 h = w[i], l = (h >> 16) & 0xffff, kk = h & 0xffff;
+                        if (l == 0 || kk == K_END_PASS || kk == K_PASS) break;
+                        if (kk == K_INDIRECT && l == 17) {
+                            if (w[i + 1] != 2 && !clamped_at[k] && w[i + 5] && w[i + 2]) pass0_jobs++;
+                            k++;
+                        }
                         i += l;
+                    }
+                    u64 n_jobs = 0, scan_end = at + len;
+                    if (pass0_jobs > 0 || (hoist_draws && ce4 != nil)) {
+                        int in_first = 1;
+                        for (u64 i = at + len, k = indirect_seen; i < a->words;) {
+                            u64 h = w[i], l = (h >> 16) & 0xffff, kk = h & 0xffff;
+                            if (l == 0 || l > a->words - i) break;
+                            if (in_first) {
+                                if (kk == K_END_PASS || kk == K_PASS) {
+                                    if (!hoist_draws) { scan_end = i; break; }
+                                    in_first = 0;
+                                    if (kk == K_END_PASS) { i += l; scan_end = i; continue; }
+                                }
+                            } else {
+                                if (kk == K_DISPATCH || kk == K_COPY || kk == K_FILL || kk == K_UPLOAD
+                                    || kk == K_DOWNLOAD || kk == K_COPY_TEXTURE || kk == K_CLEAR_UAV
+                                    || kk == K_BUILD_BOTTOM || kk == K_BUILD_TOP || kk == K_RT_VIEW
+                                    || kk == K_RT_COPY || kk == K_RT_SIZE || kk == K_RT_DECODE
+                                    || kk == K_RT_POSITIONS || kk == K_SYNC_DEPTH || kk == K_AMBIENT
+                                    || kk == K_TEMPORAL_UPSCALE || kk == K_SPATIAL_UPSCALE
+                                    || kk == K_EXPAND_RECTS_INDIRECT || kk == K_DRAIN || kk == K_RESOLVE
+                                    || kk == K_CLEAR_RECT) {
+                                    break;
+                                }
+                                if (kk == K_BARRIER) {
+                                    u64 bf = (l == 2) ? w[i + 1] : (0x0fULL | (0x0fULL << 4) | (1ULL << 8));
+                                    if ((bf & 8ULL) && (bf & (16ULL | 128ULL)) && (bf & (1ULL << 8))) break;
+                                }
+                            }
+                            if (kk == K_INDIRECT && l == 17) {
+                                if (w[i + 1] == 2) {
+                                    if (!in_first) break;
+                                } else if (!clamped_at[k] && w[i + 5] && w[i + 2]) {
+                                    n_jobs++;
+                                }
+                                k++;
+                            }
+                            i += l;
+                            scan_end = i;
+                        }
                     }
                     if (n_jobs > 0) {
                         u64 jobs_off = scratch_used;
                         scratch_used += n_jobs * sizeof(struct clamp_job);
                         struct clamp_job *jobs = (struct clamp_job *)((uint8_t *)scratch.contents + jobs_off);
                         u64 ji = 0;
-                        for (u64 i = at + len, k = indirect_seen; i < a->words && ji < n_jobs;) {
-                            u64 h = w[i], l = (h >> 16) & 0xffff;
-                            if (l == 0 || (h & 0xffff) == K_END_PASS || (h & 0xffff) == K_PASS) break;
-                            if ((h & 0xffff) == K_INDIRECT && l == 17) {
+                        for (u64 i = at + len, k = indirect_seen; i < scan_end && ji < n_jobs;) {
+                            u64 h = w[i], l = (h >> 16) & 0xffff, kk = h & 0xffff;
+                            if (l == 0) break;
+                            if (kk == K_INDIRECT && l == 17) {
                                 const u64 *c = w + i + 1;
-                                if (c[0] != 2 && c[4] && c[1]) {
+                                if (c[0] != 2 && !clamped_at[k] && c[4] && c[1]) {
                                     u64 rec_bytes = c[0] >= 4 ? 32 : 20;
                                     u64 out_off = scratch_used;
                                     scratch_used += (c[4] * rec_bytes + 15) & ~15ull;
@@ -1487,8 +1605,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     }
                 }
                 M4_END_CE4();
-                BOOL will_split = mtl4_pass_has_inpass_split(w, at + len, a->words) ? YES : NO;
-                MTL4RenderPassDescriptor *rpd4 = mtl4_make_render_pass_desc(o, NO, will_split);
+                BOOL will_split = NO; uint8_t pass_ds = 0;
+                mtl4_scan_pass(w, at + len, a->words, 0, &will_split, &pass_ds);
+                MTL4RenderPassDescriptor *rpd4 = mtl4_make_render_pass_desc(o, NO, will_split, pass_ds);
                 if (gt4_heap && gt_n < GT_MAX) {
                     [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n)];
                     gt_cur = &gt_rec[gt_n]; memset(gt_cur, 0, sizeof(*gt_cur)); M4_GT_PRE();

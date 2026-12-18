@@ -3032,10 +3032,12 @@ struct release_args { u64 handle; };
 static _Atomic u64 tex_heap_free_gen = 1;
 
 static void conc_drop(u64 handle);
+static void ds_state_drop(u64 handle);
 static NTSTATUS release_handle(void *p)
 {
     struct release_args *a = p;
     conc_drop(a->handle);
+    ds_state_drop(a->handle);
     shadowRelease(a->handle);
     @autoreleasepool {
         id object = (__bridge_transfer id)(void *)(uintptr_t)a->handle;
@@ -4229,6 +4231,60 @@ static NTSTATUS make_graphics(void *p)
 // 13: a depth-stencil state. Compares are MTLCompareFunction values, the
 // stencil operations MTLStencilOperation values (front, then back face:
 // fail, depth fail, pass, compare).
+// Per-MTLDepthStencilState read/write flags so Metal 4 render passes can use
+// MTLStoreActionDontCare / MTLLoadActionDontCare for untouched depth/stencil planes.
+#define DS_WRITE_DEPTH   1u
+#define DS_READ_DEPTH    2u
+#define DS_WRITE_STENCIL 4u
+#define DS_READ_STENCIL  8u
+#define DS_META_CAP 512u
+static os_unfair_lock ds_meta_lock = OS_UNFAIR_LOCK_INIT;
+static u64 ds_meta_key[DS_META_CAP];
+static uint8_t ds_meta_val[DS_META_CAP];
+static uint32_t ds_meta_n;
+
+static void ds_state_record(u64 handle, uint8_t flags)
+{
+    if (!handle) return;
+    os_unfair_lock_lock(&ds_meta_lock);
+    for (uint32_t i = 0; i < ds_meta_n; i++) {
+        if (ds_meta_key[i] == handle) { ds_meta_val[i] = flags; os_unfair_lock_unlock(&ds_meta_lock); return; }
+    }
+    if (ds_meta_n < DS_META_CAP) {
+        ds_meta_key[ds_meta_n] = handle;
+        ds_meta_val[ds_meta_n] = flags;
+        ds_meta_n++;
+    }
+    os_unfair_lock_unlock(&ds_meta_lock);
+}
+
+static void ds_state_drop(u64 handle)
+{
+    if (!handle) return;
+    os_unfair_lock_lock(&ds_meta_lock);
+    for (uint32_t i = 0; i < ds_meta_n; i++) {
+        if (ds_meta_key[i] == handle) {
+            ds_meta_n--;
+            ds_meta_key[i] = ds_meta_key[ds_meta_n];
+            ds_meta_val[i] = ds_meta_val[ds_meta_n];
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&ds_meta_lock);
+}
+
+static uint8_t ds_state_flags(u64 handle)
+{
+    if (!handle) return 0; // default_depth: compare=Always, write=NO, no stencil
+    uint8_t out = DS_WRITE_DEPTH | DS_READ_DEPTH | DS_WRITE_STENCIL | DS_READ_STENCIL;
+    os_unfair_lock_lock(&ds_meta_lock);
+    for (uint32_t i = 0; i < ds_meta_n; i++) {
+        if (ds_meta_key[i] == handle) { out = ds_meta_val[i]; break; }
+    }
+    os_unfair_lock_unlock(&ds_meta_lock);
+    return out;
+}
+
 struct depth_args { u64 compare, write, stencil, front[4], back[4], read_mask, write_mask, ok, handle; };
 static NTSTATUS make_depth(void *p)
 {
@@ -4237,6 +4293,9 @@ static NTSTATUS make_depth(void *p)
         MTLDepthStencilDescriptor *d = [MTLDepthStencilDescriptor new];
         d.depthCompareFunction = (MTLCompareFunction)a->compare;
         d.depthWriteEnabled = a->write != 0;
+        uint8_t ds_flags = 0;
+        if (a->write) ds_flags |= DS_WRITE_DEPTH | DS_READ_DEPTH;
+        if ((MTLCompareFunction)a->compare != MTLCompareFunctionAlways) ds_flags |= DS_READ_DEPTH;
         if (a->stencil) {
             MTLStencilDescriptor *faces[2] = {[MTLStencilDescriptor new], [MTLStencilDescriptor new]};
             const u64 *ops[2] = {a->front, a->back};
@@ -4247,6 +4306,14 @@ static NTSTATUS make_depth(void *p)
                 faces[f].stencilCompareFunction = (MTLCompareFunction)ops[f][3];
                 faces[f].readMask = (uint32_t)a->read_mask;
                 faces[f].writeMask = (uint32_t)a->write_mask;
+                if (a->write_mask && (ops[f][0] != MTLStencilOperationKeep
+                                      || ops[f][1] != MTLStencilOperationKeep
+                                      || ops[f][2] != MTLStencilOperationKeep)) {
+                    ds_flags |= DS_WRITE_STENCIL | DS_READ_STENCIL;
+                }
+                if ((MTLCompareFunction)ops[f][3] != MTLCompareFunctionAlways) {
+                    ds_flags |= DS_READ_STENCIL;
+                }
             }
             d.frontFaceStencil = faces[0];
             d.backFaceStencil = faces[1];
@@ -4257,6 +4324,7 @@ static NTSTATUS make_depth(void *p)
             objc_setAssociatedObject(state, &fg_depth_compare_key, @((unsigned)a->compare), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
         a->handle = hand_out(state);
+        ds_state_record(a->handle, ds_flags);
         a->ok = 1;
     }
     return 0;
