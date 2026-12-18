@@ -247,6 +247,17 @@ extern "system" fn scaled_size(context: usize, width: *mut i32, height: *mut i32
         return result;
     }
     let Some(&percent) = RENDER_PERCENT.get() else { return result };
+    let base = RESIZE_BASE.load(Ordering::Acquire);
+    let percent = if base != 0 && (x, y) == (1920, 1080) {
+        let allocating = width as usize == base + TARGET_WIDTH && height as usize == base + TARGET_WIDTH + 4;
+        winmac_gpu::frame_budget::balanced_size(allocating, || {
+            // SAFETY: `resize_matches` checked this whole function: it sets the title's resize flag and returns.
+            let request: extern "system" fn() = unsafe { std::mem::transmute(base + REQUEST_RESIZE) };
+            request();
+        })
+    } else {
+        percent
+    };
     let (w, h) = (scaled_side(x, percent), scaled_side(y, percent));
     // SAFETY: the verified function writes these two output dimensions and returns the height.
     unsafe {
@@ -259,7 +270,137 @@ extern "system" fn scaled_size(context: usize, width: *mut i32, height: *mut i32
     h
 }
 
-pub fn render_mode(base: usize) {
+// The title lays its render targets out again at every size change. For each target it finds the
+// later targets that share a memory page with it by comparing every pair of page lists: about
+// 320 ms of one switch on M5 Pro. `overlaps` answers the same question from an index of the pages.
+// Measured on Apple family 10 (M5 Pro) only.
+const OVERLAP_LOOP: usize = 0x247_41f2;
+const OVERLAP_DONE: usize = 0x247_42b5;
+// The loop as the supported build has it, from the detour to the code that takes its answer.
+const OVERLAP_CODE: [u8; 231] = [
+    0x48, 0x8d, 0x0c, 0x40, 0x48, 0x8d, 0x70, 0x01, 0x49, 0x8d, 0x0c, 0xcf, 0x48, 0x89, 0x4d, 0x08, 0x4c, 0x39,
+    0xee, 0x0f, 0x83, 0xaa, 0x00, 0x00, 0x00, 0x44, 0x8b, 0x41, 0x08, 0x41, 0x81, 0xf8, 0x00, 0x00, 0x01, 0x00,
+    0x0f, 0x82, 0x99, 0x00, 0x00, 0x00, 0x41, 0xc1, 0xe8, 0x10, 0x49, 0x89, 0xf1, 0x4f, 0x8d, 0x14, 0x49, 0x47,
+    0x8b, 0x5c, 0xd7, 0x08, 0x41, 0x81, 0xfb, 0x00, 0x00, 0x01, 0x00, 0x72, 0x74, 0x4f, 0x8d, 0x14, 0xd7, 0x41,
+    0xc1, 0xeb, 0x10, 0x31, 0xdb, 0x45, 0x31, 0xff, 0x41, 0xf6, 0xc7, 0x01, 0x75, 0x32, 0x48, 0x8b, 0x4d, 0x10,
+    0x48, 0x8b, 0x3c, 0xc1, 0x4e, 0x8b, 0x2c, 0xc9, 0x4c, 0x8b, 0x24, 0xdf, 0xbf, 0x01, 0x00, 0x00, 0x00, 0x4d,
+    0x3b, 0x64, 0xfd, 0xf8, 0x44, 0x89, 0xf9, 0x41, 0x0f, 0x94, 0xc7, 0x41, 0x08, 0xcf, 0x4c, 0x39, 0xdf, 0x73,
+    0x09, 0x48, 0xff, 0xc7, 0x41, 0xf6, 0xc7, 0x01, 0x74, 0xe3, 0x48, 0xff, 0xc3, 0x4c, 0x39, 0xc3, 0x73, 0x06,
+    0x41, 0xf6, 0xc7, 0x01, 0x74, 0xba, 0x41, 0xf6, 0xc7, 0x01, 0x74, 0x13, 0x49, 0x8b, 0x0a, 0x4c, 0x8b, 0x5d,
+    0x18, 0x41, 0x89, 0xd2, 0xff, 0xc2, 0x48, 0x8b, 0x09, 0x4b, 0x89, 0x0c, 0xd3, 0x4c, 0x8b, 0x6d, 0xf8, 0x4c,
+    0x8b, 0x7d, 0x00, 0x49, 0xff, 0xc1, 0x4d, 0x39, 0xe9, 0x0f, 0x82, 0x6e, 0xff, 0xff, 0xff, 0x48, 0x8b, 0x45,
+    0x08, 0x48, 0x8b, 0x00, 0x48, 0x8b, 0x08, 0x48, 0x83, 0xec, 0x20, 0x4c, 0x8b, 0x45, 0x18, 0xe8, 0x64, 0xaf,
+    0xff, 0xfe, 0x48, 0x83, 0xc4, 0x20, 0x4c, 0x39, 0xee, 0x0f, 0x85, 0x94, 0xfe, 0xff, 0xff,
+];
+static OVERLAP_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static OVERLAP_RESUME: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    // The pages of one layout: who asked (entries, lists, count) and each page's targets in order.
+    static PAGES: std::cell::RefCell<((usize, usize, usize), std::collections::HashMap<u64, Vec<u32>>)> =
+        std::cell::RefCell::new(((0, 0, 0), std::collections::HashMap::new()));
+}
+
+/// Appends to `out[count..]` the object of every entry after `i` that has a page of entry `i`'s, in
+/// the entries' order, as the title's loop does: the new count.
+///
+/// # Safety
+/// `entries` has `n` 24-byte entries (a pointer to the object's pointer, and the number of pages in
+/// the high half of the 32 bits at +8); `lists[k]` has entry `k`'s pages; `out` has room for `n`.
+unsafe extern "system" fn overlaps(entries: *const [u64; 3], lists: *const *const u64, n: usize, i: usize, out: *mut u64, count: u32) -> u32 {
+    // SAFETY: by contract, for every read below.
+    let pages = |k: usize| unsafe {
+        let len = ((*entries.add(k))[1] as u32 >> 16) as usize;
+        std::slice::from_raw_parts(*lists.add(k), len)
+    };
+    let mine = pages(i);
+    if i + 1 >= n || mine.is_empty() {
+        return count;
+    }
+    PAGES.with_borrow_mut(|(key, index)| {
+        let now = (entries as usize, lists as usize, n);
+        if i == 0 || *key != now {
+            *key = now;
+            index.clear();
+            for k in 0..n {
+                for &page in pages(k) {
+                    index.entry(page).or_default().push(k as u32);
+                }
+            }
+        }
+        let mut later: Vec<u32> = mine.iter().filter_map(|p| index.get(p)).flatten().copied().filter(|&k| k as usize > i).collect();
+        later.sort_unstable();
+        later.dedup();
+        let mut count = count;
+        for k in later {
+            // SAFETY: by contract: the entry's first field points at the object's pointer.
+            unsafe { *out.add(count as usize) = *((*entries.add(k as usize))[0] as *const u64) };
+            count += 1;
+        }
+        count
+    })
+}
+
+// Entered in place of the loop's first two instructions, in the title's frame: rax is the entry,
+// r13 the count, r15 the entries, edx the answers so far, [rbp+0x10] the lists, [rbp+0x18] the answers.
+#[unsafe(naked)]
+extern "C" fn overlap_hook() {
+    core::arch::naked_asm!(
+        "lea rcx, [rax + 2*rax]",
+        "lea rsi, [rax + 1]",
+        "lea rcx, [r15 + 8*rcx]",
+        "mov [rbp + 8], rcx",
+        "sub rsp, 0x30",
+        "mov [rsp + 0x28], rdx",
+        "mov rcx, r15",
+        "mov r8, r13",
+        "mov r9, rax",
+        "mov rax, [rbp + 0x18]",
+        "mov [rsp + 0x20], rax",
+        "mov rdx, [rbp + 0x10]",
+        "call {overlaps}",
+        "add rsp, 0x30",
+        "mov edx, eax",
+        "jmp qword ptr [rip + {resume}]",
+        overlaps = sym overlaps,
+        resume = sym OVERLAP_RESUME,
+    )
+}
+
+fn install_overlaps(base: usize) -> bool {
+    // SAFETY: `resize_matches` checked that the image reaches past this code.
+    if unsafe { std::slice::from_raw_parts((base + OVERLAP_LOOP) as *const u8, OVERLAP_CODE.len()) } != OVERLAP_CODE {
+        return false;
+    }
+    OVERLAP_RESUME.store(base + OVERLAP_DONE, Ordering::Release);
+    // SAFETY: the two displaced instructions are whole, hold no branch and only their start is branched to;
+    // the hook leaves every register the code at `OVERLAP_DONE` reads as the loop does. No title code runs yet.
+    unsafe { winmac_loader::detour(base + OVERLAP_LOOP, &OVERLAP_CODE[..8], &[], overlap_hook as *const () as usize, &OVERLAP_ORIGINAL) }.is_ok()
+}
+
+static RESIZE_BASE: AtomicUsize = AtomicUsize::new(0);
+const REQUEST_RESIZE: usize = 0x247_3670;
+const TARGET_WIDTH: usize = 0x99F_ECF8;
+
+// The supported build passes the addresses of its global width and height
+// only when allocating targets. Check both RIP-relative references and the
+// entire request method before allowing the balanced hook to change tiers.
+fn resize_matches(base: usize, image_size: usize) -> bool {
+    if image_size < TARGET_WIDTH + 8 {
+        return false;
+    }
+    let matches = |rva: usize, bytes: &[u8]| {
+        // SAFETY: both code ranges are below the checked globals in the mapped image.
+        unsafe { std::slice::from_raw_parts((base + rva) as *const u8, bytes.len()) == bytes }
+    };
+    matches(REQUEST_RESIZE, &[0xc6, 0x05, 0xa9, 0xad, 0x16, 0x05, 0x01, 0xc3])
+        && matches(0x1DE_40DD, &[
+            0x48, 0x8d, 0x0d, 0x14, 0xac, 0xc1, 0x07, 0x99, 0x41, 0xf7, 0xf8,
+            0x48, 0x8d, 0x15, 0x0d, 0xac, 0xc1, 0x07,
+        ])
+}
+
+pub fn render_mode(base: usize, image_size: usize) {
     let Ok(mode) = std::env::var("WINMAC_UPSCALER_MODE") else { return };
     if matches!(mode.trim(), "" | "quality") {
         return;
@@ -279,6 +420,16 @@ pub fn render_mode(base: usize) {
         return;
     }
     if RENDER_PERCENT.set(percent).is_ok() && place_group(base, &group) {
+        if percent == 58 && winmac_gpu::frame_budget::adaptive() {
+            if resize_matches(base, image_size) {
+                if std::env::var("WINMAC_FRAME_BUDGET_OVERLAPS").as_deref() != Ok("0") {
+                    tracing::info!(placed = install_overlaps(base), "render target overlap index");
+                }
+                RESIZE_BASE.store(base, Ordering::Release);
+            } else {
+                tracing::warn!("adaptive resize unavailable for this title build, keeping balanced");
+            }
+        }
         tracing::info!("WINMAC_UPSCALER_MODE={mode}: using {percent}% render scale on the FidelityFX path");
     }
 }

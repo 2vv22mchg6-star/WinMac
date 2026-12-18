@@ -645,6 +645,8 @@ static NTSTATUS init(void *p)
 #if WINMAC_HAVE_MFX_FG
             if (@available(macOS 26.0, *)) {
                 const char *opt = getenv("WINMAC_METALFX_FG_PROJECT");
+                const char *budget = getenv("WINMAC_FRAME_BUDGET");
+                fg_project_adaptive = budget && !strcmp(budget, "adaptive");
                 fg_project_enabled = opt && !strcmp(opt, "1") && gpu_family == 1010;
                 fg_ui_split_enabled = fg_ui_split_env(fg_project_enabled, getenv("WINMAC_METALFX_FG_UI_SPLIT"));
             }
@@ -4741,21 +4743,15 @@ static int mfx_remembered(struct mfx_temporal_key *key)
 
 // WINMAC_METALFX_PREWARM: a size pair makes that scaler; 0 makes none; unset (or anything else) makes the one
 // remembered from the last start.
-static void mfx_prewarm(void)
+static void mfx_prepare(struct mfx_temporal_key key, int remembered)
 {
-    struct mfx_temporal_key key;
-    const char *mode = getenv("WINMAC_FIDELITYFX_METALFX");
-    const char *hint = getenv("WINMAC_METALFX_PREWARM");
-    if (hint && !strcmp(hint, "0")) return;
-    if (!mode || strcmp(mode, "temporal") || !mfx_temporal_allowed() ||
-        ![MTLFXTemporalScalerDescriptor supportsDevice:device]) return;
-    int remembered = 0;
-    if (!mfx_hint(hint, &key)) {
-        if (!mfx_remembered(&key)) return;
-        remembered = 1;
-    }
     id<MTLDevice> selected = device;
     pthread_mutex_lock(&prewarm_lock);
+    if (prewarm_making) {
+        pthread_mutex_unlock(&prewarm_lock);
+        return;
+    }
+    prewarm_consumed = 0;
     prewarm_making = 1;
     prewarm_key = key;
     pthread_mutex_unlock(&prewarm_lock);
@@ -4777,6 +4773,42 @@ static void mfx_prewarm(void)
                     remembered ? " (the last start's)" : "");
         }
     });
+}
+
+static void mfx_prewarm(void)
+{
+    struct mfx_temporal_key key;
+    const char *mode = getenv("WINMAC_FIDELITYFX_METALFX");
+    const char *hint = getenv("WINMAC_METALFX_PREWARM");
+    if (hint && !strcmp(hint, "0")) return;
+    if (!mode || strcmp(mode, "temporal") || !mfx_temporal_allowed() ||
+        ![MTLFXTemporalScalerDescriptor supportsDevice:device]) return;
+    int remembered = 0;
+    if (!mfx_hint(hint, &key)) {
+        if (!mfx_remembered(&key)) return;
+        remembered = 1;
+    }
+    mfx_prepare(key, remembered);
+}
+
+// Measured on M5 Pro only. Prepare the other balanced-path tier while
+// gameplay continues.
+static void mfx_next_size(struct mfx_temporal_key key)
+{
+    const char *budget = getenv("WINMAC_FRAME_BUDGET");
+    const char *hint = getenv("WINMAC_METALFX_PREWARM");
+    int adaptive = budget && !strcmp(budget, "adaptive") && key.out_w == 1920 && key.out_h == 1080;
+    // Launch at balanced even if the previous session ended at half size.
+    if (!adaptive || key.in_w != 960 || key.in_h != 544) mfx_remember(key);
+    if (!adaptive || (hint && !strcmp(hint, "0"))) return;
+    if (key.in_w == 1120 && key.in_h == 624) {
+        key.in_w = 960;
+        key.in_h = 544;
+    } else if (key.in_w == 960 && key.in_h == 544) {
+        key.in_w = 1120;
+        key.in_h = 624;
+    } else return;
+    mfx_prepare(key, 0);
 }
 
 static id<MTLFXTemporalScaler> mfx_take_prewarmed(struct mfx_temporal_key want)
@@ -6122,6 +6154,11 @@ static NTSTATUS submit(void *p)
             } \
             ENC_NOTED(accel, 'A') \
             [accel waitForFence:fence]; }
+        // WINMAC_METAL_GPU_TIMES at 2 or more: bottom builds, bottom refits and top builds are timed apart
+        // (pipeline numbers GT_ACCEL, +1 and +2), each kind in an encoder of its own.
+#define GT_ACCEL_KIND(tag) if (accel && gt_cur && gt_env_level() >= 2 && gt_cur->pipe != (tag)) { END_ACCEL } \
+            ACCEL \
+            if (gt_cur && gt_env_level() >= 2) { gt_cur->pipe = (tag); gt_cur->last_pipe = (tag); }
         // A build's scratch: `need` bytes of `rt_scratch` at `rt_at`; the encoder ends first where the buffer is used up.
 #define RT_SCRATCH(need) u64 rt_need = ((need) + 255) & ~255ull, rt_at = 0; \
             if (rt_scratch && rt_scratch_used + rt_need > rt_scratch.length) { END_ACCEL rt_scratch_used = 0; } \
@@ -6718,7 +6755,7 @@ static NTSTATUS submit(void *p)
                         if (mfx_temporal) {
                             mfx_temporal_k = want;
                             just_created = 1;
-                            mfx_remember(want);
+                            mfx_next_size(want);
                             fprintf(stderr, "winmac_metal: MetalFX temporal scaler created %lux%lu -> %lux%lu (cfmt=%lu dfmt=%lu mfmt=%lu rfmt=%lu auto_exp=%d dyn=%d)\n",
                                     (unsigned long)want.in_w, (unsigned long)want.in_h, (unsigned long)want.out_w, (unsigned long)want.out_h,
                                     (unsigned long)want.color_fmt, (unsigned long)want.depth_fmt, (unsigned long)want.motion_fmt,
@@ -7877,7 +7914,7 @@ static NTSTATUS submit(void *p)
             case K_BUILD_BOTTOM: {
                 if (len < 6 || len != 6 + o[3] * RT_GEOMETRY_WORDS || !o[0] || !o[3] || !rt_scratch) { ok = 0; break; }
                 RT_SCRATCH(o[2])
-                ACCEL
+                GT_ACCEL_KIND((o[1] & 0x100) ? GT_ACCEL + 1 : GT_ACCEL)
                 if (gt_cur) gt_cur->calls++;
                 if (enc_note) {
                     [enc_note appendFormat:@" [bottom at %llu: %lu bytes, scratch %llu at %llu of %lu, %llu geometries:", at, (unsigned long)((id<MTLAccelerationStructure>)OBJ(o[0])).size, o[2], rt_at, (unsigned long)rt_scratch.length, o[3]];
@@ -7901,7 +7938,7 @@ static NTSTATUS submit(void *p)
             case K_BUILD_TOP: {
                 if (len != 9 || !o[0] || !o[3] || !o[5] || !rt_scratch) { ok = 0; break; }
                 RT_SCRATCH(o[2])
-                ACCEL
+                GT_ACCEL_KIND(GT_ACCEL + 2)
                 if (gt_cur) gt_cur->calls++;
                 if (enc_note) [enc_note appendFormat:@" [top at %llu: %lu bytes, scratch %llu at %llu of %lu, at most %llu instances, records from %llu of %lu]", at, (unsigned long)((id<MTLAccelerationStructure>)OBJ(o[0])).size, o[2], rt_at, (unsigned long)rt_scratch.length, o[7], o[4], (unsigned long)((id<MTLBuffer>)OBJ(o[3])).length];
                 [accel buildAccelerationStructure:OBJ(o[0]) descriptor:rt_top(o[3], o[4], o[5], o[6], o[7], o[1]) scratchBuffer:rt_scratch scratchBufferOffset:rt_at];

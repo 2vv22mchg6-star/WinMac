@@ -708,6 +708,7 @@ impl Metal {
 /// The window's layer and what presenting cost.
 #[derive(Default)]
 struct Presenting {
+    budget: crate::frame_budget::Budget,
     /// The window, once it has a layer.
     window: Option<usize>,
     /// When the next try for a layer may come, after a failed one.
@@ -984,6 +985,9 @@ impl Metal {
         if let Some(last) = p.last.replace(now) {
             let took = (now - last).as_nanos() as u64;
             p.worst_ns = p.worst_ns.max(took);
+            if crate::frame_budget::enabled() {
+                p.budget.intervals.push(took);
+            }
             let limit = hitch_ms();
             if limit != 0 {
                 let made = crate::pipeline::metal::made();
@@ -1029,6 +1033,9 @@ impl Metal {
             FRAME_NS.store((seconds * 1e9 / frames) as u64, Ordering::Relaxed);
             let gpu_ms = GPU_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             p.gpu_seen = 0;
+            if crate::frame_budget::enabled() {
+                p.budget.report(frames as u32, gpu_ms, frames / seconds);
+            }
             let upload_ms = queue::take_upload_ns() as f64 / 1e6 / frames;
             let (bytes, wraps, ..) = memory::counts();
             let (pinned, buried, grave) = memory::held();
