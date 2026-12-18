@@ -14,9 +14,10 @@
 #     WINMAC_OUTPUT=3840x2160 WINMAC_VIRTUAL_4K_UI=0 tools/macos/play-seriesx-rt.sh "<exe>"
 # - If distant trees/buildings blink on M3/M4 (Apple family 9), add WINMAC_WAIT_FOR_CULL=1.
 #
-# Note: WINMAC_METAL_BOUNDS=0, WINMAC_METAL_IR_FLAGS=0x696, and WINMAC_METAL_IR_YIELD=0
-# are applied by repro-native.sh only on Apple GPU families 9 and 10 so Apple families
-# 7 and 8 (M1/M2) keep converter bounds checks, legacy sample workarounds, and default yield.
+# Note: WINMAC_METAL_BOUNDS=0 and WINMAC_METAL_IR_YIELD=0 are applied by repro-native.sh
+# only on Apple GPU families 9 and 10 (keeping Apple 9's LOD-bias and sample-NaN-to-zero
+# compatibility flags 0x6be) so Apple families 7 and 8 (M1/M2) keep converter bounds checks
+# and default yield.
 
 # Series X profile routed through MetalFX temporal at 2560x1440 with Virtual 4K UI.
 WINMAC_CONSOLE=series-x
@@ -53,10 +54,12 @@ WINMAC_SHADER_CLEAN=1
 WINMAC_METAL_REFLECTION_OPT=1
 WINMAC_SHADOW_26=1
 
-# Targeted compute barriers and enhanced barrier no-op filtering.
+# Targeted compute barriers, enhanced barrier filtering/scoping, and direct indirect compute.
 WINMAC_METAL_SERIAL_COMPUTE=0
 WINMAC_METAL_BARRIER_AFTER_PIPES=d511f57ab09c0a90
 WINMAC_METAL_BARRIER_FILTER=1
+WINMAC_METAL_SCOPED_BARRIERS=1
+WINMAC_METAL_DIRECT_INDIRECT_COMPUTE=1
 WINMAC_METAL_SINGLE_CLAMP=1
 
 # CPU, bridge, streaming, and DirectStorage throughput (sized for 36 GB+ Macs).
