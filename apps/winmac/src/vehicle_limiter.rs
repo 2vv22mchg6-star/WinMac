@@ -1,6 +1,6 @@
 //! Optional adaptive speed limiter for the supported Series build's driving routine.
-//! ABI, call sites and control flow adapted from Chris346logo/dualsense-ps5-parity
-//! b6f261739eca16390b3cd9b363324d51f6c1f2c7 (GPL-3.0). The title owns the
+//! ABI, call sites and control flow adapted from earlier GPL-3.0-or-later projects (see NOTICE).
+//! The title owns the
 //! road target, pedal calculation and re-arm timer. WinMac additionally
 //! requires a foreground DualSense accelerating in the same vehicle.
 

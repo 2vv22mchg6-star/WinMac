@@ -210,7 +210,13 @@ Frame generation (on by default, macOS 26) doubles the frames shown in every mod
 
 ## Known issues and fixes
 
+Each entry says which Macs it applies to, by chip and Apple GPU family: M1 is family 7, M2 is family 8, M3 and M4 are family 9, M5 is family 10. `sysctl -n machdep.cpu.brand_string` prints your chip. A fix marked for another family may only cost you frame rate.
+
+**If an AI agent is setting WinMac up for you:** it must read this section, find your chip, and tell you which entries apply to your Mac before the first start.
+
 ### Distant trees and buildings blink in and out
+
+**Applies to:** Apple family 9 (reported on M3 Max and M4 Max). On family 10 (M5 Pro) the fix lowers the frame rate.
 
 On some Macs (reported on M3 Max and M4 Max), far trees, forests and buildings vanish or appear for a single frame, about once a second, also when the camera is still. The fix is off by default because it lowers the frame rate on other Macs. Turn it on in one of these ways:
 
@@ -224,6 +230,12 @@ On some Macs (reported on M3 Max and M4 Max), far trees, forests and buildings v
 - **v0.1.8 and older**, which do not have that switch: use `WINMAC_DRAIN_BEFORE=4fb41636` in the same place. It does the same thing.
 
 What it costs: nothing measurable on an M3 Max (24.1 fps with it, 21 to 26 fps without). On a 24 GB M5 Pro with hardware rays, FSR 4 and frame generation at 1920x1080, it took the game from 25.1 fps to between 20.7 and 22.1 fps. If you do not see the blinking, leave it off.
+
+### Black squares on water, or nearby foliage popping in and out
+
+**Applies to:** measured on Apple family 10 (M5 Pro, 24 GB) only; other families are not tested.
+
+With `WINMAC_METAL_CANONICAL_SPANS=1`, open water showed sharp black squares for a frame at a time, so the launchers leave that switch off. It was added to stop nearby foliage and geometry popping in and out. If you see that popping and no squares on water, put `WINMAC_METAL_CANONICAL_SPANS=1` in front of the launcher; if the squares appear, take it out again.
 
 More symptoms and the switches for them: [tuning guide, "When something is wrong"](docs/tuning.md#8-when-something-is-wrong).
 

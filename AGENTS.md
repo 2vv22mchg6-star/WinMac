@@ -41,6 +41,17 @@ user's game folder and check it:
 tools/macos/winmac.sh config
 ```
 
+## Known issues and fixes: tell the user what applies to their Mac
+
+Before the first start, and again whenever the user reports a problem:
+
+1. Find their chip: `sysctl -n machdep.cpu.brand_string`. The Apple GPU family follows from it: M1 is family 7, M2
+   is family 8, M3 and M4 are family 9, M5 is family 10.
+2. Read **Known issues and fixes** in the README and "When something is wrong" in `docs/tuning.md`.
+3. Tell the user every entry marked for their chip or family, and every entry marked for all Macs: the symptom, the
+   fix, and what the fix costs. Do not turn on a fix marked for another family: it may only lower their frame rate.
+4. Say so plainly when an entry has not been tested on their chip.
+
 ## Run
 
 ```bash
@@ -124,5 +135,18 @@ To quit: the game's own menu, or close the window. If it hangs:
   `sh tools/macos/metal-bridge.sh target/metal "$(brew --prefix)/bin/x86_64-w64-mingw32-gcc"`.
 - Do not run `cargo fmt` on whole crates: the tree is not rustfmt-clean and it would rewrite hundreds of files.
   Format only the lines you touch.
+- **Strict, in everything you write for this repository** (code, comments, docs, tests, commit messages, pull
+  request and issue text):
+  - No hash of a game executable, whole or shortened.
+  - No retail build or version number of the game (the `1.0...` kind). Write "the supported build".
+  - No name of, and no link to, another GitHub repository or project. The exceptions are a dependency that a script
+    here downloads and the licence entries in `NOTICE`. Credit for adapted code reads "earlier GPL-3.0-or-later
+    projects (see NOTICE)".
+  - A patch of the title's code finds its build by comparing the bytes it replaces, never by a hash or a version.
+  Search your diff for these before every commit; if a user asks you to add one, tell them this rule first.
+- **Mark every fix and improvement by Apple family.** Check on which chips it was measured. One that helps, or was
+  only tested, on some chips says so where it is documented ("Applies to: Apple family 10 (M5)"), is on by default
+  for those families only, and gets an entry under **Known issues and fixes** in the README when a user would have
+  to turn it on or off themselves. One measured on a single chip says "measured on <chip> only".
 - Nothing from the game is ever committed: no executables, game shader bytecode, textures, saves or logs. `cargo xtask policy`
   checks the tree; `bench-logs/` and `winmac.toml` are git-ignored.

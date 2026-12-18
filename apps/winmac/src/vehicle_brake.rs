@@ -1,8 +1,7 @@
 //! The title sends L2 effects on changes, independently of the per-frame
 //! vehicle producer. The slot, effect layout and VEH_BRAKE_HEAVY signature
 //! follow earlier GPL-3.0-or-later projects (see NOTICE).
-//! The additional brake shape follows the labelled capture in
-//! Chris346logo/dualsense-ps5-parity b6f2617. Only named L2 effects can
+//! The additional brake shape follows a labelled capture from the same sources. Only named L2 effects can
 //! sustain a brake stop, and only for the vehicle token observed with them.
 
 use winmac_gpu::dualsense::BrakeHint;

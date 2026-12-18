@@ -322,7 +322,7 @@ own request in the same update, even if there is no next controller frame. If a 
 remaining delay applies when you accelerate again. Loss of focus, a disconnected
 pad or a mismatched vehicle returns control to the normal driving routine.
 
-The [Windows implementation](https://github.com/Chris346logo/dualsense-ps5-parity/tree/b6f261739eca16390b3cd9b363324d51f6c1f2c7)
+An earlier Windows implementation (see [NOTICE](../NOTICE))
 provides the driving routine's layout. WinMac checks
 both calls and the intervening instructions before changing the mapped image.
 With tracing enabled, look for `adaptive speed limiter installed` at startup.
@@ -414,7 +414,7 @@ vibration. The bridge normalizes strengths, positions and frequency to Apple's
 The physical force and frequency need comparison on a controller. Each side releases
 independently. Non-vehicle effects expire after two seconds without a new request.
 A vehicle stop takes precedence over vibration on its side. The brake observer also
-recognizes the additional [recorded L2 profile](https://github.com/Chris346logo/dualsense-ps5-parity/tree/b6f261739eca16390b3cd9b363324d51f6c1f2c7).
+recognizes an additional recorded L2 profile.
 Its presence during braking and absence during reverse on this build need a driving test.
 A trigger stop changes the feel only. It does not control road speed.
 
