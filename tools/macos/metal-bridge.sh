@@ -6821,7 +6821,10 @@ static NTSTATUS submit(void *p)
                                 td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
                                 clamp_color = [device newTextureWithDescriptor:td];
                                 if (clamp_color) {
-                                    make_resident(clamp_color);
+                                    // Do NOT call make_resident here: this is a per-frame temporary texture.
+                                    // Pinning it to the residency set would leak ~18 GiB of GPU VRAM and
+                                    // tank performance. The cb_retain entry keeps it alive until the command
+                                    // buffer completes; after that Metal frees it naturally.
                                     if (cb_retain) [cb_retain addObject:clamp_color];
                                 }
                             }
