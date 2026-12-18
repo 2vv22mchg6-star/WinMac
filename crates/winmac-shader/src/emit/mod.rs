@@ -868,6 +868,17 @@ pub struct Options {
     /// The backend guarantees native float-to-half RNE with gradual underflow.
     /// Only known nearest-even sites are eligible. Takes precedence over f16_host.
     pub native_f16_rne: bool,
+    /// f16 additions, subtractions, multiplications and multiply-adds as native
+    /// binary16 arithmetic where the program rounds to nearest even
+    /// (`lower::native16`; `WINMAC_NATIVE_F16=1`): exact where the host's
+    /// binary16 ALU rounds once to nearest even and keeps denormals. The shader
+    /// cache keys on it. Mac.
+    pub native_f16: bool,
+    /// Shorter exact f16 roundings (`lower::f16_lean`; `WINMAC_F16_LEAN=1`):
+    /// nearest-even narrowing via f32 addition and fused `v_fma_f16` through a
+    /// round-to-odd sum. Produces the same bits. The shader cache keys on it.
+    /// Mac.
+    pub f16_lean: bool,
     /// Quad permutations of pixel and mesh programs (DPP `quad_perm`,
     /// `ds_swizzle_b32` within the quad) as one `QuadOp` where the pattern
     /// swaps lanes across X, Y or the diagonal, one `QuadReadLaneAt` where
@@ -1026,6 +1037,10 @@ pub struct Options {
     /// is a constant. The same results, bit for bit. Mac (in the spirit of
     /// [`Options::fast_math`]). The shader cache keys on it.
     pub fast_flush: bool,
+    /// Lower float min/max/med3 directly to DXIL `FMin`/`FMax` without bitcast
+    /// denormal flushes or `-0`/`+0` sign ordering (`WINMAC_FAST_MINMAX=1`).
+    /// Off by default; the shader cache keys on it. Mac.
+    pub fast_minmax: bool,
     pub reflection_limit: Option<u32>,
     /// With [`Options::view_marks`]: no read marks (module notes, "Read
     /// marks"); write marks as before. The host then never learns which
@@ -1672,6 +1687,8 @@ fn emit_form_with(
             wide_loads: options.wide_loads,
             f16_host: options.f16_host,
             native_f16_rne: options.native_f16_rne,
+            native_f16: options.native_f16,
+            f16_lean: options.f16_lean,
             quad_swap: options.quad_swap,
             bvh_miss: options.bvh_miss,
             bvh_branch: options.bvh_branch,
@@ -1688,6 +1705,7 @@ fn emit_form_with(
             fast_first: options.halves_fast_first,
             exec_half_ballot: options.halves_exec_ballot,
             fast_flush: options.fast_flush,
+            fast_minmax: options.fast_minmax,
             reflection_limit: options.reflection_limit,
             no_read_marks: options.no_read_marks,
             no_write_marks: options.no_write_marks,

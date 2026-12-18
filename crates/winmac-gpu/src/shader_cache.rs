@@ -431,6 +431,24 @@ pub(crate) fn translation_build(options: winmac_shader::emit::Options) -> &'stat
     } else {
         key
     };
+    // And the shorter exact f16 roundings (`WINMAC_F16_LEAN=1`); off, nothing.
+    let key = if options.f16_lean {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"f16 lean");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
+    // And native binary16 arithmetic (`WINMAC_NATIVE_F16=1`); off, nothing.
+    let key = if options.native_f16 {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"native f16");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And typed accesses adding their view's gap (`WINMAC_METAL_TYPED_FOLD=1`);
     // off, nothing.
     let key = if options.typed_gap {
@@ -631,6 +649,16 @@ pub(crate) fn translation_build(options: winmac_shader::emit::Options) -> &'stat
     } else {
         key
     };
+    // And direct DXIL FMin/FMax without bitcast flushes or signed-zero
+    // fix-ups (`WINMAC_FAST_MINMAX=1`); off, nothing.
+    let key = if options.fast_minmax {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"fast minmax");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     let key = if let Some(limit) = options.reflection_limit {
         let mut hasher = blake3::Hasher::new();
         hasher.update(&key);
@@ -722,6 +750,8 @@ pub(crate) fn runtime_options() -> winmac_shader::emit::Options {
         wide_loads: crate::mac_switches::wide_loads(),
         f16_host: crate::mac_switches::f16_host(),
         native_f16_rne: crate::metal::on() && crate::mac_switches::native_f16_rne(),
+        native_f16: crate::mac_switches::native_f16(),
+        f16_lean: crate::mac_switches::f16_lean(),
         typed_gap: crate::mac_switches::typed_gap(),
         quad_swap: crate::mac_switches::quad_swap(),
         bvh_miss: crate::mac_switches::bvh_miss(),
@@ -745,6 +775,7 @@ pub(crate) fn runtime_options() -> winmac_shader::emit::Options {
         halves_fast_first: crate::mac_switches::fast_first(),
         halves_exec_ballot: crate::mac_switches::exec_ballot(),
         fast_flush: crate::mac_switches::fast_flush(),
+        fast_minmax: crate::mac_switches::fast_minmax(),
         reflection_limit: None,
         // mac (prep115): `WINMAC_READ_MARKS`, `WINMAC_WRITE_MARKS`.
         no_read_marks: crate::marks::read_marks() == crate::marks::ReadMarks::Off,
@@ -1354,6 +1385,16 @@ mod tests {
         let on = winmac_shader::emit::Options { bvh_miss: true, ..off };
         assert_ne!(translation_build(off), translation_build(on));
         assert_eq!(translation_build(off), translation_build(winmac_shader::emit::Options { bvh_miss: false, ..off }));
+    }
+
+    #[test]
+    fn the_cache_keys_on_f16_lean_native_f16_and_fast_minmax() {
+        let off = winmac_shader::emit::Options::default();
+        assert_ne!(translation_build(off), translation_build(winmac_shader::emit::Options { f16_lean: true, ..off }));
+        assert_ne!(translation_build(off), translation_build(winmac_shader::emit::Options { native_f16: true, ..off }));
+        assert_ne!(translation_build(off), translation_build(winmac_shader::emit::Options { fast_minmax: true, ..off }));
+        let fast = winmac_shader::emit::Options { fast_math: true, fast_flush: true, ..off };
+        assert_ne!(translation_build(fast), translation_build(winmac_shader::emit::Options { fast_minmax: true, ..fast }));
     }
 
     /// The depth pyramid build's minimum gathers change its translation, so
