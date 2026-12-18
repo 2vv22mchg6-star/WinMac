@@ -594,6 +594,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         _mid_gtr = malloc((size_t)_mid_gtn * sizeof(struct gt_rec)); \
         if (_mid_gtr) memcpy(_mid_gtr, gt_rec, (size_t)_mid_gtn * sizeof(struct gt_rec)); \
     } \
+    uint32_t _mid_qgen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed); \
     MTL4CommitOptions *_mopts = [MTL4CommitOptions new]; \
     [_mopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) { \
         atomic_fetch_sub(&cb_inflight, 1); \
@@ -601,7 +602,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         int _fb_ok = (fb.error == nil); \
         if (fb.error) { \
             if (error_word) atomic_fetch_add(error_word, 1); \
-            mtl4_note_fault("mid_cb", 0, fb.error); \
+            mtl4_note_fault_gen("mid_cb", 0, _mid_qgen, fb.error); \
         } else if (gpu_word && fb.GPUEndTime > fb.GPUStartTime && (fb.GPUEndTime - fb.GPUStartTime) < 60.0) { \
             atomic_fetch_add(gpu_word, (u64)((fb.GPUEndTime - fb.GPUStartTime) * 1e9)); \
         } \
@@ -2821,6 +2822,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             if (done_gtr) memcpy(done_gtr, gt_rec, (size_t)done_gtn * sizeof(struct gt_rec));
         }
 
+        uint32_t cb_qgen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed);
         MTL4CommitOptions *opts = [MTL4CommitOptions new];
         [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
             atomic_fetch_sub(&cb_inflight, 1);
@@ -2828,7 +2830,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             int fb_ok = (fb.error == nil);
             if (fb.error) {
                 if (error_word) atomic_fetch_add(error_word, 1);
-                mtl4_note_fault("submit", serial, fb.error);
+                mtl4_note_fault_gen("submit", serial, cb_qgen, fb.error);
             } else if (gpu_word && fb.GPUEndTime > fb.GPUStartTime && (fb.GPUEndTime - fb.GPUStartTime) < 60.0) {
                 atomic_fetch_add(gpu_word, (u64)((fb.GPUEndTime - fb.GPUStartTime) * 1e9));
             }

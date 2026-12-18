@@ -551,12 +551,13 @@ static BOOL present_mtl4_body_impl(
                                 fg_gtr_copy = malloc(sizeof(fg_gtr[0]));
                                 if (fg_gtr_copy) memcpy(fg_gtr_copy, &fg_gtr[0], sizeof(fg_gtr[0]));
                             }
+                            uint32_t fg_qgen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed);
                             MTL4CommitOptions *fgopts = [MTL4CommitOptions new];
                             [fgopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
                                 (void)fg_retain;
                                 if (fb.error) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
-                                    mtl4_note_fault("present_fg", frame_id, fb.error);
+                                    mtl4_note_fault_gen("present_fg", frame_id, fg_qgen, fb.error);
                                 } else if (gpu_word && fb.GPUEndTime > fb.GPUStartTime && (fb.GPUEndTime - fb.GPUStartTime) < 60.0) {
                                     u64 cb_ns = (u64)((fb.GPUEndTime - fb.GPUStartTime) * 1e9);
                                     if (pace_id) fprintf(stderr, "pace32 interp frame=%llu projected=0 gpu_ns=%llu\n", pace_id, cb_ns);
@@ -651,12 +652,13 @@ static BOOL present_mtl4_body_impl(
             if (seed_src) [seed_retain addObject:seed_src];
             [seed_retain addObject:fg_seed_dst];
             dispatch_semaphore_t ssem = mtl4_pres_sem[seed_slot];
+            uint32_t seed_qgen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed);
             MTL4CommitOptions *sopts = [MTL4CommitOptions new];
             [sopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
                 (void)seed_retain;
                 if (fb.error) {
                     if (error_word) atomic_fetch_add(error_word, 1);
-                    mtl4_note_fault("present_fg_seed", frame_id, fb.error);
+                    mtl4_note_fault_gen("present_fg_seed", frame_id, seed_qgen, fb.error);
                 }
                 dispatch_semaphore_signal(ssem);
             }];
@@ -754,12 +756,13 @@ static BOOL present_mtl4_body_impl(
         [cb_i4 endCommandBuffer];
 
         dispatch_semaphore_t isem = mtl4_pres_sem[disp_ip_slot];
+        uint32_t idisp_gen = atomic_load_explicit(&mtl4_disp_gen, memory_order_relaxed);
         MTL4CommitOptions *iopts = [MTL4CommitOptions new];
         [iopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
             (void)disp_i_retain;
             if (fb.error) {
                 if (error_word) atomic_fetch_add(error_word, 1);
-                mtl4_note_fault("present_fg_disp", frame_id, fb.error);
+                mtl4_note_fault_gen("present_fg_disp", frame_id, idisp_gen, fb.error);
             }
             dispatch_semaphore_signal(isem);
         }];
@@ -885,12 +888,13 @@ static BOOL present_mtl4_body_impl(
 
     [cb_r4 endCommandBuffer];
     dispatch_semaphore_t rsem = mtl4_pres_sem[rp_slot];
+    uint32_t rdisp_gen = atomic_load_explicit(&mtl4_disp_gen, memory_order_relaxed);
     MTL4CommitOptions *ropts = [MTL4CommitOptions new];
     [ropts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
         (void)real_retain;
         if (fb.error) {
             if (error_word) atomic_fetch_add(error_word, 1);
-            mtl4_note_fault("present_real", frame_id, fb.error);
+            mtl4_note_fault_gen("present_real", frame_id, rdisp_gen, fb.error);
         }
         dispatch_semaphore_signal(rsem);
     }];
