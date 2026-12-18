@@ -82,8 +82,8 @@ int main(int argc, char **argv)
             init_cache(cache_dir, YES);
             const char *asked = getenv("WINMAC_METAL_MTL4_COMPILER");
             if (asked && !strcmp(asked, "0")) assert(mtl4_compiler_active == 0);
-            // Apple family 10 moves to Metal 4 where it can; other families keep the warm Metal 3 archive.
-            else if (gpu_family == 1010) assert(mtl4_compiler_active == mtl4_compiler_enabled());
+            // Apple families 9 and 10 move to Metal 4 where they can; families 7 and 8 keep the warm Metal 3 archive.
+            else if (gpu_family >= 1009) assert(mtl4_compiler_active == mtl4_compiler_enabled());
             else assert(mtl4_compiler_active == 0);
             return 0;
         }
