@@ -439,7 +439,7 @@ struct Settings: Codable {
         case "0": "Usually fastest overall. Even fill lighting without ray tracing."
         case "1": "Usually the fastest ray tracing on supported Macs. Uses Metal ray queries."
         case "compute": "Slower ray tracing without hardware ray queries. Try 1280 × 720 for better performance."
-        case "hybrid": "Experimental. Combines hardware and compute rays and runs both builders."
+        case "hybrid": "Experimental. Needs your own shader folder (custom variable WINMAC_SHADERS_DIR); without one it runs as Hardware rays."
         default: "Normally uses fill lighting. Choose No rays for speed or Hardware rays for fast ray tracing."
         }
     }
@@ -503,6 +503,13 @@ struct Settings: Codable {
         if hardwareRays {
             result["RAYS_PLUS"] = "1"
             for key in ignoredOverrides { result.removeValue(forKey: key) }
+        }
+        // Hybrid needs a shader folder of the player's own. Without one the game would not start, so a saved
+        // Hybrid choice runs as hardware rays.
+        if values["RAYS"] == "hybrid", (result["WINMAC_SHADERS_DIR"] ?? "").isEmpty,
+           (result["WINMAC_SHADER_REPLACE_DIR"] ?? "").isEmpty {
+            result["RAYS"] = "1"
+            result.removeValue(forKey: "RAYS_PLUS")
         }
         return result
     }
