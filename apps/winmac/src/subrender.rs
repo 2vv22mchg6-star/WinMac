@@ -49,7 +49,7 @@
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
 
-#![cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+#![cfg_attr(not(target_arch = "x86_64"), allow(dead_code, unused_imports))]
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -59,6 +59,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use winmac_game::subrender::{Act, By, Fill, Subrender, Table};
 
+#[cfg(target_arch = "x86_64")]
 #[path = "subrender_lpt.rs"]
 mod lpt;
 
@@ -503,6 +504,7 @@ static RUN_PHASES: AtomicUsize = AtomicUsize::new(0);
 /// arrays marked so become copies of the build's last one (which no thread
 /// has had for its own yet), their wait semaphores are made, and the
 /// setters start to run for them too.
+#[cfg(target_arch = "x86_64")]
 extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 {
     static FIRST: std::sync::Once = std::sync::Once::new();
     FIRST.call_once(|| {

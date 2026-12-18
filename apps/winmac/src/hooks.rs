@@ -379,6 +379,7 @@ extern "C" fn first_person_selecting() {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 extern "C" fn first_person_select() {
     core::arch::naked_asm!(
@@ -419,6 +420,85 @@ extern "C" fn first_person_select() {
     )
 }
 
+#[cfg(target_arch = "x86_64")]
+fn first_person_select_addr() -> usize {
+    first_person_select as *const () as usize
+}
+
+/// Encodes a register-, XMM-, and flag-preserving x86-64 detour stub that calls
+/// `selecting` and tail-jumps to `*original_slot` via a reserved stack slot.
+#[cfg(any(not(target_arch = "x86_64"), test))]
+fn encode_first_person_stub(selecting: usize, original_slot: usize) -> Vec<u8> {
+    let mut c = Vec::with_capacity(128);
+    // Reserve jump-target slot above saved flags/registers (does not modify flags),
+    // then push flags + volatile GPRs. 9 pushes (72 B) from rsp % 16 == 8 -> 0 mod 16.
+    c.extend([
+        0x50, // push rax (reserved target slot)
+        0x9C, // pushfq
+        0x50, 0x51, 0x52, // push rax, rcx, rdx
+        0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53, // push r8..r11
+    ]);
+    // 0x20 Win64 shadow space + 6 * 16 B for xmm0..xmm5 (keeps rsp % 16 == 0).
+    c.extend([0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00]); // sub rsp, 0x80
+    for x in 0..6u8 {
+        c.extend([0x0F, 0x11, 0x44 | (x << 3), 0x24, 0x20 + 0x10 * x]); // movups [rsp+..], xmmN
+    }
+    c.extend([0x48, 0xB8]); // mov rax, imm64(selecting)
+    c.extend((selecting as u64).to_le_bytes());
+    c.extend([0xFF, 0xD0]); // call rax
+    for x in 0..6u8 {
+        c.extend([0x0F, 0x10, 0x44 | (x << 3), 0x24, 0x20 + 0x10 * x]); // movups xmmN, [rsp+..]
+    }
+    c.extend([0x48, 0x81, 0xC4, 0x80, 0x00, 0x00, 0x00]); // add rsp, 0x80
+    // Load *original_slot into the reserved target slot at [rsp + 0x40] (above r11..rax + rflags).
+    c.extend([0x48, 0xB8]); // mov rax, imm64(original_slot)
+    c.extend((original_slot as u64).to_le_bytes());
+    c.extend([0x48, 0x8B, 0x00]); // mov rax, [rax]
+    c.extend([0x48, 0x89, 0x44, 0x24, 0x40]); // mov [rsp + 0x40], rax
+    c.extend([
+        0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, // pop r11..r8
+        0x5A, 0x59, 0x58, // pop rdx, rcx, rax
+        0x9D, // popfq
+        0xC3, // ret (pops *original_slot into rip, preserving all regs and flags)
+    ]);
+    c
+}
+
+/// On `arm64ec`, emit the x86-64 camera-selector stub into executable memory so
+/// the emulated x86-64 title preserves all registers/XMM/flags across `first_person_selecting`.
+#[cfg(not(target_arch = "x86_64"))]
+fn first_person_select_addr() -> usize {
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESERVE: u32 = 0x2000;
+    const PAGE_READWRITE: u32 = 0x04;
+    const PAGE_EXECUTE_READ: u32 = 0x20;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn VirtualAlloc(addr: *const core::ffi::c_void, size: usize, ty: u32, prot: u32) -> *mut core::ffi::c_void;
+        fn VirtualProtect(addr: *const core::ffi::c_void, size: usize, prot: u32, old: *mut u32) -> i32;
+        fn FlushInstructionCache(process: *mut core::ffi::c_void, base: *const core::ffi::c_void, size: usize) -> i32;
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+    }
+
+    static STUB: OnceLock<usize> = OnceLock::new();
+    *STUB.get_or_init(|| {
+        let code = encode_first_person_stub(
+            first_person_selecting as *const () as usize,
+            (&FIRST_PERSON_SELECT as *const AtomicUsize) as usize,
+        );
+        // SAFETY: allocates a private executable page for the camera-selector stub.
+        unsafe {
+            let mem = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as *mut u8;
+            assert!(!mem.is_null(), "VirtualAlloc failed for first_person_select stub");
+            std::ptr::copy_nonoverlapping(code.as_ptr(), mem, code.len());
+            let mut old = 0;
+            VirtualProtect(mem.cast(), 4096, PAGE_EXECUTE_READ, &mut old);
+            FlushInstructionCache(GetCurrentProcess(), mem.cast(), code.len());
+            mem as usize
+        }
+    })
+}
+
 /// Detours the title's camera selector in the image at `base`, enabling the
 /// `first_person` option (F10 menu or F7) and the first-person FOV hook.
 pub fn first_person(base: usize) {
@@ -440,7 +520,7 @@ pub fn first_person(base: usize) {
             base + f.rva,
             f.entry,
             f.rip_relative,
-            first_person_select as *const () as usize,
+            first_person_select_addr(),
             &FIRST_PERSON_SELECT,
         )
     } {
@@ -728,4 +808,25 @@ fn render_percent_is_bounded_and_grid_aligned() {
         let p = render_percent(mode).unwrap();
         assert_eq!((scaled_side(1920, p), scaled_side(1080, p)), expected);
     }
+}
+
+#[test]
+fn first_person_stub_preserves_regs_and_embeds_targets() {
+    let selecting = 0x1122_3344_5566_7788usize;
+    let original = 0x8877_6655_4433_2211usize;
+    let stub = encode_first_person_stub(selecting, original);
+    // Prologue: push rax; pushfq; push rax..r11; sub rsp, 0x80
+    assert_eq!(&stub[..20], &[
+        0x50, 0x9C, 0x50, 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53,
+        0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00,
+    ]);
+    // Embedded selecting target before `call rax` (0xFF 0xD0)
+    assert!(stub.windows(10).any(|w| w[..8] == (selecting as u64).to_le_bytes() && w[8..] == [0xFF, 0xD0]));
+    // Embedded original_slot target before `mov rax, [rax]; mov [rsp+0x40], rax`
+    assert!(stub.windows(16).any(|w| {
+        w[..8] == (original as u64).to_le_bytes()
+            && w[8..] == [0x48, 0x8B, 0x00, 0x48, 0x89, 0x44, 0x24, 0x40]
+    }));
+    // Epilogue: pop r11..r8, rdx, rcx, rax, popfq, ret
+    assert!(stub.ends_with(&[0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59, 0x58, 0x9D, 0xC3]));
 }
