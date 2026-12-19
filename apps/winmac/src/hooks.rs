@@ -419,6 +419,7 @@ unsafe extern "system" fn overlaps(entries: *const [u64; 3], lists: *const *cons
 
 // Entered in place of the loop's first two instructions, in the title's frame: rax is the entry,
 // r13 the count, r15 the entries, edx the answers so far, [rbp+0x10] the lists, [rbp+0x18] the answers.
+#[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 extern "C" fn overlap_hook() {
     core::arch::naked_asm!(
@@ -443,6 +444,14 @@ extern "C" fn overlap_hook() {
     )
 }
 
+// The hook is x86-64 code entered from the title's own: under ARM64EC it is left out and the title's
+// loop runs as it is.
+#[cfg(not(target_arch = "x86_64"))]
+fn install_overlaps(_base: usize) -> bool {
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
 fn install_overlaps(base: usize) -> bool {
     // SAFETY: `resize_matches` checked that the image reaches past this code.
     if unsafe { std::slice::from_raw_parts((base + OVERLAP_LOOP) as *const u8, OVERLAP_CODE.len()) } != OVERLAP_CODE {
