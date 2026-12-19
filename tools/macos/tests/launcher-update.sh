@@ -124,7 +124,7 @@ if bash "$script" "$work/checkout" "$work/update.zip" "v$version" 2> "$work/spli
 grep -q "Update it manually" "$work/split.err"
 test "$(git -C "$work/checkout" rev-parse HEAD)" = "$head"
 
-# A release from a mirror installs only from a tag signed by a key in release-signers.
+# A release from a mirror installs only from a tag signed by a key in release-signers.txt.
 mirror_script="$PWD/WinMac.app/Contents/Resources/mirror-update.sh"
 app="$PWD/WinMac.app"
 ssh-keygen -q -t ed25519 -N '' -C '' -f "$work/release-key"

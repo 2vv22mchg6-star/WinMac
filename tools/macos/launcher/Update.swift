@@ -26,7 +26,7 @@ struct Release: Decodable {
 
     func install(in directory: URL, resources: URL) async throws {
         if let mirror {
-            let signers = resources.appendingPathComponent("release-signers")
+            let signers = resources.appendingPathComponent("release-signers.txt")
             return try Self.run(resources.appendingPathComponent("mirror-update.sh"),
                                 [directory.path, mirror, tag_name, signers.path])
         }

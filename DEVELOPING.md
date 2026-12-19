@@ -46,7 +46,7 @@ git push origin v0.1.0
 tools/macos/radicle-sync.sh
 ```
 
-Sign every release tag (`-s`) with the SSH key in `tools/macos/launcher/release-signers`
+Sign every release tag (`-s`) with the SSH key in `tools/macos/launcher/release-signers.txt`
 (`git config gpg.format ssh` and `git config user.signingKey ~/.ssh/id_ed25519.pub`). The launcher installs a release
 from a mirror only when its tag carries that signature.
 
@@ -58,7 +58,7 @@ CI passes and publishes both assets with generated notes. The hosted build requi
 
 The repository is mirrored on Radicle as a backup of GitHub. When GitHub does not answer the launcher's update
 check, the launcher lists the release tags of each HTTPS Git URL in `tools/macos/launcher/mirrors.txt`. It offers a
-newer tag, and installs it only if the tag is SSH-signed by a key in `release-signers`. Then it builds the launcher from
+newer tag, and installs it only if the tag is SSH-signed by a key in `release-signers.txt`. Then it builds the launcher from
 the tag's sources (`mirror-update.sh`) and hands the result to `update.sh` like a GitHub release.
 
 `tools/macos/radicle-sync.sh` pushes GitHub's branches and tags to the mirror. Run it after each push to GitHub

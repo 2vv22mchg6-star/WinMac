@@ -1,8 +1,8 @@
 #!/bin/bash
 # Called when GitHub did not answer and a mirror has a newer release tag. A mirror has no release ZIP or checksum,
-# so the tag must carry an SSH signature by a key in release-signers. The verified sources are packaged like a
+# so the tag must carry an SSH signature by a key in release-signers.txt. The verified sources are packaged like a
 # release and handed to update.sh, which also checks that a Git checkout gets the same commit.
-# Usage: mirror-update.sh <WinMac folder> <mirror Git URL> <tag> <release-signers file>
+# Usage: mirror-update.sh <WinMac folder> <mirror Git URL> <tag> <release-signers.txt file>
 set -euo pipefail
 export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 # The user's own Git settings must not change how the signature is checked.
