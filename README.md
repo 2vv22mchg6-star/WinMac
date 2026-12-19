@@ -215,6 +215,18 @@ Each entry says which Macs it applies to, by chip and Apple GPU family: M1 is fa
 
 **If an AI agent is setting WinMac up for you:** it must read this section, find your chip, and tell you which entries apply to your Mac before the first start.
 
+### Faster defaults from 20 Dec 2026: what to switch off if something breaks
+
+**Applies to:** every Apple family. Measured on family 10 (M5) and family 9 (M4 Max); families 7 and 8 (M1, M2) are not measured yet.
+
+`main` turns on the faster shader translation, the Metal 4 command queue and pipeline compiler, and the barrier changes of #381 on every Mac (about 4 fps more on an M5 Pro at 1080p). The first start after updating prepares every shader again, which takes several minutes.
+
+If you see new GPU errors, crashes at start, flickering or wrong colours, add these switches one group at a time (**WinMac.app:** under **Advanced**; **command line:** in front of the launcher) and tell us which group fixed it:
+
+- M1 or M2 crashes or GPU faults: `WINMAC_METAL_BOUNDS=1`, then `WINMAC_METAL4_CMD=0 WINMAC_METAL_MTL4_COMPILER=0`.
+- Flicker, missing shadows or reflections: `WINMAC_METAL_BARRIER_FILTER=0 WINMAC_METAL_SCOPED_BARRIERS=0 WINMAC_METAL_SERIAL_COMPUTE=1`.
+- Wrong colours, black spots or NaN-looking pixels: `WINMAC_DXIL_FAST_MATH=0 WINMAC_FAST_LEGACY_MUL=0 WINMAC_FAST_MATH=0`.
+
 ### The game closes at the start on M1 and M2 (v0.1.10)
 
 **Applies to:** Apple families 7 and 8 (M1 and M2, every variant), on v0.1.10 only. Families 9 and 10 (M3, M4, M5) are not affected.
