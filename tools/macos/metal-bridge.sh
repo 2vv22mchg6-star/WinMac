@@ -7208,6 +7208,18 @@ static NTSTATUS submit(void *p)
                                 [compute dispatchThreadgroups:MTLSizeMake((sw + 15) / 16, (sh + 15) / 16, 1)
                                         threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
                                 compute_dirty = 1;
+                                if (fg_project_enabled && !fg_project_failed && fg_risk_pso) {
+                                    [compute memoryBarrierWithScope:MTLBarrierScopeTextures];
+                                    id<MTLBuffer> result = fg_motion_risk(compute, snap_m, sa.mv_sx, sa.mv_sy);
+                                    if (result) {
+                                        [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                                            fg_motion_result(done.status != MTLCommandBufferStatusCompleted ||
+                                                             *(const uint32_t *)result.contents != 0);
+                                        }];
+                                    } else {
+                                        fg_motion_result(YES);
+                                    }
+                                }
                                 RESET_COMPUTE_CACHE();
                                 [cb_retain addObject:ow_slot->depth];
                                 [cb_retain addObject:ow_slot->motion];
@@ -8514,6 +8526,33 @@ static NTSTATUS memory(void *p)
 // 2: a texture of the description placed in `heap` at `offset` (`handle`, `resource_id` out). Metal has two textures
 //    whose ranges overlap share that memory ("implicitly aliased"): what one holds is undefined once the other is
 //    written. The caller keeps the offset on `align` and the range inside the heap.
+static int format_supports_shader_atomic(MTLPixelFormat fmt)
+{
+    switch (fmt) {
+    case MTLPixelFormatR32Uint:
+    case MTLPixelFormatR32Sint:
+        return 1;
+    case MTLPixelFormatRG32Uint:
+    case MTLPixelFormatRG32Sint:
+        return winmac_family(device) >= 1009;
+    default:
+        return 0;
+    }
+}
+
+static MTLTextureUsage sanitize_texture_usage(MTLTextureUsage u, MTLPixelFormat fmt, NSUInteger samples)
+{
+    const MTLTextureUsage kAtomic = (MTLTextureUsage)0x20;
+    if (u & kAtomic) {
+        int ok_atomic = 0;
+        if (@available(macOS 14.0, *)) {
+            ok_atomic = samples == 1 && format_supports_shader_atomic(fmt);
+        }
+        if (!ok_atomic) u &= ~kAtomic;
+    }
+    return u;
+}
+
 struct placed_args { u64 op, heap, offset, size, align, type, format, width, height, depth, layers, levels, samples, usage, ok, handle, resource_id; };
 static NTSTATUS placed(void *p)
 {
@@ -8547,7 +8586,7 @@ static NTSTATUS placed(void *p)
         d.arrayLength = a->layers ? a->layers : 1;
         d.mipmapLevelCount = a->levels ? a->levels : 1;
         d.sampleCount = a->samples ? a->samples : 1;
-        d.usage = (MTLTextureUsage)a->usage;
+        d.usage = sanitize_texture_usage((MTLTextureUsage)a->usage, d.pixelFormat, d.sampleCount);
         d.storageMode = MTLStorageModePrivate;
         d.cpuCacheMode = MTLCPUCacheModeDefaultCache;
         d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
@@ -8571,20 +8610,6 @@ static NTSTATUS placed(void *p)
 // MTLStorageMode values; `resource_id` is its gpuResourceID for heap entries.
 struct texture_args { u64 type, format, width, height, depth, layers, levels, samples, usage, storage, ok, handle, resource_id; };
 
-static int format_supports_shader_atomic(MTLPixelFormat fmt)
-{
-    switch (fmt) {
-    case MTLPixelFormatR32Uint:
-    case MTLPixelFormatR32Sint:
-        return 1;
-    case MTLPixelFormatRG32Uint:
-    case MTLPixelFormatRG32Sint:
-        return winmac_family(device) >= 1009;
-    default:
-        return 0;
-    }
-}
-
 static NTSTATUS make_texture(void *p)
 {
     struct texture_args *a = p;
@@ -8598,16 +8623,8 @@ static NTSTATUS make_texture(void *p)
         d.arrayLength = a->layers ? a->layers : 1;
         d.mipmapLevelCount = a->levels ? a->levels : 1;
         d.sampleCount = a->samples ? a->samples : 1;
-        MTLTextureUsage u = (MTLTextureUsage)a->usage;
         const MTLTextureUsage kAtomic = (MTLTextureUsage)0x20;
-        if (u & kAtomic) {
-            int ok_atomic = 0;
-            if (@available(macOS 14.0, *)) {
-                ok_atomic = d.sampleCount == 1 && format_supports_shader_atomic(d.pixelFormat);
-            }
-            if (!ok_atomic) u &= ~kAtomic;
-        }
-        d.usage = u;
+        d.usage = sanitize_texture_usage((MTLTextureUsage)a->usage, d.pixelFormat, d.sampleCount);
         d.storageMode = (MTLStorageMode)a->storage;
         d.cpuCacheMode = MTLCPUCacheModeDefaultCache;
         d.hazardTrackingMode = MTLHazardTrackingModeUntracked;

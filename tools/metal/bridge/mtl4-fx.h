@@ -422,6 +422,23 @@ static int fg_pass_capture_mtl4(
     [at_c setAddress:mtl4_pres_push(cubuf, &cuused, &sa, sizeof(sa)) atIndex:0];
     [ce dispatchThreadgroups:MTLSizeMake((w + 15) / 16, (h + 15) / 16, 1)
        threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    int has_risk = 0;
+    size_t risk_off = 0;
+    if (fg_project_enabled && !fg_project_failed && fg_risk_pso) {
+        [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                     visibilityOptions:MTL4VisibilityOptionDevice];
+        uint32_t zero_risk = 0;
+        float rscale[2] = { sa.mv_sx, sa.mv_sy };
+        risk_off = cuused;
+        uint64_t rbuf_addr = mtl4_pres_push(cubuf, &cuused, &zero_risk, sizeof(zero_risk));
+        uint64_t rscale_addr = mtl4_pres_push(cubuf, &cuused, rscale, sizeof(rscale));
+        [ce setComputePipelineState:fg_risk_pso];
+        [at_c setTexture:snap_m.gpuResourceID atIndex:0];
+        [at_c setAddress:rscale_addr atIndex:0];
+        [at_c setAddress:rbuf_addr atIndex:1];
+        [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        has_risk = 1;
+    }
     [ce updateFence:mtl4_fence afterEncoderStages:MTLStageDispatch];
     [ce endEncoding];
     [cb_cap4 endCommandBuffer];
@@ -440,6 +457,9 @@ static int fg_pass_capture_mtl4(
         if (fb.error) {
             if (error_word) atomic_fetch_add(error_word, 1);
             mtl4_note_fault_gen("present_fg_pass_cap", frame_id, cap_qgen, fb.error);
+        }
+        if (has_risk) {
+            fg_motion_result(fb.error != nil || *(const uint32_t *)((const uint8_t *)cubuf.contents + risk_off) != 0);
         }
         dispatch_semaphore_signal(csem);
     }];
