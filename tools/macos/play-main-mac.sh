@@ -135,6 +135,12 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_PROCESS_PRIORITY 1
   # The title's Sleep without Wine's yield: with every core busy the yield held the mixer's pacing thread back for
   # 10 ms at a time and the sound stuttered (docs/tuning.md). 0 gives Wine's own Sleep back.
+  # Native ARM64 Wine (WINMAC_WINE_ARM64=1) takes `audio`: the title's audio threads only. With every thread's
+  # timed sleep changed (1) the mixer made its 187.5 blocks a second in under half of the 2.5 s windows of an idle
+  # run and the sound stuttered; with `audio` or 0 it kept them. Measured on Apple family 10 only (24 GB M5 Pro,
+  # 19 Dec 2026, FSR 4, hardware rays, 240 to 300 s idle in the city, mixer below 187 in: 1 58 of 117 and 64 of
+  # 100 windows, 0 5 of 93, audio 2 of 93; Rosetta with 1 0 of 114). Rosetta keeps 1.
+  if [ "${WINMAC_WINE_ARM64:-0}" = 1 ]; then d WINMAC_SLEEP_DIRECT audio; fi
   d WINMAC_SLEEP_DIRECT 1
   # Merge larger batches under backlog and reuse unchanged encoder bindings.
   d WINMAC_PACKET_WINDOW 1
