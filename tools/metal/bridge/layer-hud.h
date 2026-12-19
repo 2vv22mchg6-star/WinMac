@@ -50,7 +50,9 @@ static NTSTATUS make_layer(void *p)
                 if (ds && strcmp(ds, "0") == 0) layer.displaySyncEnabled = NO;
                 NSView *metal = (__bridge NSView *)metal_view;
                 if ([metal isKindOfClass:[NSView class]]) install_left_title(metal.window);
+#if defined(__aarch64__)
                 sync_arm64_metal_view(metal_view);
+#endif
                 install_mouse_monitor_main();
             });
         }
