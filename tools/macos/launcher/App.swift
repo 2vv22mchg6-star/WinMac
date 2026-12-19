@@ -315,6 +315,26 @@ struct Launcher: View {
                 path("Optional title profile", s.settings.profile, "toml")
                 Text("Choosing an executable sets the game folder to its parent. For nested executables, choose the game’s root folder separately.").foregroundStyle(.secondary)
             }
+            heading("Saves")
+            Panel {
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Saves folder").bold()
+                        Text(s.savesFolder.path).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(s.savesFolder.path)
+                    }
+                    Spacer()
+                    Button("Show in Finder") {
+                        try? fm.createDirectory(at: s.savesFolder, withIntermediateDirectories: true)
+                        NSWorkspace.shared.open(s.savesFolder)
+                    }
+                    if !s.savesDefault { Button("Use default") { s.resetSavesFolder() }.disabled(s.running) }
+                    Button("Change…") { s.chooseSavesFolder() }.disabled(s.running)
+                }
+                Text(s.savesShared
+                     ? "Saves, in-game settings and controls, shared by Rosetta 2 and Native ARM64 Wine. Changing the folder copies everything into the new one and leaves the old one as it is; when two copies differ, the newest saves are used and the other copy goes to Backups in the folder."
+                     : "WINMAC_DATA_DIR, WINMAC_SAVES_FOLDER=0 or data_dir in winmac.toml keeps saves elsewhere, so this folder is not used.")
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
