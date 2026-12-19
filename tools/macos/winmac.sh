@@ -147,12 +147,19 @@ fi
 metadata=$(cargo metadata --format-version 1 --no-deps)
 target_dir=$(printf '%s\n' "$metadata" | /usr/bin/plutil -extract target_directory raw -o - -)
 
+mem_bytes=$(sysctl -n hw.memsize 2>/dev/null || echo 17179869184)
+mem_gb=$((mem_bytes / 1073741824))
+cargo_jobs_env=
+if [ -z "${CARGO_BUILD_JOBS:-}" ] && [ "$mem_gb" -le 16 ] 2>/dev/null; then
+    cargo_jobs_env="CARGO_BUILD_JOBS=4"
+fi
+
 ensure_windows_build() {
     [ -z "${_WINMAC_WIN_BUILT:-}" ] || return 0
     if [ "${WINMAC_DIAGNOSTICS:-0}" = 1 ]; then
-        cargo build --quiet --release -p winmac --features diagnostics --target "$TARGET"
+        env ${cargo_jobs_env:+$cargo_jobs_env} cargo build --quiet --release -p winmac --features diagnostics --target "$TARGET"
     else
-        cargo build --quiet --release -p winmac --target "$TARGET"
+        env ${cargo_jobs_env:+$cargo_jobs_env} cargo build --quiet --release -p winmac --target "$TARGET"
     fi
     _WINMAC_WIN_BUILT=1
 }
@@ -180,7 +187,7 @@ ensure_native_prebuilder() {
         [ -f "$_msc" ] && export WINMAC_MSC_LIB="$_msc"
     fi
     if [ -z "${_WINMAC_NATIVE_BUILT:-}" ]; then
-        cargo build --quiet --release -p winmac || return 1
+        env ${cargo_jobs_env:+$cargo_jobs_env} cargo build --quiet --release -p winmac || return 1
         _WINMAC_NATIVE_BUILT=1
     fi
     [ -x "$target_dir/release/winmac" ] || return 1
@@ -367,8 +374,6 @@ if [ "${1:-}" = run ] && [ "${2:-}" = --execute ] && [ "${WINMAC_GPU:-}" = metal
                 jobs=$WINMAC_PREWARM_JOBS
             else
                 ncpu=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
-                mem_bytes=$(sysctl -n hw.memsize 2>/dev/null || echo 17179869184)
-                mem_gb=$((mem_bytes / 1073741824))
                 if [ "$mem_gb" -ge 24 ] 2>/dev/null && [ "$ncpu" -ge 4 ] 2>/dev/null; then
                     jobs=$ncpu
                 elif [ "$ncpu" -ge 8 ] 2>/dev/null; then

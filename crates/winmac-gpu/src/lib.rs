@@ -87,6 +87,7 @@ mod mask_count;
 // mac: `WINMAC_RENDER_SIZE_LOG=1`, log only; plain std, so its tests run
 // everywhere.
 mod render_size;
+pub mod frame_budget;
 // mac (`WINMAC_METAL_RT`): the title's descriptions of its ray-tracing structures, read at its calls.
 #[cfg(windows)]
 mod rt;
