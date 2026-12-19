@@ -92,6 +92,12 @@ struct Launcher: View {
                     Text("Support").bold()
                 }.padding(.horizontal, 12).padding(.bottom, 4)
                 VStack(spacing: 6) {
+                    Link(destination: URL(string: "https://buymeacoffee.com/sahib453")!) {
+                        Label("Buy Me a Coffee", systemImage: "cup.and.saucer.fill").font(.headline)
+                            .foregroundStyle(.black)
+                            .frame(maxWidth: .infinity).frame(height: 44)
+                            .background(Color(red: 1, green: 0.867, blue: 0), in: RoundedRectangle(cornerRadius: 10))
+                    }.buttonStyle(.plain).help("Buy the maintainer a coffee")
                     Link(destination: URL(string: "https://github.com/sponsors/sahib453")!) {
                         Label("GitHub Sponsors", systemImage: "heart.fill").font(.headline).foregroundStyle(.white)
                             .frame(maxWidth: .infinity).frame(height: 44)
