@@ -1293,6 +1293,32 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                         threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
                                     ce4_stages_dirty |= MTLStageDispatch;
                                     compute_dirty = 1;
+                                    if (fg_project_enabled && !fg_project_failed && fg_risk_pso) {
+                                        [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                                     visibilityOptions:MTL4VisibilityOptionDevice];
+                                        id<MTLBuffer> rbuf = [device newBufferWithLength:sizeof(uint32_t)
+                                                                                 options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+                                        if (rbuf) {
+                                            make_resident(rbuf);
+                                            [cb_retain addObject:rbuf];
+                                            if (!unres_list) unres_list = [NSMutableArray new];
+                                            [unres_list addObject:rbuf];
+                                            float rscale[2] = { sa.mv_sx, sa.mv_sy };
+                                            [ce4 setComputePipelineState:fg_risk_pso];
+                                            M4_RESET_C();
+                                            [at_c setTexture:snap_m.gpuResourceID atIndex:0];
+                                            [at_c setAddress:M4_TLAB(rscale, sizeof(rscale)) atIndex:0];
+                                            [at_c setAddress:rbuf.gpuAddress atIndex:1];
+                                            [ce4 dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                                                threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                                            if (!cb_post_done) cb_post_done = [NSMutableArray new];
+                                            [cb_post_done addObject:[^(int ok_done) {
+                                                fg_motion_result(!ok_done || *(const uint32_t *)rbuf.contents != 0);
+                                            } copy]];
+                                        } else {
+                                            fg_motion_result(YES);
+                                        }
+                                    }
                                     [cb_retain addObject:ow_slot->depth];
                                     [cb_retain addObject:ow_slot->motion];
                                     fg_pass_populate_snap_meta(ow_slot, rev);

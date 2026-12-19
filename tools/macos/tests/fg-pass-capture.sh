@@ -48,6 +48,12 @@ static id<MTLTexture> mfx_ensure_private_tex(
 }
 static id g_objs[4];
 #define OBJ(h) g_objs[(h)]
+static BOOL fg_project_enabled, fg_project_failed;
+static id<MTLComputePipelineState> fg_risk_pso;
+static id<MTLBuffer> fg_motion_risk(id<MTLComputeCommandEncoder> e, id<MTLTexture> m, float sx, float sy) {
+    (void)e; (void)m; (void)sx; (void)sy; return nil;
+}
+static void fg_motion_result(BOOL fast) { (void)fast; }
 
 #include "fg-pass-capture.h"
 
