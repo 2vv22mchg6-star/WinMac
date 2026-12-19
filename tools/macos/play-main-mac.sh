@@ -120,6 +120,12 @@ case " $* " in *series-s*) d WINMAC_PRESENT_PLANE 0; d WINMAC_PRESENT_COMPOSITE 
 if [ "${WINMAC_GPU:-}" = metal ]; then
   # Wine can wake the spatial mixer before a full period fits in its buffer.
   d WINMAC_AUDIO_STEADY 1
+  # Native ARM64 Wine (WINMAC_WINE_ARM64=1): a 20 ms reserve in front of CoreAudio for the title's output stream
+  # (coreaudio-underrun-cushion.patch). The stream holds one period, so one late wake under a busy CPU was heard
+  # as a dropout. Measured on Apple family 10 only (24 GB M5 Pro, 19 Dec 2026, FSR 4, hardware rays): 3 underruns in
+  # 8.9 minutes played and no stutter heard; not compared with 0 in the same session. It adds 20 ms of latency.
+  # Rosetta keeps Wine's own behaviour. 0 turns it off.
+  if [ "${WINMAC_WINE_ARM64:-0}" = 1 ]; then d WINMAC_AUDIO_CUSHION_MS 20; fi
   # The title's mixer and the audio decoders ahead of other threads, and the process above other programs. With
   # other programs busy on every core (60 busy processes on a 15-core M5 Pro) the mixer made 90 to 150 of its
   # 187.5 blocks a second, heard as stutter, with either switch alone 95 to 165; with both it kept 186 to 188, and
