@@ -9,7 +9,7 @@
 #
 # Any variable set in the environment wins over its line here:
 # - 1080p >30 FPS real rendered (60+ FPS with FG):
-#     WINMAC_OUTPUT=1920x1080 WINMAC_FRAME_HZ=60 tools/macos/play-seriesx-rt.sh "<exe>"
+#     WINMAC_OUTPUT=1920x1080 WINMAC_FRAME_RATE=60 tools/macos/play-seriesx-rt.sh "<exe>"
 # - Native 4K (~33 FPS displayed with FG):
 #     WINMAC_OUTPUT=3840x2160 WINMAC_VIRTUAL_4K_UI=0 tools/macos/play-seriesx-rt.sh "<exe>"
 # - If distant trees/buildings blink on M3/M4 (Apple family 9), add WINMAC_WAIT_FOR_CULL=1.
