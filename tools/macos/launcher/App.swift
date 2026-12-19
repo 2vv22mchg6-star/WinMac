@@ -28,6 +28,7 @@ struct WinMacApp: App {
 
 enum Page: String, CaseIterable {
     case play = "Play", graphics = "Graphics", controls = "Controls", performance = "Performance"
+    case presets = "Configs"
     case system = "System", session = "Session", advanced = "Advanced", support = "Help"
     var icon: String {
         switch self {
@@ -35,6 +36,7 @@ enum Page: String, CaseIterable {
         case .graphics: "display"
         case .controls: "gamecontroller"
         case .performance: "gauge.with.dots.needle.50percent"
+        case .presets: "square.grid.2x2"
         case .system: "macwindow"
         case .session: "text.alignleft"
         case .advanced: "slider.horizontal.3"
@@ -113,7 +115,7 @@ struct Launcher: View {
                     if page == .play {
                         Text("\(ProcessInfo.processInfo.physicalMemory >> 30) GB   /   macOS \(ProcessInfo.processInfo.operatingSystemVersion.majorVersion)")
                             .foregroundStyle(.secondary)
-                    } else if page != .support && page != .session {
+                    } else if page != .support && page != .session && page != .presets {
                         Button("Reset launch options") { reset = true }.buttonStyle(.link)
                     }
                 }.padding(.top, 36).padding(.horizontal, 32).padding(.bottom, 18)
@@ -163,6 +165,7 @@ struct Launcher: View {
                             Controls(settings: s.settings)
                             options(inputOptions.filter { opt in s.settings.active.contains { $0.id == opt.id } })
                         case .performance: options(memoryOptions)
+                        case .presets: CommunityPresets(s: s)
                         case .system: system
                         case .session: session
                         case .advanced: advanced
