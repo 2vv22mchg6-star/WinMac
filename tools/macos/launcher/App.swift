@@ -28,7 +28,7 @@ struct WinMacApp: App {
 
 enum Page: String, CaseIterable {
     case play = "Play", graphics = "Graphics", controls = "Controls", performance = "Performance"
-    case presets = "Presets"
+    case presets = "Configs"
     case system = "System", session = "Session", advanced = "Advanced", support = "Help"
     var icon: String {
         switch self {
@@ -165,7 +165,7 @@ struct Launcher: View {
                             Controls(settings: s.settings)
                             options(inputOptions.filter { opt in s.settings.active.contains { $0.id == opt.id } })
                         case .performance: options(memoryOptions)
-                        case .presets: CommunityPresets()
+                        case .presets: CommunityPresets(s: s)
                         case .system: system
                         case .session: session
                         case .advanced: advanced
