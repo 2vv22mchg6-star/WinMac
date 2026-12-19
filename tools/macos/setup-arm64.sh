@@ -228,6 +228,18 @@ else
     fi
   fi
 
+  # No loader of the user's own: fetch the signed one (tools/macos/fetch-arm64-loader.sh), so that nobody
+  # has to sign anything. WINMAC_ARM64_LOADER_FETCH=0, or a profile given
+  # in WINE_PROVISIONING_PROFILE, skips this and goes on to self-signing.
+  if [[ -z $signed_loader && -z ${WINE_PROVISIONING_PROFILE:-} && ${WINMAC_ARM64_LOADER_FETCH:-1} != 0 ]]; then
+    say "fetching a signed ARM64 Wine loader"
+    if fetched="$(bash "$ROOT/tools/macos/fetch-arm64-loader.sh")"; then
+      signed_loader="${fetched##*$'\n'}"
+    else
+      print -r -- "    could not fetch the signed loader; trying a signature of your own" >&2
+    fi
+  fi
+
   if [[ -n $signed_loader ]]; then
     if "$ROOT/tools/macos/build-wine-arm64.sh" --check-loader "$signed_loader"; then
       say "using pre-signed wine.app loader: $signed_loader"
@@ -335,8 +347,8 @@ PY
 
     # 6c. No usable profile: let Xcode make one with the paid team signed in to it
     # (tools/macos/provision-arm64-loader.sh; App ID com.winmac.wine.<team id>), then
-    # look again. WINMAC_AUTO_PROVISION=0 skips this; a profile given explicitly is never replaced.
-    if [[ $match_info != OK$'\t'* && -z ${WINE_PROVISIONING_PROFILE:-} && ${WINMAC_AUTO_PROVISION:-1} != 0 ]] &&
+    # look again. Only with WINMAC_AUTO_PROVISION=1 (it registers an App ID and this Mac on the team); a profile given explicitly is never replaced.
+    if [[ $match_info != OK$'\t'* && -z ${WINE_PROVISIONING_PROFILE:-} && ${WINMAC_AUTO_PROVISION:-0} == 1 ]] &&
        "$ROOT/tools/macos/provision-arm64-loader.sh"; then
       match_info="$(match_profile)"
     fi

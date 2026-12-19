@@ -267,7 +267,8 @@ struct SetupGuide: View {
                     let space = (info.freeGB ?? 20) >= 20 || installed
                     let loader = s.arm64Loader ?? info.autoLoader
                     let loaderValid = loader != nil && loaderCheck?.url == loader && loaderCheck?.problem == nil
-                    let hasSigning = loader != nil ? loaderValid : (info.signingMatch != nil || s.arm64Profile != nil)
+                    // With no loader or profile of the user's own, setup fetches a signed loader (fetch-arm64-loader.sh).
+                    let hasSigning = loader != nil ? loaderValid : true
                     row("Xcode Command Line Tools", info.tools)
                     if !info.tools { command("xcode-select --install") }
                     row("Homebrew", info.brew)
@@ -300,17 +301,12 @@ struct SetupGuide: View {
                         } else {
                             row("Pre-signed wine.app loader: \(loader.lastPathComponent)", true)
                         }
-                    } else if let match = info.signingMatch {
-                        row("Self-signing ready: \(match)", true)
                     } else if let prof = s.arm64Profile {
                         row("Provisioning profile selected: \(prof.lastPathComponent)", true)
                     } else {
-                        row("Signed ARM64 wine.app loader or Apple Developer profile", false)
-                        Text("Option 1 (no Apple Developer account): choose a notarized wine.app or wine-arm64-loader.zip.")
+                        row("Signed ARM64 Wine loader: downloaded during setup (about 4 MB)", true)
+                        Text("Nothing to sign. To use a loader of your own instead, choose a notarized wine.app or a .provisionprofile from a paid Apple Developer team.")
                             .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        Text("Option 2 (self-sign): sign in to Xcode → Settings → Accounts with a paid Apple Developer team and create an Apple Development certificate (WinMac auto-provisions via xcodebuild), or choose a .provisionprofile below.")
-                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        if let udid = info.udid { command(udid) }
                     }
                     HStack {
                         Button("Choose wine.app / .zip…") { s.choose("loader") }
