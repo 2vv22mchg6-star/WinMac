@@ -18,6 +18,13 @@ case "${WINE:-}" in
 esac
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
+# The window title names the commit. It is passed at run time: built into the binary, every commit (or branch
+# switch) rebuilt and relinked the whole game.
+if [ -z "${WINMAC_REVISION:-}" ] && [ -e "$ROOT/.git" ]; then
+    _rev=$(git -C "$ROOT" rev-parse --short=7 HEAD 2>/dev/null || true)
+    _branch=$(git -C "$ROOT" symbolic-ref -q --short HEAD 2>/dev/null || echo detached)
+    [ -n "$_rev" ] && export WINMAC_REVISION="$_rev ($_branch)"
+fi
 TARGET=x86_64-pc-windows-gnullvm
 export PATH="/opt/homebrew/opt/rustup/bin:$PATH"
 if [ -z "${WINE:-}" ]; then
