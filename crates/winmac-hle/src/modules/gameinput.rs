@@ -91,11 +91,12 @@ fn prompt_keys(bindings: &bind::Bindings, menu: bool, mouse: bool) -> PromptKeys
         (C::LeftStickRight, &["move_right"]),
     ];
     let mut keys: Vec<(C, Vec<u8>)> = actions.into_iter().map(|(control, names)| (control, of(names))).collect();
-    // The left button presses X unarmed (`lmb_melee`): X's prompts (smash, jump, climb) show the mouse.
+    // The left button presses X only unarmed (`lmb_melee`), so X's prompts (climb, smash) show its key; the mouse
+    // is shown only when no key is bound to X.
     if mouse && bindings.option("lmb_melee") != 0.0
         && let Some((_, x)) = keys.iter_mut().find(|(control, _)| *control == C::X)
     {
-        x.insert(0, 0x01);
+        x.push(0x01);
     }
     if !mouse {
         for (_, bound) in &mut keys {
@@ -127,6 +128,39 @@ static MENU_PROMPTS: AtomicBool = AtomicBool::new(true);
 
 pub fn menu_prompts() -> bool {
     MENU_PROMPTS.load(Ordering::Relaxed)
+}
+
+/// One keyboard and mouse action for the settings menu's Keys page: its keys now and its default's.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct KeyBinding {
+    pub action: &'static str,
+    pub keys: String,
+    pub default: &'static str,
+    /// The player's own keys (a line in `controls.ini`), not the default's.
+    pub own: bool,
+}
+
+/// The PC layout's actions with their keys from `controls.ini`; `None` in the Xbox and Legacy layouts, which the
+/// file does not change.
+pub(crate) fn key_bindings() -> Option<Vec<KeyBinding>> {
+    pc_keymap_enabled().then(|| {
+        let text = bind::path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
+        let defaults: std::collections::HashMap<_, _> = bind::actions().collect();
+        bind::key_texts(&text)
+            .into_iter()
+            .map(|(action, keys, own)| KeyBinding { action, keys, default: defaults[action], own })
+            .collect()
+    })
+}
+
+/// Binds `action` to `keys` in `controls.ini` (`None`: its default). The game uses it from the menu's closing poll.
+pub(crate) fn set_key_binding(action: &str, keys: Option<&str>) -> std::io::Result<()> {
+    bind::set_keys(action, keys)
+}
+
+/// The file's name of a virtual key or mouse button (1, 2, 4, 5, 6); `None` for one a binding cannot name.
+pub(crate) fn key_name(vk: u8) -> Option<&'static str> {
+    bind::key_name(vk)
 }
 
 /// `controls.ini`'s value of option `name` (its default when the file leaves it out), for the settings menu.
@@ -939,6 +973,14 @@ impl Hub {
             let scripted: [KeyState; 0] = [];
             (pads, keys, script_keys, mouse, scripted, source.native_connection())
         };
+        // The settings menu's key editor reads the keys and mouse buttons themselves.
+        let buttons = MOUSE_HELD.load(Ordering::Relaxed);
+        let raw: Vec<u8> = keys
+            .iter()
+            .map(|k| k.virtual_key)
+            .chain([(1, 0x01), (2, 0x02), (4, 0x04), (8, 0x05), (16, 0x06)].into_iter().filter(|b| buttons & b.0 != 0).map(|b| b.1))
+            .collect();
+        crate::settings::raw_keys(&raw);
         // While the panel takes the input the title gets pads at rest and no keys.
         let taken = panel(menu_actions(&pads, &keys));
         if !taken {
@@ -995,6 +1037,10 @@ impl Hub {
             if !taken {
                 if let Some(reloaded) = state.controls_watcher.poll() {
                     state.play.bindings = reloaded;
+                }
+                // Changed in the settings menu: in use from its closing poll.
+                if bind::REWRITTEN.swap(false, Ordering::AcqRel) {
+                    state.play.bindings = bind::load();
                 }
                 for pad in pads.iter_mut().flatten() {
                     *pad = sticks::shape_pad(*pad, || true);
