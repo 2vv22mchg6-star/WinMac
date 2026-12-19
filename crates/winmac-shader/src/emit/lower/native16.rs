@@ -99,16 +99,12 @@ impl Lower<'_> {
         );
         let is_unary = matches!(
             name,
-            "v_rcp_f16"
-                | "v_sqrt_f16"
-                | "v_rsq_f16"
-                | "v_log_f16"
-                | "v_exp_f16"
-                | "v_trunc_f16"
-                | "v_floor_f16"
-                | "v_ceil_f16"
-                | "v_rndne_f16"
-        ) || (self.x.mac.dxil_fast_math && name == "v_fract_f16");
+            "v_trunc_f16" | "v_floor_f16" | "v_ceil_f16" | "v_rndne_f16"
+        ) || (self.x.mac.dxil_fast_math
+            && matches!(
+                name,
+                "v_rcp_f16" | "v_sqrt_f16" | "v_rsq_f16" | "v_log_f16" | "v_exp_f16" | "v_fract_f16"
+            ));
         let is_minmax = self.x.mac.fast_minmax
             && matches!(name, "v_min_f16" | "v_max_f16" | "v_min3_f16" | "v_max3_f16" | "v_med3_f16");
         if !(self.native16() && v.omod == 0 && (is_arith || is_unary || is_minmax)) {

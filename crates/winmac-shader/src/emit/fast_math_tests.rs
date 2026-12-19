@@ -530,15 +530,21 @@ fn native_f16_lowers_clamped_and_fast_minmax_ops() {
 
 #[test]
 fn native_f16_unary_fast_legacy_mul_and_dxil_fast_math() {
-    // v_sqrt_f16 v0, v1 (VOP1 opcode 0x55 -> VOP3 0x1D5)
+    // v_sqrt_f16 v0, v1 (VOP1 opcode 0x55 -> VOP3 0x1D5): approximate transcendental stays off
+    // under default-ON native_f16 alone and lowers natively when paired with dxil_fast_math.
     let sqrt_f16: [u32; 2] = [0xD5D5_0000, 0x101];
     let base_s = lowered(&sqrt_f16, Mac::default());
-    let native_s = lowered(&sqrt_f16, Mac { native_f16: true, ..Mac::default() });
+    let native_only_s = lowered(&sqrt_f16, Mac { native_f16: true, ..Mac::default() });
+    let native_fast_s = lowered(&sqrt_f16, Mac { native_f16: true, dxil_fast_math: true, ..Mac::default() });
+    assert_eq!(
+        native_only_s.dxil, base_s.dxil,
+        "native_f16 alone must not alter f16 transcendentals (Apple family 10 default)"
+    );
     assert!(
-        native_s.shape.instructions + 10 < base_s.shape.instructions,
-        "native_f16 should lower v_sqrt_f16 natively: {} -> {}",
+        native_fast_s.shape.instructions + 10 < base_s.shape.instructions,
+        "native_f16 + dxil_fast_math should lower v_sqrt_f16 natively: {} -> {}",
         base_s.shape.instructions,
-        native_s.shape.instructions
+        native_fast_s.shape.instructions
     );
     // v_mul_legacy_f32 v0, v1, v2 (VOP2 opcode 0x07)
     let mul_leg = [vop2(V_MUL_LEGACY_F32, 0, vg(1), 2)];

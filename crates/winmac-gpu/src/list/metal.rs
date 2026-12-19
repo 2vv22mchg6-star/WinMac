@@ -2976,10 +2976,7 @@ fn sync_to_scope(sync: u32) -> u64 {
 }
 
 fn access_to_scope(access: u32) -> u64 {
-    if access == BARRIER_ACCESS_NO_ACCESS {
-        return 0;
-    }
-    if access == 0 || (access & !BARRIER_ACCESS_KNOWN) != 0 {
+    if access == 0 || access == BARRIER_ACCESS_NO_ACCESS || (access & !BARRIER_ACCESS_KNOWN) != 0 {
         return SCOPE_ALL;
     }
     let mut s = 0u64;
@@ -2995,7 +2992,25 @@ fn access_to_scope(access: u32) -> u64 {
     if (access & BARRIER_ACCESS_ACCEL_ONLY) != 0 {
         s |= SCOPE_ACCEL;
     }
+    // D3D12 BUILD_RT_AS / COPY_RT_AS / EMIT_RT_AS_POSTBUILD_INFO legally pair with
+    // SHADER_RESOURCE (0x80), UNORDERED_ACCESS (0x10), and RAYTRACING_ACCELERATION_STRUCTURE_READ (0x4000).
+    if (access & (0x10 | 0x80 | 0x4000)) != 0 {
+        s |= SCOPE_ACCEL;
+    }
+    // CLEAR_UNORDERED_ACCESS_VIEW may execute via dispatch or blit.
+    if (access & 0x10) != 0 {
+        s |= SCOPE_BLIT;
+    }
     s
+}
+
+fn record_scope(sync: u32, access: u32) -> u64 {
+    let ss = sync_to_scope(sync);
+    if ss == 0 {
+        return 0;
+    }
+    let inter = ss & access_to_scope(access);
+    if inter != 0 { inter } else { ss }
 }
 
 fn access_is_pure_read(a: u32) -> bool {
@@ -3006,7 +3021,6 @@ fn enhanced_record_is_noop(sync_before: u32, sync_after: u32, access_before: u32
     if sync_before == BARRIER_SYNC_NONE
         || sync_after == BARRIER_SYNC_NONE
         || sync_after == BARRIER_SYNC_SPLIT
-        || access_before == BARRIER_ACCESS_NO_ACCESS
     {
         return true;
     }
@@ -3097,8 +3111,8 @@ unsafe fn group_textures(groups: &[BarrierGroup]) -> Result<(Vec<This>, [u64; 2]
             let access_before = unsafe { base.add(8).cast::<u32>().read_unaligned() };
             let access_after = unsafe { base.add(12).cast::<u32>().read_unaligned() };
             if !enhanced_record_is_noop(sync_before, sync_after, access_before, access_after) {
-                let bs = sync_to_scope(sync_before) & access_to_scope(access_before);
-                let as_ = sync_to_scope(sync_after) & access_to_scope(access_after);
+                let bs = record_scope(sync_before, access_before);
+                let as_ = record_scope(sync_after, access_after);
                 if bs != 0 && as_ != 0 {
                     need_barrier = true;
                     before_scope |= bs;
@@ -4605,8 +4619,33 @@ mod tests {
         assert!(rt_need);
         assert_eq!(rt_scope, SCOPE_RENDER | (SCOPE_DISPATCH << 4) | SCOPE_VIS_DEVICE);
 
-        // NO_ACCESS before is a no-op (no prior writes to wait for).
-        assert!(enhanced_record_is_noop(0x80, 0x80, BARRIER_ACCESS_NO_ACCESS, 0x10));
+        // NO_ACCESS before with non-zero sync is an aliasing/discard execution barrier, not a no-op.
+        assert!(!enhanced_record_is_noop(0x80, 0x80, BARRIER_ACCESS_NO_ACCESS, 0x10));
+        assert!(enhanced_record_is_noop(BARRIER_SYNC_NONE, 0x80, BARRIER_ACCESS_NO_ACCESS, 0x10));
+        let mut alias = [0u8; 40];
+        alias[0..4].copy_from_slice(&0x80u32.to_le_bytes()); // COMPUTE_SHADING
+        alias[4..8].copy_from_slice(&0x80u32.to_le_bytes()); // COMPUTE_SHADING
+        alias[8..12].copy_from_slice(&BARRIER_ACCESS_NO_ACCESS.to_le_bytes());
+        alias[12..16].copy_from_slice(&0x10u32.to_le_bytes()); // UNORDERED_ACCESS
+        alias[16..24].copy_from_slice(&0x8000usize.to_le_bytes());
+        let alias_groups = [BarrierGroup { kind: GROUP_BUFFER, count: 1, records: alias.as_ptr() }];
+        // SAFETY: the record above.
+        let (_, _, alias_need, alias_scope) = unsafe { group_textures(&alias_groups) }.unwrap();
+        assert!(alias_need);
+        assert_eq!(alias_scope, SCOPE_DISPATCH | (SCOPE_DISPATCH << 4) | SCOPE_VIS_DEVICE);
+
+        // RT acceleration-structure barrier (BUILD_RT_AS with RT_AS_READ / SHADER_RESOURCE / UAV) must not drop.
+        let mut rt_bar = [0u8; 40];
+        rt_bar[0..4].copy_from_slice(&0x80u32.to_le_bytes()); // COMPUTE_SHADING
+        rt_bar[4..8].copy_from_slice(&0x80_0000u32.to_le_bytes()); // BUILD_RAYTRACING_ACCELERATION_STRUCTURE
+        rt_bar[8..12].copy_from_slice(&0x10u32.to_le_bytes()); // UNORDERED_ACCESS
+        rt_bar[12..16].copy_from_slice(&0x80u32.to_le_bytes()); // SHADER_RESOURCE
+        rt_bar[16..24].copy_from_slice(&0x9000usize.to_le_bytes());
+        let rt_bar_groups = [BarrierGroup { kind: GROUP_BUFFER, count: 1, records: rt_bar.as_ptr() }];
+        // SAFETY: the record above.
+        let (_, _, rt_bar_need, rt_bar_scope) = unsafe { group_textures(&rt_bar_groups) }.unwrap();
+        assert!(rt_bar_need);
+        assert_eq!(rt_bar_scope, SCOPE_DISPATCH | (SCOPE_ACCEL << 4) | SCOPE_VIS_DEVICE);
 
         // Pure read-to-read and SYNC_NONE records need no GPU barrier.
         let mut rar = [0u8; 64];

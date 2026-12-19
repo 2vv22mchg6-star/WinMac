@@ -1760,6 +1760,13 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             }
             built
         } else {
+            // Drain deferred size queries before rebuilding/refitting a handle in place
+            // (a prior job.top flush clears `pending` without draining `pending_sizes`).
+            if pending_sizes.iter().any(|(h, _)| *h == object.handle) {
+                for (handle, slot) in pending_sizes.drain(..) {
+                    stream.rt_size(handle, slot);
+                }
+            }
             if refit {
                 stream.build_bottom(object.handle, desc.usage | RT_REFIT, desc.refit_scratch.max(256), unmapped, &words);
             } else {
