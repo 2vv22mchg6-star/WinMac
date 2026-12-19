@@ -170,14 +170,20 @@ HOME="$fixture/empty-home" PATH="$fixture/bin:/usr/bin:/bin" \
     WINE= WINMAC_WINE_ARM64=1 WINMAC_ARM64EC=0 WINMAC_GPU= WINMAC_SET= \
     sh "$fixture/tools/macos/winmac.sh" --version
 
-# 9. build-wine-arm64.sh --check-loader rejects SDK 12.0 and accepts SDK 15.0.
-if err=$(PATH="$fixture/bin:/usr/bin:/bin" OTOOL_SDK=12.0 \
-    zsh "$root/tools/macos/build-wine-arm64.sh" --check-loader "$arm64_app" 2>&1); then
-    echo "expected --check-loader failure for SDK 12.0 wine.app" >&2
-    exit 1
-fi
-printf '%s\n' "$err" | grep -q 'macOS SDK 12.0 (< 13.0)'
-PATH="$fixture/bin:/usr/bin:/bin" OTOOL_SDK=15.0 \
-    zsh "$root/tools/macos/build-wine-arm64.sh" --check-loader "$arm64_app" > /dev/null
+# 9. build-wine-arm64.sh --check-loader accepts SDK 12.0 with a note (the Wine built here leaves the x18
+# switch alone under such a loader) and SDK 15.0 without one.
+note=$(PATH="$fixture/bin:/usr/bin:/bin" OTOOL_SDK=12.0 \
+    zsh "$root/tools/macos/build-wine-arm64.sh" --check-loader "$arm64_app" 2>&1)
+printf '%s\n' "$note" | grep -q 'macOS SDK 12.0 (< 13.0)'
+note=$(PATH="$fixture/bin:/usr/bin:/bin" OTOOL_SDK=15.0 \
+    zsh "$root/tools/macos/build-wine-arm64.sh" --check-loader "$arm64_app" 2>&1)
+! printf '%s\n' "$note" | grep -q '< 13.0'
 
-printf '%s\n' 'Wine signing: preloader signed once and ARM64 Wine fails fast when missing, unsigned, or linked with SDK < 13.0'
+# 10. winmac.sh allows an SDK 12.0 loader when ntdll.so toggles x18 but carries the legacy-loader handling.
+printf '%s\n' 'winmac-legacy-x18' >> "$arm64_prefix/lib/wine/aarch64-unix/ntdll.so"
+HOME="$fixture/empty-home" PATH="$fixture/bin:/usr/bin:/bin" \
+    NM_X18=1 OTOOL_SDK=12.0 \
+    WINE= WINMAC_WINE_ARM64=1 WINMAC_ARM64EC=0 WINMAC_GPU= WINMAC_SET= \
+    sh "$fixture/tools/macos/winmac.sh" --version
+
+printf '%s\n' 'Wine signing: preloader signed once and ARM64 Wine fails fast when missing, unsigned, or linked with SDK < 13.0 under a Wine that does not allow for it'

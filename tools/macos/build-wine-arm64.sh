@@ -101,14 +101,9 @@ for line in sdk_info.splitlines():
 if sdk_ver:
     m = re.match(r"^(\d+)(?:\.(\d+))?", sdk_ver)
     if m and 0 < int(m.group(1)) < 13:
-        print(
-            f"wine.app was linked against macOS SDK {sdk_ver} (< 13.0): {app}\n"
-            "macOS 26.4+ enables legacy custom x18 ABI at startup for SDK < 13.0 executables, "
-            "causing Wine 12's os_set_custom_x18_abi_enabled(true) to trap on wineboot. "
-            "Rebuild or obtain a wine.app loader linked against macOS SDK 13.0+.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
+        # Such a loader starts with the system's legacy x18 handling on, where Wine's own switch traps.
+        # The Wine built here leaves the switch alone for it (wine-ntdll-macos-arm64-x18-legacy.patch).
+        print(f"note: wine.app is linked against macOS SDK {sdk_ver} (< 13.0); this Wine allows for it", file=sys.stderr)
 PY
     SIGNED_LOADER_APP="$app"
 }

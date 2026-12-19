@@ -121,7 +121,8 @@ else
         echo "native ARM64 Wine loader at $arm64_app is not validly signed: run tools/macos/setup-arm64.sh first (or unset WINMAC_WINE_ARM64 to run with Rosetta 2)" >&2
         exit 1
     fi
-    if [ -f "$arm64_unix/ntdll.so" ] && nm -u "$arm64_unix/ntdll.so" 2> /dev/null | grep -q '_os_set_custom_x18_abi_enabled'; then
+    if [ -f "$arm64_unix/ntdll.so" ] && ! grep -a -q 'winmac-legacy-x18' "$arm64_unix/ntdll.so" &&
+        nm -u "$arm64_unix/ntdll.so" 2> /dev/null | grep -q '_os_set_custom_x18_abi_enabled'; then
         for loader in "$WINE" "$arm64_app/Contents/MacOS/wine"; do
             [ -f "$loader" ] || continue
             sdk="$(otool -arch arm64 -l "$loader" 2> /dev/null | awk '
