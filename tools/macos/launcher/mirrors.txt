@@ -1,0 +1,2 @@
+# HTTPS Git mirrors the launcher asks for release tags when GitHub does not answer, one per line, in order.
+# A mirror release installs only if its tag is SSH-signed by a key in release-signers.

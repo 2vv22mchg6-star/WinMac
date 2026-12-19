@@ -123,11 +123,18 @@ struct Launcher: View {
                     HStack {
                         if updater.installing {
                             ProgressView().controlSize(.small)
-                            Text("Installing \(release.tag_name)… Keep WinMac open.")
+                            Text(release.mirror == nil ? "Installing \(release.tag_name)… Keep WinMac open."
+                                 : "Building \(release.tag_name) from the mirror (a few minutes)… Keep WinMac open.")
                         } else {
                             Text("WinMac \(release.tag_name) is available.").bold()
+                            if release.mirror != nil {
+                                Text("From the mirror, as GitHub didn’t answer.").foregroundStyle(.secondary)
+                            }
                             Spacer()
-                            Link("Release notes", destination: URL(string: "https://github.com/sahib453/WinMac/releases/latest")!)
+                            if release.mirror == nil {
+                                Link("Release notes",
+                                     destination: URL(string: "https://github.com/sahib453/WinMac/releases/latest")!)
+                            }
                             Button("Later") { updater.available = nil }
                             Button("Update & Restart") { updater.install() }
                                 .buttonStyle(.borderedProminent)
