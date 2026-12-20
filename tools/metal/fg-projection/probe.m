@@ -19,6 +19,8 @@ enum { W = 1920, H = 1080, IW = 960, IH = 544 };
 enum { W = 1920, H = 1080, IW = 1120, IH = 624 };
 #elif defined(WQHD_SX)
 enum { W = 2560, H = 1440, IW = 1484, IH = 834 };
+#elif defined(TALL_SX)
+enum { W = 2304, H = 1440, IW = 1332, IH = 832 };
 #elif defined(TALL)
 enum { W = 1728, H = 1080, IW = 1008, IH = 624 };
 #elif defined(QUALITY)
