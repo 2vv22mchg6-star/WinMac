@@ -8,17 +8,18 @@ WINMAC_AUDIO_LEVEL=0 turn the two halves off.
 
 --- a/dlls/winecoreaudio.drv/coreaudio.c
 +++ b/dlls/winecoreaudio.drv/coreaudio.c
-@@ -48,6 +48,9 @@
+@@ -48,6 +48,10 @@
  #include <AudioToolbox/AudioConverter.h>
  #include <AudioUnit/AudioUnit.h>
  #include <os/lock.h>
 +#include <mach/mach.h>
 +#include <mach/mach_time.h>
 +#include <mach/thread_policy.h>
++#include <pthread.h>
  
  #undef LoadResource
  #undef CompareString
-@@ -111,6 +114,8 @@
+@@ -111,6 +115,8 @@
      BOOL cushion_hold;
      UINT32 underruns, underrun_frames, cb_frames, holds, reported_underruns;
      UINT64 report_at_frames;
@@ -27,7 +28,7 @@ WINMAC_AUDIO_LEVEL=0 turn the two halves off.
  };
  
  /* An event-driven client that writes one period at each event (Wine's spatial audio streams do) never has
-@@ -140,6 +145,14 @@
+@@ -140,6 +146,14 @@
          on = env && !strcmp(env, "1");
      }
      return on;
@@ -42,7 +43,7 @@ WINMAC_AUDIO_LEVEL=0 turn the two halves off.
  }
  
  static ULONG_PTR zero_bits = 0;
-@@ -1871,24 +1884,69 @@
+@@ -1871,24 +1885,74 @@
      os_unfair_lock_unlock(&stream->lock);
      params->result = S_OK;
      return STATUS_SUCCESS;
@@ -54,15 +55,20 @@ WINMAC_AUDIO_LEVEL=0 turn the two halves off.
 +{
 +    mach_timebase_info_data_t tb;
 +    thread_time_constraint_policy_data_t tc;
-+    double ns_to_abs;
++    double ns_to_abs, period_ns = period * 100.0, computation_ns = 300000, constraint_ns = 1500000;
 +
++    /* The kernel refuses a policy whose times are longer than its period. */
++    if(period_ns > 0){
++        constraint_ns = min(constraint_ns, period_ns);
++        computation_ns = min(computation_ns, constraint_ns);
++    }
 +    mach_timebase_info(&tb);
 +    ns_to_abs = (double)tb.denom / tb.numer;
-+    tc.period = period * 100 * ns_to_abs;
-+    tc.computation = 300000 * ns_to_abs;
-+    tc.constraint = 1500000 * ns_to_abs;
++    tc.period = period_ns * ns_to_abs;
++    tc.computation = computation_ns * ns_to_abs;
++    tc.constraint = constraint_ns * ns_to_abs;
 +    tc.preemptible = TRUE;
-+    thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&tc,
++    thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&tc,
 +                      THREAD_TIME_CONSTRAINT_POLICY_COUNT);
  }
  
@@ -113,7 +119,7 @@ WINMAC_AUDIO_LEVEL=0 turn the two halves off.
          NtDelayExecution(FALSE, &delay);
          NtQueryPerformanceCounter(&last, NULL);
  
-@@ -2071,6 +2129,11 @@
+@@ -2071,6 +2135,11 @@
          stream->getbuf_last = 0;
  
          if(audio_diag() && stream->written_frames >= stream->report_at_frames){
