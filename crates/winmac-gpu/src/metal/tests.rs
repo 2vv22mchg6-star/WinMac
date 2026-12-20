@@ -3771,3 +3771,60 @@ fn bridge_host_memory_returns_macos_counts() {
     assert!(compressor.is_some(), "expected vm.compressor_bytes_used");
     assert!(swap.is_some(), "expected vm.swapusage");
 }
+
+/// A held barrier is the stream's last command until another is recorded: taken out, a dispatch goes ahead of
+/// it and it is held again after; any other command leaves it where it is.
+#[test]
+fn a_held_barrier_lets_a_dispatch_go_ahead_and_stays_before_anything_else() {
+    let mut s = Stream::default();
+    s.barrier_held(0x199);
+    assert!(s.holds_barrier());
+    let before = s.words().len();
+    // A second one widens the one held: no second command.
+    s.barrier_held(0x22);
+    assert_eq!(s.words().len(), before);
+    assert_eq!(s.take_held_barrier(), Some(0x199 | 0x22));
+    assert!(s.words().is_empty() && !s.holds_barrier() && s.is_empty());
+    s.dispatch(1, [8, 8, 1], (0, 0), &[0; 16], [1, 1, 1]);
+    s.barrier_held(0x199);
+    assert_eq!(s.words()[s.words().len() - 2] & 0xffff, stream::Kind::Barrier as u64);
+    // Anything recorded after it leaves it in the stream.
+    s.dispatch(1, [8, 8, 1], (0, 0), &[0; 16], [1, 1, 1]);
+    assert!(!s.holds_barrier());
+    assert_eq!(s.take_held_barrier(), None);
+}
+
+/// What the dispatches since the last point of order touched: a stream starts with nothing known (streams
+/// are joined with no order between them); a barrier between dispatches that stays makes a point of order;
+/// a dispatch conflicts where it writes what was read or written, or reads what was written.
+#[test]
+fn a_dispatch_conflicts_with_what_was_written_before_it_since_the_last_point_of_order() {
+    let (a, b, c) = ((0x1000, 0x2000), (0x3000, 0x4000), (0x1800, 0x1900));
+    let mut s = Stream::default();
+    assert!(s.run_conflicts(&[], &[]), "nothing is known at a stream's start");
+    s.barrier();
+    assert!(!s.run_conflicts(&[a], &[b]));
+    s.dispatch(1, [8, 8, 1], (0, 0), &[0; 16], [1, 1, 1]);
+    s.run_touch(&[a], &[b]);
+    assert!(!s.run_conflicts(&[a], &[]), "two reads of the same memory");
+    assert!(s.run_conflicts(&[], &[c]), "a write of what was read");
+    assert!(s.run_conflicts(&[b], &[]), "a read of what was written");
+    assert!(s.run_conflicts(&[], &[b]), "a write of what was written");
+    // A held barrier that stays is a point of order when it is one between dispatches.
+    s.barrier_held(0x199);
+    s.dispatch(1, [8, 8, 1], (0, 0), &[0; 16], [1, 1, 1]);
+    assert!(!s.run_conflicts(&[], &[b]));
+    // One taken out again is none.
+    s.run_touch(&[], &[b]);
+    s.barrier_held(0x199);
+    let _ = s.take_held_barrier();
+    assert!(s.run_conflicts(&[b], &[]));
+    // Any other command: no longer all known.
+    s.barrier();
+    s.copy((1, 0), (2, 0), 16);
+    assert!(s.run_conflicts(&[], &[]));
+    // A dispatch whose reach cannot be told.
+    s.barrier();
+    s.run_poison();
+    assert!(s.run_conflicts(&[], &[]));
+}

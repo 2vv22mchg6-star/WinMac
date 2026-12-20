@@ -361,7 +361,7 @@ fn compute_wait(p: &Pending) -> Option<Duration> {
         std::env::var("WINMAC_COMPUTE_WAIT_MS")
             .ok()
             .and_then(|value| value.trim().parse().ok())
-            .unwrap_or(1000)
+            .unwrap_or(100)
     });
     (ms > 0).then(|| Duration::from_millis(ms))
 }

@@ -476,6 +476,9 @@ impl Shader {
         let h = self.annotate(block, h, 11, 0);
         self.flags |= flags::RAW_BUFFERS;
         self.root_srvs.push((slot, h));
+        if slot == VIEW_STRIDES {
+            self.m.host_tables.push(h);
+        }
         h
     }
 
@@ -563,6 +566,7 @@ impl Shader {
         let h = self.annotate(block, h, 11, 0);
         self.flags |= flags::RAW_BUFFERS;
         self.memory = Some(h);
+        self.m.host_tables.push(h);
         h
     }
 

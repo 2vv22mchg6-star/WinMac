@@ -2020,11 +2020,51 @@ fn atomic_usage(raw_format: u64, samples: u32, usage: u64) -> u64 {
 fn usage_for(desc: &ResourceDesc) -> u64 {
     let raw = pixel(desc);
     let writable = format::shader_writable(raw) || (raw == mtl::RGB9E5_FLOAT && desc.sample_count.max(1) == 1);
-    let base = 1 | 0x10
+    let base = 1 | if plain_views(desc, raw, view_usage()) { 0 } else { 0x10 }
         | if desc.flags & (RENDER_TARGET | DEPTH_FLAG) != 0 { 4 } else { 0 }
         | if desc.flags & UNORDERED != 0 && writable { 2 } else { 0 };
     base | atomic_usage(raw, desc.sample_count.max(1), base)
 }
+
+/// mac, `WINMAC_METAL_VIEW_USAGE` (0 unless set; not measured on any Apple family yet): which textures are made
+/// without `MTLTextureUsagePixelFormatView`, a usage the GPU's compression of a texture's contents does not go
+/// with. `1`: depth textures with no stencil. `2`: also render targets of a format with one reading (not a
+/// typeless one, not RGB9E5). Such a texture can only be viewed in its own format or its sRGB twin
+/// ([`MetalTexture::view`] refuses another view and counts it).
+fn view_usage() -> u8 {
+    static ON: OnceLock<u8> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("WINMAC_METAL_VIEW_USAGE").ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(0).min(2);
+        if on != 0 {
+            tracing::info!("WINMAC_METAL_VIEW_USAGE={on}: no pixel-format-view usage on depth textures without stencil (1) and typed render targets (2)");
+        }
+        on
+    })
+}
+
+/// Whether a texture of `desc`, made in Metal format `raw`, gets no pixel-format-view usage at `level` of
+/// [`view_usage`].
+fn plain_views(desc: &ResourceDesc, raw: u64, level: u8) -> bool {
+    if level == 0 || desc.flags & UNORDERED != 0 {
+        return false;
+    }
+    if desc.flags & DEPTH_FLAG != 0 {
+        return matches!(raw, mtl::DEPTH16_UNORM | mtl::DEPTH32_FLOAT);
+    }
+    level >= 2
+        && desc.flags & RENDER_TARGET != 0
+        && raw != mtl::RGB9E5_FLOAT
+        && raw != mtl::INVALID
+        && !typeless(crate::resource::pc_format(desc.format))
+}
+
+/// DXGI's typeless formats: a texture of one is read through views of its typed formats.
+fn typeless(dxgi: u32) -> bool {
+    matches!(dxgi, 1 | 5 | 9 | 13 | 15 | 19 | 21 | 23 | 27 | 33 | 39 | 44 | 46 | 48 | 53 | 60 | 64 | 70 | 73 | 76 | 79 | 82 | 90 | 92 | 94 | 97)
+}
+
+/// Views of another format refused for want of pixel-format-view usage ([`view_usage`]).
+static VIEW_REFUSED: AtomicU64 = AtomicU64::new(0);
 
 /// What [`make`] asks Metal for, for a title texture of `desc` with `more`
 /// usage than it needs: the format the texture is made in, samples, layers, the `MTLTextureType`, whether the
@@ -3367,6 +3407,13 @@ impl MetalTexture {
         let (format, kind, level, levels, slice, slices, swizzle) = key;
         // Metal stops the process on a view it does not make.
         if !format::view_compatible(self.format, format) || !format::same_texel_size(self.format, format) {
+            return None;
+        }
+        if self.usage & 0x10 == 0 && format != self.format && !format::srgb_twins(self.format, format) {
+            let n = VIEW_REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::warn!(n, of = self.format, view = format, "metal: a view of another format of a texture made without pixel-format-view usage is refused (WINMAC_METAL_VIEW_USAGE)");
+            }
             return None;
         }
         let full_slices = if self.kind == kind::THREE { 1 } else { self.depth_or_layers };
