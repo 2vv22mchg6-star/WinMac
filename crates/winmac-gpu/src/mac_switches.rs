@@ -387,6 +387,21 @@ pub(crate) fn uniform_strict() -> bool {
     })
 }
 
+/// Whether a first-lane read of a value that is the same in every lane of the console wave is the lane's own
+/// value outside halves too (`winmac_shader::emit::Options::uniform_first`): only with
+/// `WINMAC_UNIFORM_FIRST=1`. Fewer wave operations, and descriptor words that can be merged; it changes
+/// translations. Not measured on any Apple family yet.
+pub(crate) fn uniform_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_UNIFORM_FIRST").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_UNIFORM_FIRST=1: a first-lane read of a value the same in every lane is the lane's own value");
+        }
+        on
+    })
+}
+
 /// Whether the halves' walk also opens regions holding whole-wave code, and
 /// a first-lane read under a narrowed EXEC is handed over across the halves
 /// (`winmac_shader::emit::Options::halves_whole_wave`):
