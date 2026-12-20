@@ -2063,18 +2063,153 @@ pub(crate) fn finished_frame() -> u64 {
     FINISHED.load(Ordering::Relaxed)
 }
 
-/// Once a frame: releases what went [`GRAVE_FRAMES`] frames or more before
-/// a frame whose submitted work the GPU has run (it runs frames behind:
-/// waiting for all of it to be done, the grave never emptied).
-pub(crate) fn reap(frame: u64, last_serial: u64) {
+/// `WINMAC_METAL_ASYNC_REAP=1`: opt-in background worker (`winmac-metal-reap`)
+/// that drains `GRAVE`, deferred unmaps, and periodic eviction off the submit
+/// thread so `m.completed()` / `m.release()` / `VirtualFree` do not stall frame
+/// pacing.
+fn async_reap_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_METAL_ASYNC_REAP");
+        if on {
+            tracing::info!("WINMAC_METAL_ASYNC_REAP=1: offloading grave reaping and periodic eviction to winmac-metal-reap");
+        }
+        on
+    })
+}
+
+#[derive(Default)]
+struct ReapPending {
+    presents: Vec<(u64, u64)>,
+    latest_frame: u64,
+    run_governor: bool,
+    run_evict_tex: bool,
+    run_evict_typed: bool,
+}
+
+struct ReapBatch {
+    presents: Vec<(u64, u64)>,
+    latest_frame: u64,
+    run_governor: bool,
+    run_evict_tex: bool,
+    run_evict_typed: bool,
+}
+
+struct AsyncReapQueue {
+    state: Mutex<ReapPending>,
+    cvar: std::sync::Condvar,
+    stopping: AtomicBool,
+    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl AsyncReapQueue {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(ReapPending {
+                presents: Vec::new(),
+                latest_frame: 0,
+                run_governor: false,
+                run_evict_tex: false,
+                run_evict_typed: false,
+            }),
+            cvar: std::sync::Condvar::new(),
+            stopping: AtomicBool::new(false),
+            handle: Mutex::new(None),
+        }
+    }
+
+    fn enqueue(&self, frame: u64, last_serial: u64, run_evict_tex: bool, run_evict_typed: bool) {
+        if self.stopping.load(Ordering::Acquire) {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if frame > st.latest_frame {
+            st.latest_frame = frame;
+        }
+        st.run_governor = true;
+        st.run_evict_tex |= run_evict_tex;
+        st.run_evict_typed |= run_evict_typed;
+        st.presents.push((frame, last_serial));
+        self.cvar.notify_one();
+    }
+
+    fn take_batch(&self) -> Option<ReapBatch> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if self.stopping.load(Ordering::Acquire) {
+                return None;
+            }
+            if !st.presents.is_empty() {
+                let presents = std::mem::take(&mut st.presents);
+                let batch = ReapBatch {
+                    presents,
+                    latest_frame: st.latest_frame,
+                    run_governor: st.run_governor,
+                    run_evict_tex: st.run_evict_tex,
+                    run_evict_typed: st.run_evict_typed,
+                };
+                st.run_governor = false;
+                st.run_evict_tex = false;
+                st.run_evict_typed = false;
+                return Some(batch);
+            }
+            st = self.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn start<F>(&self, worker: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let mut slot = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() || self.stopping.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(h) = std::thread::Builder::new()
+            .name("winmac-metal-reap".into())
+            .spawn(worker)
+        {
+            *slot = Some(h);
+        }
+    }
+
+    fn stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.cvar.notify_all();
+        let h = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(h) = h {
+            let _ = h.join();
+        }
+    }
+}
+
+static ASYNC_REAP: AsyncReapQueue = AsyncReapQueue::new();
+
+/// Signals the optional async reap worker to exit and joins it cleanly.
+#[allow(dead_code)]
+pub(crate) fn stop_reap_worker() {
+    ASYNC_REAP.stop();
+}
+
+fn reap_batch(
+    presents: &[(u64, u64)],
+    latest_frame: u64,
+    run_governor: bool,
+    run_evict_tex: bool,
+    run_evict_typed: bool,
+) {
     // mac (`WINMAC_METAL_GOVERNOR`): the device's memory, looked at once a frame; past its target the pass runs
     // without waiting for its turn.
-    let for_target = super::governor::look(frame);
-    if (frame.is_multiple_of(15) || for_target) && frame > 0 {
-        super::texture::evict_unused(frame);
+    let for_target = if run_governor {
+        super::governor::look(latest_frame)
+    } else {
+        false
+    };
+    if (run_evict_tex || for_target) && latest_frame > 0 {
+        super::texture::evict_unused(latest_frame);
     }
-    if (frame.is_multiple_of(30) || for_target) && frame > 0 {
-        crate::descriptor::metal::evict_unused_typed(frame);
+    if (run_evict_typed || for_target) && latest_frame > 0 {
+        crate::descriptor::metal::evict_unused_typed(latest_frame);
     }
     let Some(m) = super::metal() else { return };
     let done = m.completed();
@@ -2082,10 +2217,12 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
     // The newest present whose work has all run.
     let mut finished = None;
     {
-        let mut presents = PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
-        presents.push_back((frame, last_serial));
-        while presents.front().is_some_and(|&(_, serial)| serial <= done) {
-            finished = presents.pop_front().map(|(f, _)| f);
+        let mut queue = PRESENTS.lock().unwrap_or_else(|e| e.into_inner());
+        for &(frame, last_serial) in presents {
+            queue.push_back((frame, last_serial));
+        }
+        while queue.front().is_some_and(|&(_, serial)| serial <= done) {
+            finished = queue.pop_front().map(|(f, _)| f);
         }
     }
     let Some(finished) = finished else { return };
@@ -2147,6 +2284,40 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
         super::pages::free_ids(&to_free);
         super::pages::finish_deferred_unmaps(&to_finish);
     }
+}
+
+/// Once a frame: releases what went [`GRAVE_FRAMES`] frames or more before
+/// a frame whose submitted work the GPU has run (it runs frames behind:
+/// waiting for all of it to be done, the grave never emptied).
+pub(crate) fn reap(frame: u64, last_serial: u64) {
+    let evict_tex = frame > 0 && frame.is_multiple_of(15);
+    let evict_typed = frame > 0 && frame.is_multiple_of(30);
+    if async_reap_on() {
+        if ASYNC_REAP.stopping.load(Ordering::Acquire) || super::metal().is_none() {
+            return;
+        }
+        ASYNC_REAP.start(|| {
+            // SAFETY: a plain priority change on our own worker thread.
+            unsafe {
+                use windows::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            while let Some(batch) = ASYNC_REAP.take_batch() {
+                reap_batch(
+                    &batch.presents,
+                    batch.latest_frame,
+                    batch.run_governor,
+                    batch.run_evict_tex,
+                    batch.run_evict_typed,
+                );
+            }
+        });
+        ASYNC_REAP.enqueue(frame, last_serial, evict_tex, evict_typed);
+        return;
+    }
+    reap_batch(&[(frame, last_serial)], frame, true, evict_tex, evict_typed);
 }
 
 /// Waits for the GPU to finish the work submitted so far, however long it
@@ -3144,5 +3315,35 @@ mod tests {
         assert!(recorded.contains(&(step(2) as u64)), "constituent step 2 recorded");
         assert!(recorded.contains(&9001), "superseded owned span wrap_id recorded");
         assert!(!recorded.contains(&9999), "replacement span wrap_id not recorded");
+    }
+
+    #[test]
+    fn async_reap_queue_coalesces_batches_preserves_present_order_and_stops_cleanly() {
+        let q = std::sync::Arc::new(AsyncReapQueue::new());
+        q.enqueue(10, 100, false, false);
+        q.enqueue(11, 110, true, false);
+        q.enqueue(12, 120, false, true);
+
+        let batch = q.take_batch().expect("coalesced batch");
+        assert_eq!(batch.presents, vec![(10, 100), (11, 110), (12, 120)]);
+        assert_eq!(batch.latest_frame, 12);
+        assert!(batch.run_governor);
+        assert!(batch.run_evict_tex);
+        assert!(batch.run_evict_typed);
+
+        let q_worker = std::sync::Arc::clone(&q);
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen_worker = std::sync::Arc::clone(&seen);
+        q.start(move || {
+            while let Some(b) = q_worker.take_batch() {
+                seen_worker.lock().unwrap_or_else(|e| e.into_inner()).extend(b.presents);
+            }
+        });
+        q.enqueue(13, 130, false, false);
+        // Let worker observe the queued item or stop immediately; either way stop() joins cleanly.
+        q.stop();
+        assert!(q.take_batch().is_none());
+        let recorded = seen.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(recorded.is_empty() || *recorded == vec![(13, 130)]);
     }
 }
