@@ -1118,8 +1118,10 @@ static BOOL present_mtl4_body_impl(
         dispatch_semaphore_t isem = mtl4_pres_sem[disp_ip_slot];
         uint32_t idisp_gen = atomic_load_explicit(&mtl4_disp_gen, memory_order_relaxed);
         MTL4CommitOptions *iopts = [MTL4CommitOptions new];
+        u64 interp_commit_ns = now_ns();
         [iopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
             (void)disp_i_retain;
+            mtl4_slow_note("present of a made frame", interp_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
             if (fb.error) {
                 if (error_word) atomic_fetch_add(error_word, 1);
                 mtl4_note_fault_gen("present_fg_disp", frame_id, idisp_gen, fb.error);
@@ -1251,8 +1253,10 @@ static BOOL present_mtl4_body_impl(
     dispatch_semaphore_t rsem = mtl4_pres_sem[rp_slot];
     uint32_t rdisp_gen = atomic_load_explicit(&mtl4_disp_gen, memory_order_relaxed);
     MTL4CommitOptions *ropts = [MTL4CommitOptions new];
+    u64 real_commit_ns = now_ns();
     [ropts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
         (void)real_retain;
+        mtl4_slow_note("present", real_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
         if (fb.error) {
             if (error_word) atomic_fetch_add(error_word, 1);
             mtl4_note_fault_gen("present_real", frame_id, rdisp_gen, fb.error);

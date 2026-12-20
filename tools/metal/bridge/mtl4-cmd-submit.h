@@ -631,8 +631,10 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     } \
     uint32_t _mid_qgen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed); \
     MTL4CommitOptions *_mopts = [MTL4CommitOptions new]; \
+    u64 _mid_commit_ns = now_ns(); \
     [_mopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) { \
         atomic_fetch_sub(&cb_inflight, 1); \
+        mtl4_slow_note("mid", _mid_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime); \
         atomic_store(&cb_last_done_ns, now_ns()); \
         int _fb_ok = (fb.error == nil); \
         if (fb.error) { \
@@ -2560,6 +2562,119 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 #ifdef WINMAC_HAVE_FSR4
                     want_fsr4 = fsr4_requested() && !atomic_load(&fsr4_failed);
 #endif
+#ifdef WINMAC_HAVE_FSR4
+                    // FSR 4 in line on this command buffer, as the Metal 4 MetalFX scaler below: no Metal 3 command
+                    // buffer, so no shared-event hand-off to the Metal 3 queue and back, which is where a frame stopped
+                    // for about 4 s (#452). WINMAC_FSR4_MTL4_INLINE=0 keeps the hand-off. A reactive mask, or a frame
+                    // the port refuses, takes the hand-off path below as before.
+                    static int fsr4_inline = -1;
+                    if (fsr4_inline < 0) { const char *e = getenv("WINMAC_FSR4_MTL4_INLINE"); fsr4_inline = !(e && strcmp(e, "0") == 0); }
+                    if (want_fsr4 && fsr4_inline && !use_reactive) {
+                        if (!cb_retain) cb_retain = [NSMutableArray new];
+                        id<MTLTexture> out_tex = ensure_mfx_out(out_w, out_h, MTLTextureUsageShaderWrite, cb_retain);
+                        if (out_tex) {
+                            id<MTLTexture> exp_r16 = nil;
+                            if (!auto_exp) {
+                                if (!title_wants_auto && exp_tex) {
+                                    if (exp_tex.pixelFormat == MTLPixelFormatR16Float) {
+                                        exp_r16 = exp_tex;
+                                    } else {
+                                        exp_r16 = ensure_mfx_exp();
+                                        id<MTLComputePipelineState> ep = mfx_finish_pipeline(2);
+                                        if (exp_r16 && ep) {
+                                            M4_PREP_DISPATCH();
+                                            if (ok) {
+                                                if (compute_dirty) {
+                                                    [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                                                 visibilityOptions:MTL4VisibilityOptionDevice];
+                                                }
+                                                [ce4 setComputePipelineState:ep];
+                                                M4_RESET_C();
+                                                [at_c setTexture:exp_tex.gpuResourceID atIndex:0];
+                                                [at_c setTexture:exp_r16.gpuResourceID atIndex:1];
+                                                [ce4 dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                                                ce4_stages_dirty |= MTLStageDispatch;
+                                                compute_dirty = 1;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    exp_r16 = unit_exp;
+                                }
+                            }
+                            M4_END_CE4();
+                            M4_END_R4();
+                            static u64 previous_f4i;
+                            static int previous_fsr4_i;
+                            static char fsr4_stream;
+                            u64 current_f4i = atomic_load(&fsr4_presents);
+                            if (!previous_fsr4_i || current_f4i != previous_f4i + 1) winmac_fsr4_invalidate();
+                            WinMacFSR4Frame ff;
+                            memset(&ff, 0, sizeof(ff));
+                            ff.owner = &fsr4_stream;
+                            ff.color = color_view;
+                            ff.depth = depth_tex;
+                            ff.motion = motion_tex;
+                            ff.output = out_tex;
+                            ff.exposure = ((uflags & 0x20ull) != 0 || auto_exp) ? nil : exp_r16;
+                            ff.inWidth = (uint32_t)in_w;
+                            ff.inHeight = (uint32_t)in_h;
+                            ff.outWidth = (uint32_t)out_w;
+                            ff.outHeight = (uint32_t)out_h;
+                            ff.jitterX = (isfinite(jx) ? jx : 0.0f) * env_j_sign_x;
+                            ff.jitterY = (isfinite(jy) ? jy : 0.0f) * env_j_sign_y;
+                            ff.mvScaleX = (isfinite(mvx) ? mvx : 1.0f) * env_mv_sign_x;
+                            ff.mvScaleY = (isfinite(mvy) ? mvy : 1.0f) * env_mv_sign_y;
+                            ff.preExposure = (isfinite(pre_exp) && pre_exp > 0.0f) ? pre_exp : 1.0f;
+                            ff.reset = reset ? 1 : 0;
+                            ff.depthReversed = (uflags & 0x8ull) != 0;
+                            ff.outputResMV = (uflags & 0x2ull) != 0;
+                            ff.jitteredMV = (uflags & 0x4ull) != 0;
+                            ff.autoExposure = ff.exposure == nil;
+                            if (gt4_heap && gt_n < GT_MAX) {
+                                [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n)];
+                                gt_cur = &gt_rec[gt_n]; memset(gt_cur, 0, sizeof(*gt_cur)); M4_GT_PRE();
+                                gt_cur->kind = 0; gt_cur->calls = 1;
+                                gt_cur->pipe = GT_MFX_TEMPORAL; gt_cur->pipes = 1; gt_cur->last_pipe = GT_MFX_TEMPORAL;
+                            }
+                            int inline_fsr4 = winmac_fsr4_encode_mtl4(cb4, mtl4_queue, device, &ff);
+                            if (gt4_heap && gt_cur) {
+                                [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n + 1)];
+                                gt_n++; gt_cur = NULL;
+                            }
+                            previous_fsr4_i = inline_fsr4;
+                            previous_f4i = current_f4i;
+                            // The port's encoder ran on this buffer whether or not it finished a frame.
+                            mtl4_need_queue_bar = 1;
+                            mtl4_rfence_armed = 0;
+                            mtl4_last_was_render = 0;
+                            if (inline_fsr4) {
+                                if (atomic_fetch_add(&fsr4_encoded, 1) == 0)
+                                    fprintf(stderr, "winmac_metal: first FSR 4 frame encoded %ux%u -> %ux%u (in line on the Metal 4 queue)\n",
+                                            in_w, in_h, out_w, out_h);
+                                id<MTLComputePipelineState> fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
+                                if (fp) {
+                                    struct mfx_finish_args fa = { out_w, out_h, use_sharp, 0.0f };
+                                    M4_PREP_DISPATCH();
+                                    if (ok) {
+                                        [ce4 setComputePipelineState:fp];
+                                        M4_RESET_C();
+                                        [at_c setTexture:out_tex.gpuResourceID atIndex:0];
+                                        [at_c setTexture:dst_tex.gpuResourceID atIndex:1];
+                                        [at_c setAddress:M4_TLAB(&fa, sizeof(fa)) atIndex:0];
+                                        [ce4 dispatchThreadgroups:MTLSizeMake((out_w + 7) / 8, (out_h + 7) / 8, 1)
+                                            threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                                        [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                                     visibilityOptions:MTL4VisibilityOptionDevice];
+                                        ce4_stages_dirty |= MTLStageDispatch;
+                                        compute_dirty = 0;
+                                        did_mfx = 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+#endif
                     // Prefer inline MTL4FXTemporalScaler (zero cross-queue hops) unless FSR 4 is requested.
 #if WINMAC_HAVE_MTL4FX
                     if (!want_fsr4 && mtl4_fx_enabled()) {
@@ -2766,8 +2881,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 #endif
                             if (!encoded_fsr4) [mfx_temporal encodeToCommandBuffer:mfx_cb];
                             mtl4_sync_from_m3(mfx_cb);
+                            u64 mfx_commit_ns = now_ns();
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                 atomic_fetch_sub(&cb_inflight, 1);
+                                mtl4_slow_note(encoded_fsr4 ? "fsr4 on the Metal 3 queue" : "metalfx on the Metal 3 queue", mfx_commit_ns,
+                                               done.kernelStartTime, done.kernelEndTime, done.GPUStartTime, done.GPUEndTime);
                                 if (done.status == MTLCommandBufferStatusError) {
 #ifdef WINMAC_HAVE_FSR4
                                     if (encoded_fsr4) atomic_store(&fsr4_failed, 1);
@@ -3113,8 +3231,10 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 
         uint32_t cb_qgen = atomic_load_explicit(&mtl4_queue_gen, memory_order_relaxed);
         MTL4CommitOptions *opts = [MTL4CommitOptions new];
+        u64 end_commit_ns = now_ns();
         [opts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
             atomic_fetch_sub(&cb_inflight, 1);
+            mtl4_slow_note("submit", end_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
             atomic_store(&cb_last_done_ns, now_ns());
             int fb_ok = (fb.error == nil);
             if (fb.error) {
