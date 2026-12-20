@@ -1157,10 +1157,11 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
 // present is committed behind everything submitted before it. `cpu_ns` is
 // the time in this call, `waited_ns` the part of it spent waiting for a
 // drawable. Every `refit` frames the drawable size follows the window.
-// WINMAC_METAL_PRESENT_FILTER=nearest (default) | linear | metalfx: how the title's output plane is scaled to the drawable.
-// metalfx is Apple's spatial scaler (MTLFXSpatialScaler), used only when the drawable is at least as big as the plane in both
-// directions (it cannot shrink); otherwise the present stays nearest. The plane is copied into the scaler's own tracked texture
-// first, behind the title's fence, because the scaler's encoder cannot wait on a fence.
+// WINMAC_METAL_PRESENT_FILTER=nearest (default here; the launcher asks for metalfx or linear) | linear | metalfx: how the
+// title's output plane is scaled to the drawable.
+// metalfx is Apple's spatial scaler (MTLFXSpatialScaler), used only when the drawable is bigger than the plane (it cannot
+// shrink, and at the same size nearest is exact); otherwise the present stays nearest. The plane is copied into the scaler's
+// own tracked texture first, behind the title's fence, because the scaler's encoder cannot wait on a fence.
 // What the environment asks for; the settings menu changes `present_filter_mode` while the title runs (entry 18).
 static int present_filter_env(void)
 {
@@ -1184,6 +1185,7 @@ static int fx_failed;
 static id<MTLTexture> fx_prepare(id<MTLTexture> plane, MTLPixelFormat format, NSUInteger width, NSUInteger height)
 {
     if (fx_failed || plane.width > width || plane.height > height) return nil;
+    if (plane.width == width && plane.height == height) return nil; // Nothing to scale: nearest is exact.
     if (fx_scaler && fx_iw == plane.width && fx_ih == plane.height && fx_ow == width && fx_oh == height &&
         fx_ifmt == plane.pixelFormat && fx_ofmt == format)
         return fx_out;
