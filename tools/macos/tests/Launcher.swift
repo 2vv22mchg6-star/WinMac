@@ -586,6 +586,9 @@ struct LauncherTests {
             let mode = try run(launch)
             precondition(mode == expected + "\n")
         }
+        // A label keeps the colons after the first one (the 16:10 choice once showed as "10, fills a MacBook screen)").
+        let wide = quick.first { $0.id == "WINMAC_OUTPUT" }!.choices.first { $0.0 == "1728x1080" }!
+        precondition(wide.1 == "1728 × 1080 (16:10, fills a MacBook screen)")
         let percentages = renderQuality.choices.map(\.0).filter { $0.hasSuffix("%") }
         precondition(percentages == (50...66).reversed().filter { $0 != 58 }.map { "\($0)%" })
         for override in ["quality", "50%", "57%", "60%", "66%"] {

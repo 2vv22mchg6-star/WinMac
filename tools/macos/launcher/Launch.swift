@@ -26,7 +26,8 @@ struct Option: Identifiable {
         self.name = name
         self.hint = hint
         choices = values.components(separatedBy: "|").map {
-            let parts = $0.components(separatedBy: ":")
+            // The value ends at the first colon; a label may hold colons of its own ("16:10").
+            let parts = $0.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
             return (parts[0], parts.last!)
         }
     }
