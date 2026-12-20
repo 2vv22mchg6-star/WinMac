@@ -212,12 +212,13 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # Title commits of 64 MiB or more are wrapped as 32 MiB steps made resident only once used, so memory the title
   # commits and never writes is not wired (wired memory 15.9 -> 14.3 GiB, far fewer memory-pressure warnings). 0 turns it off.
   d WINMAC_METAL_LAZY_RESIDENCY 1
-  # Compute dispatches overlap until a direct dispatch changes the pipeline or the title's own barrier, and a single
-  # uncounted indirect dispatch runs from the title's arguments with no clamp ahead of it (5 ms less GPU time a frame).
-  # 0 turns each off; WINMAC_METAL_SERIAL_COMPUTE=1 is the old order (`pipeline` showed wrong exposure, 0 a white screen
-  # without WINMAC_METAL_BARRIER_AFTER_PIPES=d511f57ab09c0a90 after the exposure histogram clear).
-  # With it WINMAC_METAL_CONCURRENT_RUN has nothing to do.
-  d WINMAC_METAL_SERIAL_COMPUTE direct
+  # Compute dispatches overlap until the title's own barrier (WINMAC_METAL_SERIAL_COMPUTE=0, set with the other
+  # barrier defaults below, with a targeted barrier after the exposure histogram clear). An older default here,
+  # `direct` (a barrier wherever a direct dispatch changes the pipeline), was set first and so kept the later 0 from
+  # ever taking effect outside the m4max-seriesx set. Measured on Apple family 10 only (M5 Pro 24 GB, 1920x1080
+  # Balanced, FSR 4, hardware rays, frame generation off, uncapped, two interleaved pairs): `direct` 31.7 / 31.0 fps
+  # median and 31.6 / 32.2 ms GPU, 0 34.3 / 33.4 fps and 28.9 / 29.9 ms. WINMAC_METAL_SERIAL_COMPUTE=direct is the
+  # order before, 1 the oldest (`pipeline` showed wrong exposure).
   # Indirect dispatches go through the clamp again since 20 Dec 2026: with the 20 Dec defaults below, running them from
   # the title's arguments made far trees and buildings blink for a frame (seen on Apple family 10, 24 GB M5 Pro, FSR 4,
   # hardware rays; 0 stopped it at once). Which of the new defaults it needs is not found yet, and the GPU time 0 costs
