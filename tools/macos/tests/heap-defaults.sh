@@ -19,4 +19,6 @@ check() {
 }
 check 32
 check 256 WINMAC_METAL_BUF_HEAP_MB=256
+# The 16 GB set says the same, for a start without the launcher.
+grep -qx 'WINMAC_METAL_BUF_HEAP_MB=32' tools/macos/sets/16gb.txt || { echo "The 16gb set has another buffer heap size" >&2; exit 1; }
 echo 'Buffer heap defaults passed'
