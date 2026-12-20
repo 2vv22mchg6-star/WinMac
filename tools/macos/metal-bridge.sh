@@ -1143,10 +1143,14 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     if (guard && !strcmp(guard, "1")) {
         d.fragmentFunction = [library newFunctionWithName:@"fg_guard_fragment"];
         fg_guard_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+        d.fragmentFunction = [library newFunctionWithName:@"fg_guard_split_fragment"];
+        fg_guard_split_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
         const char *edge = getenv("WINMAC_METALFX_FG_EDGE");
         if (edge && !strcmp(edge, "1")) {
             d.fragmentFunction = [library newFunctionWithName:@"fg_edge_fragment"];
             fg_edge_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+            d.fragmentFunction = [library newFunctionWithName:@"fg_edge_split_fragment"];
+            fg_edge_split_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
             fprintf(stderr, "winmac_metal: FG motion edge guard %s\n",
                     fg_edge_pipeline ? "enabled" : (e.localizedDescription.UTF8String ?: "unavailable"));
         }
@@ -2676,22 +2680,27 @@ static NTSTATUS present(void *p)
                                 id<MTLRenderCommandEncoder> ienc = [cb_interp renderCommandEncoderWithDescriptor:ipass];
                                 if (fit) set_picture_viewport(ienc, iviewport);
                                 [ienc waitForFence:fence beforeStages:MTLRenderStageFragment];
-                                // The guard compares scene colours. Applying it over the
-                                // final composite can erase UI pixels that both scenes lack.
-                                if (fg_guard_pipeline && !reset_fg && !split) {
-                                    BOOL edge = fg_edge_pipeline && risky && !projected;
-                                    replayGuard = !iscaled && !edge;
+                                // The guard compares pre-HUD scene colours; under UI split, the split
+                                // variants compare src against cur_c and leave HUD texels untouched.
+                                id<MTLRenderPipelineState> guard_pso = split ? fg_guard_split_pipeline : fg_guard_pipeline;
+                                id<MTLRenderPipelineState> edge_pso = split ? fg_edge_split_pipeline : fg_edge_pipeline;
+                                if (guard_pso && !reset_fg && (!split || src)) {
+                                    BOOL edge = edge_pso && risky && !projected;
+                                    replayGuard = !split && !iscaled && !edge;
                                     uint32_t linear = filter == 1;
-                                    [ienc setRenderPipelineState:edge ? fg_edge_pipeline : fg_guard_pipeline];
+                                    [ienc setRenderPipelineState:edge ? edge_pso : guard_pso];
                                     if (edge) {
                                         float params[4] = {mv_sx, mv_sy, fg_snap_depth_rev, 0};
                                         [ienc setFragmentTexture:fg_motion_snap atIndex:3];
                                         [ienc setFragmentTexture:fg_depth_r32f atIndex:4];
+                                        if (split) [ienc setFragmentTexture:src atIndex:5];
                                         [ienc setFragmentBytes:params length:sizeof(params) atIndex:1];
                                         static dispatch_once_t notice;
                                         dispatch_once(&notice, ^{
                                             fprintf(stderr, "winmac_metal: FG motion edge guard active\n");
                                         });
+                                    } else if (split) {
+                                        [ienc setFragmentTexture:src atIndex:3];
                                     }
                                     [ienc setFragmentTexture:fg_prev_color atIndex:1];
                                     [ienc setFragmentTexture:cur_c atIndex:2];
