@@ -64,8 +64,9 @@ pub const LOADS: u32 = 16;
 pub const TABLES: u32 = 32;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | TABLES;
-/// Every pass.
-pub const ALL: u32 = MODULE;
+/// The passes a program gets when none are named: every pass but [`TABLES`], which measured no gain (Apple
+/// family 10, one pair) and so stays one to ask for (`WINMAC_SHADER_CLEAN_PASSES=63`).
+pub const ALL: u32 = MODULE & !TABLES;
 
 /// What makes two instructions without an effect the same value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
