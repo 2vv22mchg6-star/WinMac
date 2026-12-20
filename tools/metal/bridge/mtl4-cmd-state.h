@@ -220,6 +220,20 @@ static void mtl4_wake_all_waiters(void)
 
 #include "mtl4-queue-recovery.h"
 
+// Keep the first diagnostic for each replacement even if the old queue exhausted
+// the shared limit. A late callback must never roll the generation back.
+static int mtl4_first_replacement_fault(int is_disp, uint32_t gen)
+{
+    static _Atomic uint32_t newest[2] = {1, 1};
+    _Atomic uint32_t *seen = &newest[is_disp];
+    uint32_t prev = atomic_load_explicit(seen, memory_order_relaxed);
+    while (gen > prev) {
+        if (atomic_compare_exchange_weak_explicit(seen, &prev, gen, memory_order_relaxed, memory_order_relaxed))
+            return 1;
+    }
+    return 0;
+}
+
 static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSError *err) API_AVAILABLE(macos(26.0))
 {
     if (!err) return 0;
@@ -235,7 +249,8 @@ static int mtl4_note_fault_gen(const char *where, u64 serial, uint32_t qgen, NSE
     if (iogpu == 5) return 0;
 
     u64 logged = atomic_fetch_add(&mtl4_fault_logged, 1);
-    if (logged < 16) {
+    int first = cur_gen > 1 && mtl4_gpu_trail_on() && mtl4_first_replacement_fault(is_disp, cur_gen);
+    if (logged < 16 || first) {
         say_memory("a Metal 4 GPU error");
         fprintf(stderr, "winmac_metal: mtl4 %s serial %llu failed: domain=%s code=%ld iogpu=%ld (%s)\n",
                 where ?: "?", serial, err.domain.UTF8String ?: "?", code, iogpu,

@@ -716,7 +716,11 @@ measurement of time blocked on compilation.
   Stamps a lightweight GPU breadcrumb serial at the end of each Metal 4
   submission and keeps a 64-entry ring of bound pipeline handles and
   draw/dispatch/RT counts so any fault or silent queue skip logs the first
-  uncompleted submission. Set `0` to disable. Not measured on any Apple family yet.
+  uncompleted submission. After the first 16 error reports, the first fault on
+  each replacement command or display queue can still print a diagnostic. Trail
+  dumps retain their half-second rate limit. Set `0` to disable the trail and
+  the extra reports. Applies to all Apple families using Metal 4. Synthetic
+  replacement faults tested on M2 Max (Apple family 8) only.
 - **`WINMAC_MTL4_TEST_QUEUE_REPLACE`** *(default `0`, test-only)*: When set to
   a positive submission count `N`, forces a live `MTL4CommandQueue`
   replacement once `last_serial >= N` and probes the replacement queue.
