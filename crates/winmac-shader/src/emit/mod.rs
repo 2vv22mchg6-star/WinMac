@@ -994,6 +994,12 @@ pub struct Options {
     /// of such a value is handed over across the halves or refused instead
     /// of kept. The shader cache keys on it. Mac.
     pub halves_uniform_strict: bool,
+    /// Outside halves too, a first-lane read (`v_readfirstlane_b32`) of a value that is the same in every lane
+    /// of the console wave ([`lower::halves::lane_uniform`]'s rule) is the lane's own value, with no wave
+    /// operation: the host wave's first lane holds the same, and the words made from it (descriptor indices
+    /// above all) can then be merged. Off: the host wave's first lane, as before. The shader cache keys on
+    /// it. Mac.
+    pub uniform_first: bool,
     /// A wave64 compute program of more than 32 threads, on a host of
     /// 32-lane waves, that loads a UAV (or runs an atomic on one) after a
     /// UAV store with no group barrier between, which the console wave's
@@ -1054,6 +1060,14 @@ pub struct Options {
     /// denormal flushes or `-0`/`+0` sign ordering (`WINMAC_FAST_MINMAX=1`).
     /// Off by default; the shader cache keys on it. Mac.
     pub fast_minmax: bool,
+    /// Lower `v_mul_legacy_f32`, `v_mad_legacy_f32`, and `v_mac_legacy_f32`
+    /// directly to plain `fmul`/`FMad` without the D3D9 zero-exponent guard
+    /// (`WINMAC_FAST_LEGACY_MUL=1`). Off by default; the shader cache keys on it. Mac.
+    pub fast_legacy_mul: bool,
+    /// Emit LLVM 3.7 fast-math flags (`UnsafeAlgebra | NoSignedZeros | AllowReciprocal`)
+    /// on floating-point DXIL binary ops (`WINMAC_DXIL_FAST_MATH=1`). Off by default;
+    /// the shader cache keys on it. Mac.
+    pub dxil_fast_math: bool,
     pub reflection_limit: Option<u32>,
     /// With [`Options::view_marks`]: no read marks (module notes, "Read
     /// marks"); write marks as before. The host then never learns which
@@ -1720,12 +1734,15 @@ fn emit_form_with(
             whole_wave: options.halves_whole_wave,
             whole_wave_no_lds: options.halves_whole_wave_no_lds,
             uniform_strict: options.halves_uniform_strict,
+            uniform_first: options.uniform_first,
             halves_order: options.halves_order,
             fast_math: options.fast_math,
             fast_first: options.halves_fast_first,
             exec_half_ballot: options.halves_exec_ballot,
             fast_flush: options.fast_flush,
             fast_minmax: options.fast_minmax,
+            fast_legacy_mul: options.fast_legacy_mul,
+            dxil_fast_math: options.dxil_fast_math,
             reflection_limit: options.reflection_limit,
             no_read_marks: options.no_read_marks,
             no_write_marks: options.no_write_marks,

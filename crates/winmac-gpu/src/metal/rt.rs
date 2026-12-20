@@ -776,7 +776,15 @@ const FLOAT3: u64 = 30;
 /// under `WINMAC_METAL_RT_REFIT` `MTLAccelerationStructureUsageRefit` (1) for a bottom level's
 /// `ALLOW_UPDATE` (1).
 fn usage(flags: u32, top: bool) -> u64 {
-    (if flags & 8 != 0 { 2 } else { 0 }) | u64::from(!top && flags & 1 != 0 && refit_on())
+    usage_with(flags, top, if cfg!(test) { 0 } else { crate::mac_switches::metal_rt_fast_trace() })
+}
+
+/// [`usage`] under `WINMAC_METAL_RT_FAST_TRACE` = `fast`: `MTLAccelerationStructureUsagePreferFastIntersection`
+/// (16) in place of the fast build for every top level (1 and 2), and (2) for a bottom level the title asks to
+/// trace fast (D3D12's `PREFER_FAST_TRACE`, 4) and does not allow updates of (1): one built once and traced often.
+fn usage_with(flags: u32, top: bool, fast: u8) -> u64 {
+    let trace = if top { fast >= 1 } else { fast >= 2 && flags & 4 != 0 && flags & 1 == 0 };
+    (if trace { 16 } else if flags & 8 != 0 { 2 } else { 0 }) | u64::from(!top && flags & 1 != 0 && refit_on())
 }
 
 thread_local! {
@@ -1642,11 +1650,20 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
         .collect();
     let mut sized = descs.into_iter();
     let mut pending: Vec<(u64, Option<Arc<Built>>)> = Vec::with_capacity(placed.len());
+    // Defer compacted-size queries and top-level side-buffer copies past the build loop so
+    // consecutive bottom-level and top-level builds overlap on the GPU without Accel<->Blit stalls.
+    let mut pending_sizes: Vec<(Handle, (Handle, u64))> = Vec::new();
+    let mut pending_side_copies: Vec<((Handle, u64), (Handle, u64), u64)> = Vec::new();
     for (p, copy) in placed.into_iter().zip(copies) {
         let Placed { job, words, fixes, triangles } = p;
         // Top-level builds read MAP inside `instances()`, and a second write to the same
         // destination in one call needs the prior entry visible to `standing` lookups.
         if (job.top || pending.iter().any(|(dest, _)| *dest == job.dest)) && !pending.is_empty() {
+            if !job.top {
+                for (handle, slot) in pending_sizes.drain(..) {
+                    stream.rt_size(handle, slot);
+                }
+            }
             publish_batch(&mut pending);
         }
         if !job.top && triangles == 0 {
@@ -1735,8 +1752,8 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
                 side = Some((made, capacity));
             }
             if let Some((side, capacity)) = side.as_ref().filter(|_| n > 0) {
-                stream.copy((data.handle, CONTRIBUTIONS_AT as u64), (side.handle, CONTRIBUTIONS_AT as u64), 4 * n);
-                stream.copy((data.handle, array_at(n as usize) as u64), (side.handle, side_array_at(*capacity) as u64), 4 * n);
+                pending_side_copies.push(((data.handle, CONTRIBUTIONS_AT as u64), (side.handle, CONTRIBUTIONS_AT as u64), 4 * n));
+                pending_side_copies.push(((data.handle, array_at(n as usize) as u64), (side.handle, side_array_at(*capacity) as u64), 4 * n));
             }
             stream.build_top(object.handle, desc.usage, desc.scratch, (data.handle, records_at(n as usize) as u64), (data.handle, COUNT_AT as u64), n.max(1));
             count(C_TOPS, 1);
@@ -1751,6 +1768,13 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             }
             built
         } else {
+            // Drain deferred size queries before rebuilding/refitting a handle in place
+            // (a prior job.top flush clears `pending` without draining `pending_sizes`).
+            if pending_sizes.iter().any(|(h, _)| *h == object.handle) {
+                for (handle, slot) in pending_sizes.drain(..) {
+                    stream.rt_size(handle, slot);
+                }
+            }
             if refit {
                 stream.build_bottom(object.handle, desc.usage | RT_REFIT, desc.refit_scratch.max(256), unmapped, &words);
             } else {
@@ -1763,7 +1787,7 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
             // (`WINMAC_METAL_RT=only`: every full build, as the title may ask the size of any.)
             let compacted = if !refit && ((job.flags & 2 != 0 && compact_on()) || crate::mac_switches::metal_rt_only()) { SizeSlot::take() } else { None };
             if let (Some(slot), Some(sizes)) = (&compacted, sizes()) {
-                stream.rt_size(object.handle, (sizes.buffer.handle(), slot.0));
+                pending_sizes.push((object.handle, (sizes.buffer.handle(), slot.0)));
             }
             // (a refit keeps the size its build wrote)
             let compacted = compacted.or_else(|| standing_slot.clone().filter(|_| refit));
@@ -1776,6 +1800,12 @@ pub(crate) fn record_jobs(m: &Metal, stream: &mut Stream, jobs: Vec<Job>, rehydr
         }
         kept.push(Kept::Building(built.clone()));
         pending.push((job.dest, Some(built)));
+    }
+    for (handle, slot) in pending_sizes {
+        stream.rt_size(handle, slot);
+    }
+    for (src, dst, bytes) in pending_side_copies {
+        stream.copy(src, dst, bytes);
     }
     publish_batch(&mut pending);
     kept
@@ -2399,6 +2429,17 @@ mod tests {
         assert_eq!(usage(8, true), 2);
         assert_eq!(usage(1 | 2 | 4 | 16, true), 0);
         assert_eq!(usage(1 | 8, false), 2, "a refit is asked for only under its switch");
+    }
+
+    #[test]
+    fn fast_trace_is_asked_only_under_its_switch_and_never_for_a_bottom_level_that_updates() {
+        assert_eq!(usage_with(4, false, 0), 0);
+        assert_eq!(usage_with(8, true, 1), 16, "a top level, whatever the title asked");
+        assert_eq!(usage_with(4, false, 1), 0, "bottom levels only from 2");
+        assert_eq!(usage_with(4, false, 2), 16);
+        assert_eq!(usage_with(4 | 8, false, 2), 16);
+        assert_eq!(usage_with(4 | 1, false, 2), 0, "one the title updates keeps its build");
+        assert_eq!(usage_with(8, false, 2), 2);
     }
 
     #[test]

@@ -251,6 +251,9 @@ pub(crate) struct Mac {
     /// one value per console wave ([`super::halves::lane_uniform`],
     /// `emit::Options::halves_uniform_strict`).
     pub uniform_strict: bool,
+    /// Outside halves, a first-lane read of a value the same in every lane is the lane's own
+    /// (`emit::Options::uniform_first`).
+    pub uniform_first: bool,
     /// A wave64 compute program of more than 32 threads that loads a UAV
     /// after a UAV store with no barrier between gets group barriers where
     /// every lane of the group runs together ([`super::uav_order`],
@@ -282,6 +285,13 @@ pub(crate) struct Mac {
     /// bitcast denormal flushes or signed-zero ordering
     /// (`emit::Options::fast_minmax`, `WINMAC_FAST_MINMAX=1`).
     pub fast_minmax: bool,
+    /// Lower `v_mul_legacy_f32`, `v_mad_legacy_f32`, and `v_mac_legacy_f32`
+    /// directly to plain `fmul`/`FMad` without the D3D9 `0 * Inf/NaN = 0`
+    /// exponent-bit guard (`emit::Options::fast_legacy_mul`, `WINMAC_FAST_LEGACY_MUL=1`).
+    pub fast_legacy_mul: bool,
+    /// Emit LLVM 3.7 fast-math flags (`UnsafeAlgebra | NoSignedZeros | AllowReciprocal`)
+    /// on floating-point DXIL binary ops (`emit::Options::dxil_fast_math`, `WINMAC_DXIL_FAST_MATH=1`).
+    pub dxil_fast_math: bool,
     pub reflection_limit: Option<u32>,
     /// With [`Parts::view_marks`](super::Parts): image reads of texture
     /// views taken from the heap set no read marks

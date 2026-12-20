@@ -108,8 +108,17 @@ pub(crate) fn on() -> bool {
 /// The Metal device behind the bridge.
 pub(crate) struct Metal {
     bridge: Bridge,
+    native_lod_bias: bool,
     #[cfg(windows)]
     presenting: Mutex<Presenting>,
+}
+
+impl Metal {
+    /// Whether the bridge applies `MTLSamplerDescriptor.lodBias` natively and clears
+    /// `IRCompatibilityFlagSamplerLODBias` (bit 3) so `Entry.metadata` must be 0.
+    pub(crate) fn native_lod_bias(&self) -> bool {
+        self.native_lod_bias
+    }
 }
 
 static METAL: OnceLock<Option<Metal>> = OnceLock::new();
@@ -286,6 +295,7 @@ fn make() -> Result<Metal, String> {
         argument_buffer_samplers = init.max_samplers,
         host_arch = if init.host_flags & 1 != 0 { "arm64" } else { "x86_64" },
         rosetta = init.host_flags & 2 != 0,
+        native_lod_bias = init.host_flags & 4 != 0,
         call_ns,
         "Metal device ready through the bridge"
     );
@@ -302,6 +312,7 @@ fn make() -> Result<Metal, String> {
     crate::texback::announce();
     Ok(Metal {
         bridge,
+        native_lod_bias: init.host_flags & 4 != 0,
         #[cfg(windows)]
         presenting: Mutex::new(Presenting::default()),
     })
@@ -1285,7 +1296,7 @@ impl Metal {
             crate::hot_pages::log(frames);
             memory::zero_scan(frame);
             {
-                let [calls, read, textures, buffers] = crate::list::metal::barrier_group_counts();
+                let [calls, read, textures, buffers, skipped] = crate::list::metal::barrier_group_counts();
                 if read != 0 {
                     tracing::info!(
                         frame,
@@ -1293,7 +1304,8 @@ impl Metal {
                         read,
                         textures,
                         buffers,
-                        "metal barrier groups (WINMAC_METAL_BARRIER_GROUPS): calls, those read as about the textures they name, and their texture and buffer records"
+                        skipped,
+                        "metal barrier groups (WINMAC_METAL_BARRIER_GROUPS): calls, those read as about the textures they name, their texture and buffer records, and skipped no-ops"
                     );
                 }
             }

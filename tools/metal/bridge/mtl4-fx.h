@@ -1036,13 +1036,14 @@ static BOOL present_mtl4_body_impl(
         if (disp_out_c) [disp_i_retain addObject:disp_out_c];
         if (disp_cur_c) [disp_i_retain addObject:disp_cur_c];
         if (disp_prev_c) [disp_i_retain addObject:disp_prev_c];
+        if (split && src) [disp_i_retain addObject:src];
 
         [ialloc reset];
         [cb_i4 beginCommandBufferWithAllocator:ialloc];
         if (residency && detach_on()) [cb_i4 useResidencySet:residency];
 
         id<MTLTexture> itarget = drawable_interp.texture;
-        MTLViewport iviewport = picture_viewport(itarget.width, itarget.height, fit);
+        MTLViewport iviewport = picture_viewport(itarget.width, itarget.height, fit, disp_out_c.width, disp_out_c.height);
         id<MTLTexture> iscaled = (filter == 2)
             ? mtl4_fx4_prepare(disp_out_c, itarget.pixelFormat, (NSUInteger)iviewport.width, (NSUInteger)iviewport.height, &disp_i_retain)
             : nil;
@@ -1079,14 +1080,17 @@ static BOOL present_mtl4_body_impl(
         }
         [ienc setArgumentTable:at_v atStages:MTLRenderStageVertex];
         [ienc setArgumentTable:at_f atStages:MTLRenderStageFragment];
-        if (fg_guard_pipeline && !disp_reset_fg && !split) {
-            BOOL edge = fg_edge_pipeline && disp_risky && !disp_projected && disp_depth_tex && disp_motion_tex;
+        id<MTLRenderPipelineState> guard_pso = split ? fg_guard_split_pipeline : fg_guard_pipeline;
+        id<MTLRenderPipelineState> edge_pso = split ? fg_edge_split_pipeline : fg_edge_pipeline;
+        if (guard_pso && !disp_reset_fg && (!split || src)) {
+            BOOL edge = edge_pso && disp_risky && !disp_projected && disp_depth_tex && disp_motion_tex;
             uint32_t linear = (filter == 1);
-            [ienc setRenderPipelineState:edge ? fg_edge_pipeline : fg_guard_pipeline];
+            [ienc setRenderPipelineState:edge ? edge_pso : guard_pso];
             if (edge) {
                 float params[4] = { disp_mv_sx, disp_mv_sy, (float)disp_depth_rev, 0.0f };
                 [at_f setTexture:disp_motion_tex.gpuResourceID atIndex:3];
                 [at_f setTexture:disp_depth_tex.gpuResourceID atIndex:4];
+                if (split) [at_f setTexture:src.gpuResourceID atIndex:5];
                 [at_f setAddress:mtl4_pres_push(iubuf, &iuused, params, sizeof(params)) atIndex:1];
                 [disp_i_retain addObject:disp_depth_tex];
                 [disp_i_retain addObject:disp_motion_tex];
@@ -1094,6 +1098,8 @@ static BOOL present_mtl4_body_impl(
                 dispatch_once(&m4_edge_notice, ^{
                     fprintf(stderr, "winmac_metal: FG motion edge guard active (mtl4)\n");
                 });
+            } else if (split) {
+                [at_f setTexture:src.gpuResourceID atIndex:3];
             }
             [at_f setTexture:disp_prev_c.gpuResourceID atIndex:1];
             [at_f setTexture:disp_cur_c.gpuResourceID atIndex:2];
@@ -1127,8 +1133,10 @@ static BOOL present_mtl4_body_impl(
         dispatch_semaphore_t isem = mtl4_pres_sem[disp_ip_slot];
         uint32_t idisp_gen = atomic_load_explicit(&mtl4_disp_gen, memory_order_relaxed);
         MTL4CommitOptions *iopts = [MTL4CommitOptions new];
+        u64 interp_commit_ns = now_ns();
         [iopts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
             (void)disp_i_retain;
+            mtl4_slow_note("present of a made frame", interp_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
             if (fb.error) {
                 if (error_word) atomic_fetch_add(error_word, 1);
                 mtl4_note_fault_gen("present_fg_disp", frame_id, idisp_gen, fb.error);
@@ -1262,9 +1270,11 @@ static BOOL present_mtl4_body_impl(
     uint32_t rdisp_gen = atomic_load_explicit(&mtl4_disp_gen, memory_order_relaxed);
     NSMutableArray<id<MTLAllocation>> *real_defer_unres = defer_unresident_take();
     MTL4CommitOptions *ropts = [MTL4CommitOptions new];
+    u64 real_commit_ns = now_ns();
     [ropts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
         (void)real_retain;
         defer_unresident_drain(real_defer_unres);
+        mtl4_slow_note("present", real_commit_ns, 0, 0, fb.GPUStartTime, fb.GPUEndTime);
         if (fb.error) {
             if (error_word) atomic_fetch_add(error_word, 1);
             mtl4_note_fault_gen("present_real", frame_id, rdisp_gen, fb.error);

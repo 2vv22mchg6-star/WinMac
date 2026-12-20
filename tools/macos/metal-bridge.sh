@@ -180,7 +180,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 36
+#define ABI 37
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -619,6 +619,24 @@ static void make_resident(id<MTLAllocation> allocation)
     res_kick();
 }
 
+static int native_lod_bias_on(void)
+{
+#if WINMAC_HAVE_MTL4
+    static int v = -1;
+    if (v < 0) {
+        if (@available(macOS 26.0, *)) {
+            const char *e = getenv("WINMAC_METAL_NATIVE_LOD_BIAS");
+            v = (e && e[0]) ? (strcmp(e, "0") != 0) : (gpu_family >= 1010 ? 1 : 0);
+        } else {
+            v = 0;
+        }
+    }
+    return v;
+#else
+    return 0;
+#endif
+}
+
 static int mtl4_cmd_active(void);
 static void mtl4_cmd_init(void);
 static int mtl4_fx_enabled(void);
@@ -700,6 +718,8 @@ static NTSTATUS init(void *p)
         size_t tlen = sizeof(translated);
         if (sysctlbyname("sysctl.proc_translated", &translated, &tlen, NULL, 0) == 0 && translated == 1)
             hflags |= 2ull;
+        if (native_lod_bias_on())
+            hflags |= 4ull;
         a->host_flags = hflags;
         strncpy(a->name, device.name.UTF8String, sizeof(a->name) - 1);
         a->ok = 1;
@@ -1124,10 +1144,14 @@ static id<MTLRenderPipelineState> make_present_pipeline(void)
     if (guard && !strcmp(guard, "1")) {
         d.fragmentFunction = [library newFunctionWithName:@"fg_guard_fragment"];
         fg_guard_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+        d.fragmentFunction = [library newFunctionWithName:@"fg_guard_split_fragment"];
+        fg_guard_split_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
         const char *edge = getenv("WINMAC_METALFX_FG_EDGE");
         if (edge && !strcmp(edge, "1")) {
             d.fragmentFunction = [library newFunctionWithName:@"fg_edge_fragment"];
             fg_edge_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
+            d.fragmentFunction = [library newFunctionWithName:@"fg_edge_split_fragment"];
+            fg_edge_split_pipeline = [device newRenderPipelineStateWithDescriptor:d error:&e];
             fprintf(stderr, "winmac_metal: FG motion edge guard %s\n",
                     fg_edge_pipeline ? "enabled" : (e.localizedDescription.UTF8String ?: "unavailable"));
         }
@@ -2027,12 +2051,15 @@ static BOOL picture_fit_enabled(void)
     return !value || strcmp(value, "0") != 0;
 }
 
-// Fit the 16:9 picture to the drawable so this also works in Wine's borderless fullscreen.
-static MTLViewport picture_viewport(NSUInteger width, NSUInteger height, BOOL fit)
+// Fit the picture to the drawable keeping its own shape, so this also works in Wine's borderless fullscreen. The
+// shape is the presented texture's (`pw` x `ph`): a 16:10 or ultrawide output (WINMAC_OUTPUT=1920x1200) fills a
+// screen of its shape instead of being squeezed into 16:9. 0 for either: 16:9.
+static MTLViewport picture_viewport(NSUInteger width, NSUInteger height, BOOL fit, NSUInteger pw, NSUInteger ph)
 {
+    if (!pw || !ph) { pw = 16; ph = 9; }
     double w = width, h = height;
-    if (fit && width * 9 > height * 16) w = fmax(1, floor(h * 16 / 9));
-    if (fit && width * 9 < height * 16) h = fmax(1, floor(w * 9 / 16));
+    if (fit && (double)width * ph > (double)height * pw) w = fmax(1, floor(h * pw / ph));
+    if (fit && (double)width * ph < (double)height * pw) h = fmax(1, floor(w * ph / pw));
     return (MTLViewport){ floor((width - w) / 2), floor((height - h) / 2), w, h, 0, 1 };
 }
 
@@ -2383,7 +2410,9 @@ static NTSTATUS present(void *p)
         }
         id<MTLTexture> target = drawable.texture;
         BOOL fit = picture_fit_enabled();
-        MTLViewport viewport = picture_viewport(target.width, target.height, fit);
+        id<MTLTexture> picture = a->texture ? OBJ(a->texture) : nil;
+        NSUInteger picture_w = picture.width, picture_h = picture.height;
+        MTLViewport viewport = picture_viewport(target.width, target.height, fit, picture_w, picture_h);
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = target;
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
@@ -2656,7 +2685,7 @@ static NTSTATUS present(void *p)
                                 ipass.colorAttachments[0].storeAction = MTLStoreActionStore;
                                 ipass.colorAttachments[0].loadAction = fit ? MTLLoadActionClear : MTLLoadActionDontCare;
                                 if (fit) ipass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
-                                MTLViewport iviewport = picture_viewport(itarget.width, itarget.height, fit);
+                                MTLViewport iviewport = picture_viewport(itarget.width, itarget.height, fit, picture_w, picture_h);
                                 // The made frame goes through the spatial scaler as the real one does below
                                 // (WINMAC_METAL_PRESENT_FILTER=metalfx). Drawn nearest, every other frame was
                                 // scaled another way than the real ones.
@@ -2677,22 +2706,27 @@ static NTSTATUS present(void *p)
                                 id<MTLRenderCommandEncoder> ienc = [cb_interp renderCommandEncoderWithDescriptor:ipass];
                                 if (fit) set_picture_viewport(ienc, iviewport);
                                 [ienc waitForFence:fence beforeStages:MTLRenderStageFragment];
-                                // The guard compares scene colours. Applying it over the
-                                // final composite can erase UI pixels that both scenes lack.
-                                if (fg_guard_pipeline && !reset_fg && !split) {
-                                    BOOL edge = fg_edge_pipeline && risky && !projected;
-                                    replayGuard = !iscaled && !edge;
+                                // The guard compares pre-HUD scene colours; under UI split, the split
+                                // variants compare src against cur_c and leave HUD texels untouched.
+                                id<MTLRenderPipelineState> guard_pso = split ? fg_guard_split_pipeline : fg_guard_pipeline;
+                                id<MTLRenderPipelineState> edge_pso = split ? fg_edge_split_pipeline : fg_edge_pipeline;
+                                if (guard_pso && !reset_fg && (!split || src)) {
+                                    BOOL edge = edge_pso && risky && !projected;
+                                    replayGuard = !split && !iscaled && !edge;
                                     uint32_t linear = filter == 1;
-                                    [ienc setRenderPipelineState:edge ? fg_edge_pipeline : fg_guard_pipeline];
+                                    [ienc setRenderPipelineState:edge ? edge_pso : guard_pso];
                                     if (edge) {
                                         float params[4] = {mv_sx, mv_sy, fg_snap_depth_rev, 0};
                                         [ienc setFragmentTexture:fg_motion_snap atIndex:3];
                                         [ienc setFragmentTexture:fg_depth_r32f atIndex:4];
+                                        if (split) [ienc setFragmentTexture:src atIndex:5];
                                         [ienc setFragmentBytes:params length:sizeof(params) atIndex:1];
                                         static dispatch_once_t notice;
                                         dispatch_once(&notice, ^{
                                             fprintf(stderr, "winmac_metal: FG motion edge guard active\n");
                                         });
+                                    } else if (split) {
+                                        [ienc setFragmentTexture:src atIndex:3];
                                     }
                                     [ienc setFragmentTexture:fg_prev_color atIndex:1];
                                     [ienc setFragmentTexture:cur_c atIndex:2];
@@ -3239,7 +3273,8 @@ static uint64_t ir_compat_flags(void)
     uint64_t flags = 1 | 2 | 4 | 16 | 0x80 | 0x600;
     // 0x100 stays off on Apple 7/8/9: there it gave flat-colour panels and a
     // black world (zeroed deferred lighting) on an M3 Max.
-    if (family < 1010) flags |= 8 | 32;
+    if (family < 1010) flags |= 32;
+    if (!native_lod_bias_on()) flags |= 8;
     if (native_samples) flags |= 32;
     // mac: no bounds checks on Apple 10; WINMAC_METAL_BOUNDS=1 keeps them. On a
     // 16 GB M5 with hardware rays, street walk at 960x544: GPU 64.7 to 62 ms a frame, 15.2 to 15.4-15.5 fps, the
@@ -3250,13 +3285,24 @@ static uint64_t ir_compat_flags(void)
     return flags;
 }
 
+static int ir_yield_enabled(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("WINMAC_METAL_IR_YIELD");
+        if (e && e[0]) on = strcmp(e, "0") != 0;
+        else on = (gpu_family == 1009 || gpu_family == 1010);
+    }
+    return on;
+}
+
 // Configure the shader converter with bounds checks, loop yield on Apple 9/10,
 // globally coherent views, FP64 emulation, and family workarounds for the
 // highest GPU family supported by the device (up to Apple 10).
 static void configure(IRCompiler *compiler)
 {
     int family = gpu_family;
-    int yield = (family == 1009 || family == 1010);
+    int yield = ir_yield_enabled();
     uint64_t flags = ir_compat_flags();
     if (ir.CompatibilityFlags) ir.CompatibilityFlags(compiler, flags);
     if (ir.MinimumFamily) ir.MinimumFamily(compiler, family);
@@ -3308,6 +3354,8 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
     CC_SHA256_Init(&ctx);
     // The converter's flags too: a library converted with other flags is another library.
     uint64_t flags = ir_compat_flags();
+    int def_yield = (gpu_family == 1009 || gpu_family == 1010);
+    if (ir_yield_enabled() != def_yield) flags ^= (1ull << 63);
     uint32_t hdr[5] = {(uint32_t)mode, (uint32_t)dual, (uint32_t)gpu_family, (uint32_t)flags, (uint32_t)(flags >> 32)};
     CC_SHA256_Update(&ctx, hdr, sizeof(hdr));
     CC_SHA256_Update(&ctx, (const void *)(uintptr_t)dxil, (CC_LONG)len);
@@ -3432,7 +3480,7 @@ static id<MTLFunction> convert_as_ex(u64 dxil, u64 len, int mode, long *vertex_o
     }
     if (!library) {
         NSMutableData *bytes = nil;
-        int yield_on = (gpu_family == 1009 || gpu_family == 1010);
+        int yield_on = ir_yield_enabled();
         int pool_rc = msc_pool_convert(dxil, len, mode, dual, gpu_family, yield_on, ir_compat_flags(),
                                        &bytes, &entry, &reflected, err, errlen);
         if (pool_rc == 0) {
@@ -8836,7 +8884,7 @@ static NTSTATUS make_texture(void *p)
 
 // 10: a sampler that heaps can hold. Filters, address modes and the compare
 // function are MTLSampler* values; LOD clamps are float bits.
-struct sampler_args { u64 min, mag, mip, u, v, w, compare, reduction, anisotropy, lod_min, lod_max, border, normalized, ok, handle, resource_id; };
+struct sampler_args { u64 min, mag, mip, u, v, w, compare, reduction, anisotropy, lod_min, lod_max, lod_bias, border, normalized, ok, handle, resource_id; };
 static NTSTATUS make_sampler(void *p)
 {
     struct sampler_args *a = p;
@@ -8864,6 +8912,20 @@ static NTSTATUS make_sampler(void *p)
         if (!(lod_max >= lod_min)) lod_max = lod_min;
         d.lodMinClamp = lod_min;
         d.lodMaxClamp = lod_max;
+#if WINMAC_HAVE_MTL4
+        if (native_lod_bias_on() && a->lod_bias) {
+            if (@available(macOS 26.0, *)) {
+                float lb = 0.0f;
+                uint32_t lb_bits = (uint32_t)a->lod_bias;
+                memcpy(&lb, &lb_bits, 4);
+                if (isfinite(lb)) {
+                    if (lb < -16.0f) lb = -16.0f;
+                    else if (lb > 15.999f) lb = 15.999f;
+                    d.lodBias = lb;
+                }
+            }
+        }
+#endif
         d.borderColor = (MTLSamplerBorderColor)a->border;
         d.normalizedCoordinates = a->normalized != 0;
         d.supportArgumentBuffers = YES;
