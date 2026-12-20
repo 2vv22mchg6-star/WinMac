@@ -1028,7 +1028,7 @@ static BOOL present_mtl4_body_impl(
         if (residency && detach_on()) [cb_i4 useResidencySet:residency];
 
         id<MTLTexture> itarget = drawable_interp.texture;
-        MTLViewport iviewport = picture_viewport(itarget.width, itarget.height, fit);
+        MTLViewport iviewport = picture_viewport(itarget.width, itarget.height, fit, disp_out_c.width, disp_out_c.height);
         id<MTLTexture> iscaled = (filter == 2)
             ? mtl4_fx4_prepare(disp_out_c, itarget.pixelFormat, (NSUInteger)iviewport.width, (NSUInteger)iviewport.height, &disp_i_retain)
             : nil;
