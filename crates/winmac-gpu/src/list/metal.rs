@@ -2577,6 +2577,10 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
                 }
             }
         }
+        // A dispatch of no groups runs nothing: it ends no pass and takes no encoder.
+        if groups.contains(&0) {
+            return;
+        }
         let Some(p) = crate::metal::metal()
             .and(form.or_else(|| crate::pipeline::metal_pipeline(r.pipeline as This)))
             .filter(|p| p.compute)
