@@ -1878,6 +1878,39 @@ fn use_shard(wrap_id: u64) -> &'static Mutex<Option<UseMap>> {
     &USES[(wrap_id as usize) & (USE_SHARDS - 1)]
 }
 
+/// Returns the subset of `wrap_ids` that still have at least one descriptor
+/// chunk recorded in `USES`.
+pub(crate) fn live_uses_in_batch(wrap_ids: &[u64]) -> std::collections::HashSet<u64> {
+    let mut out = std::collections::HashSet::new();
+    if wrap_ids.is_empty() {
+        return out;
+    }
+    let mut by_shard: Vec<(usize, u64)> = wrap_ids
+        .iter()
+        .map(|&id| ((id as usize) & (USE_SHARDS - 1), id))
+        .collect();
+    by_shard.sort_unstable();
+    by_shard.dedup();
+    let mut i = 0usize;
+    while i < by_shard.len() {
+        let shard = by_shard[i].0;
+        let mut j = i + 1;
+        while j < by_shard.len() && by_shard[j].0 == shard {
+            j += 1;
+        }
+        let guard = USES[shard].lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(u) = guard.as_ref() {
+            for &(_, wrap_id) in &by_shard[i..j] {
+                if u.get(&wrap_id).is_some_and(|set| !set.is_empty()) {
+                    out.insert(wrap_id);
+                }
+            }
+        }
+        i = j;
+    }
+    out
+}
+
 /// Slots forgotten because the wrap they named went.
 static FORGOTTEN: AtomicU64 = AtomicU64::new(0);
 
