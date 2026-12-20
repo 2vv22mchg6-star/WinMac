@@ -994,6 +994,12 @@ pub struct Options {
     /// of such a value is handed over across the halves or refused instead
     /// of kept. The shader cache keys on it. Mac.
     pub halves_uniform_strict: bool,
+    /// Outside halves too, a first-lane read (`v_readfirstlane_b32`) of a value that is the same in every lane
+    /// of the console wave ([`lower::halves::lane_uniform`]'s rule) is the lane's own value, with no wave
+    /// operation: the host wave's first lane holds the same, and the words made from it (descriptor indices
+    /// above all) can then be merged. Off: the host wave's first lane, as before. The shader cache keys on
+    /// it. Mac.
+    pub uniform_first: bool,
     /// A wave64 compute program of more than 32 threads, on a host of
     /// 32-lane waves, that loads a UAV (or runs an atomic on one) after a
     /// UAV store with no group barrier between, which the console wave's
@@ -1728,6 +1734,7 @@ fn emit_form_with(
             whole_wave: options.halves_whole_wave,
             whole_wave_no_lds: options.halves_whole_wave_no_lds,
             uniform_strict: options.halves_uniform_strict,
+            uniform_first: options.uniform_first,
             halves_order: options.halves_order,
             fast_math: options.fast_math,
             fast_first: options.halves_fast_first,

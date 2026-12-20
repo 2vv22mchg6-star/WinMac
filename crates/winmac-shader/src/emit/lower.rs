@@ -1147,6 +1147,8 @@ impl<'a> Lower<'a> {
             level: 0,
             alike: if halves {
                 computed_alike.unwrap_or_else(|| halves::lane_uniform_with(x, lockstep))
+            } else if x.mac.uniform_first {
+                halves::lane_uniform_with(x, None)
             } else {
                 HashSet::new()
             },
@@ -7916,6 +7918,15 @@ impl<'a> Lower<'a> {
                     self.same_half(halves::FIRST_ACROSS)?;
                 }
                 let a = s(self, 0)?;
+                // Mac (`uniform_first`): the same in every lane of the console wave, so the lane's own
+                // value is the console's first lane's, with no wave operation.
+                if self.x.mac.uniform_first
+                    && !self.halves
+                    && matches!(v.src.first(), Some(&Operand::Vector { reg, .. })
+                        if inst.read(Reg::V(reg)).is_some_and(|x| self.alike.contains(&x)))
+                {
+                    return int(self, a);
+                }
                 // shortcut: without console lanes, the first lane of the host
                 // wave (whose waves are the driver's choice): the console's
                 // where the value is the same in every lane, what the compiler
