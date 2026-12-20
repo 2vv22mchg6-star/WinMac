@@ -218,7 +218,12 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # without WINMAC_METAL_BARRIER_AFTER_PIPES=d511f57ab09c0a90 after the exposure histogram clear).
   # With it WINMAC_METAL_CONCURRENT_RUN has nothing to do.
   d WINMAC_METAL_SERIAL_COMPUTE direct
-  d WINMAC_METAL_DIRECT_INDIRECT_COMPUTE 1
+  # Indirect dispatches go through the clamp again since 20 Dec 2026: with the 20 Dec defaults below, running them from
+  # the title's arguments made far trees and buildings blink for a frame (seen on Apple family 10, 24 GB M5 Pro, FSR 4,
+  # hardware rays; 0 stopped it at once). Which of the new defaults it needs is not found yet, and the GPU time 0 costs
+  # is not measured (1 was part of the 5 ms above). 1 puts the direct dispatches back; 2 ends the encoder first where
+  # the arguments may have just been written (not tried against the blinking).
+  d WINMAC_METAL_DIRECT_INDIRECT_COMPUTE 0
   # Picture fixes: a mesh record of (n, 0, 0) runs as (n, 1, 1), integer targets are cleared as D3D clears them, the
   # depth plane is copied between D32_FLOAT_S8X24 and D32_FLOAT, a refused wrap is tried again, and a pipeline Apple's
   # compiler service dropped is made once more.
@@ -341,12 +346,11 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_METAL_BOUNDS 0
   d WINMAC_METAL_IR_YIELD 0
   # Barriers: targeted compute barriers in place of serial compute, enhanced-barrier no-op filter and stage/access
-  # scoping, direct indirect compute, one clamp pass.
+  # scoping, one clamp pass.
   d WINMAC_METAL_SERIAL_COMPUTE 0
   d WINMAC_METAL_BARRIER_AFTER_PIPES d511f57ab09c0a90
   d WINMAC_METAL_BARRIER_FILTER 1
   d WINMAC_METAL_SCOPED_BARRIERS 1
-  d WINMAC_METAL_DIRECT_INDIRECT_COMPUTE 1
   d WINMAC_METAL_SINGLE_CLAMP 1
   # CPU, bridge and streaming: texture heap cache, scratch and packet reuse, heap assist, DirectStorage memory cache
   # (sized by the Mac's memory: 1 GiB from 24 GB, 512 MiB at 16 GB, 256 MiB below), batched DirectStorage, the

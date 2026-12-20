@@ -224,6 +224,7 @@ Each entry says which Macs it applies to, by chip and Apple GPU family: M1 is fa
 If you see new GPU errors, crashes at start, flickering or wrong colours, add these switches one group at a time (**WinMac.app:** under **Advanced**; **command line:** in front of the launcher) and tell us which group fixed it:
 
 - Freezes of about 4 seconds with FSR 4 (#452): fixed on `main` since 20 Dec 2026, where the Metal 4 command queue stays off while FSR 4 is the upscaler (measured on Apple family 10, M5 Pro; reported on a 16 GB Mac). On v0.1.13 set `WINMAC_METAL4_CMD=0`, or choose MetalFX temporal.
+- Far trees and buildings blinking for a frame, which came back with these defaults (v0.1.13): fixed on `main` since 20 Dec 2026, where indirect compute dispatches go through the clamp again (seen and checked on Apple family 10, M5 Pro, only). On v0.1.13 set `WINMAC_METAL_DIRECT_INDIRECT_COMPUTE=0`. The **M4 Max Series X RT** preset still sets it to 1.
 - M1 or M2 crashes or GPU faults: `WINMAC_METAL_BOUNDS=1`, then `WINMAC_METAL4_CMD=0 WINMAC_METAL_MTL4_COMPILER=0`.
 - Flicker, missing shadows or reflections: `WINMAC_METAL_BARRIER_FILTER=0 WINMAC_METAL_SCOPED_BARRIERS=0 WINMAC_METAL_SERIAL_COMPUTE=1`.
 - Wrong colours, black spots or NaN-looking pixels: `WINMAC_DXIL_FAST_MATH=0 WINMAC_FAST_LEGACY_MUL=0 WINMAC_FAST_MATH=0`.
