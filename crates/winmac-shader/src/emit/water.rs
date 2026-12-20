@@ -19,6 +19,10 @@
 //!   the ray ID at the same texel and takes black where it is rejected.
 //!
 //! Nothing changes unless [`with_water_fixes`] asks (`WINMAC_WATER_FIX`, `winmac-gpu`).
+//!
+//! The same mechanism carries one fix that is not the water's: CS_GenerateRayCoords, the
+//! atmospheric fog's classifier ([`FOG_PROGRAMS`], `WINMAC_FOG_FIX`), from another of those
+//! projects (its `by_hash/code.rs`), which credits geektechniquestudios and rinsrevenge.
 
 use std::cell::Cell;
 
@@ -178,6 +182,60 @@ const CODE: &[Code] = &[
                          // 768 s_nop
         ],
     },
+    // CS_GenerateRayCoords 022eb4531da1421b, the atmospheric fog's classifier: rectangular
+    // patches of the previous frame's sky while panning past a bright sky.
+    // Each group emits a 2x2 block of fog reconstruction tiles into one of two compacted lists
+    // (an atomic reservation, then a store of the packed x:y). The final group can extend one
+    // tile past the visible grid on either axis; a padded lane then takes a list slot and valid
+    // tiles are left out of the indirect reconstruction. Each lane past the grid is masked after
+    // the barriers and the intermediate texture writes and before the reservation, with the
+    // dimensions of the list stride (s[12:13], the constants at 0xb90). The last instruction
+    // keeps its offset: a PC-relative lookup table follows the code.
+    Code {
+        len: 2240,
+        fnv: 0x344d_95a2_00f6_26b7,
+        from: 0x708,
+        to: 0x718,
+        words: &[
+            0xBF88_002A, // 708 s_cbranch_execz 0x7b4 (the same exit, after the last barrier)
+            0xF424_0318, // 70c s_buffer_load_dwordx2 s[12:13], s[48:51], 0xb90 (width, height)
+            0xFA00_0B90, // 710
+            0xBF8C_C07F, // 714 s_waitcnt lgkmcnt(0)
+        ],
+    },
+    Code {
+        len: 2240,
+        fnv: 0x344d_95a2_00f6_26b7,
+        from: 0x750,
+        to: 0x75c,
+        words: &[
+            0x7DA8_000C, // 750 v_cmpx_gt_u32 s12, v0 (x < width)
+            0x7DA8_0A0D, // 754 v_cmpx_gt_u32 s13, v5 (y < height)
+            0xBF88_0016, // 758 s_cbranch_execz 0x7b4 (exit before the atomic and store)
+        ],
+    },
+    Code {
+        len: 2240,
+        fnv: 0x344d_95a2_00f6_26b7,
+        from: 0x76c,
+        to: 0x780,
+        words: &[
+            0xD501_0002, // 76c v_cndmask_b32 v2, 1, 0, s4 (folds the list-select XOR)
+            0x0011_0081, // 770
+            0xD76F_0000, // 774 v_lshl_or_b32 v0, v0, 16, v5 (packs x:y)
+            0x0415_2100, // 778
+            0x7E02_0280, // 77c v_mov_b32 v1, 0 (an unused output channel)
+        ],
+    },
+    Code {
+        len: 2240,
+        fnv: 0x344d_95a2_00f6_26b7,
+        from: 0x798,
+        to: 0x79c,
+        words: &[
+            0x9304_0D0C, // 798 s_mul_i32 s4, s12, s13 (the list stride)
+        ],
+    },
 ];
 
 /// CS_TemporalResolve2_Water 9a33a94e28209a2f, by its code's length and FNV-1a.
@@ -208,6 +266,9 @@ const PROGRAMS: [&str; 7] = [
     "1aa247ed3653b616",
 ];
 
+/// The fog classifier's fix applies to this program (`WINMAC_FOG_FIX`).
+const FOG_PROGRAMS: [&str; 1] = ["022eb4531da1421b"];
+
 thread_local! {
     /// Whether this thread's translations take the fixes.
     static ON: Cell<bool> = const { Cell::new(false) };
@@ -232,6 +293,12 @@ pub fn with_water_fixes<R>(on: bool, f: impl FnOnce() -> R) -> R {
 /// digits): the shader cache keys its translation apart.
 pub fn water_fixes_for(hash: &str) -> bool {
     PROGRAMS.contains(&hash)
+}
+
+/// Whether the fog classifier's fix is for the program whose container has the BLAKE3 `hash`
+/// (its first 16 hex digits); it is taken through [`with_water_fixes`] as the water's are.
+pub fn fog_fix_for(hash: &str) -> bool {
+    FOG_PROGRAMS.contains(&hash)
 }
 
 fn code_key(bytes: &[u8]) -> u64 {
@@ -280,6 +347,21 @@ mod tests {
         }
         assert!(FALLBACK_LOADS.iter().all(|&o| o % 4 == 0 && o < WATER_RESOLVE.0));
         assert_eq!(PROGRAMS.len(), 7);
+        assert!(FOG_PROGRAMS.iter().all(|h| !PROGRAMS.contains(h)));
+    }
+
+    #[test]
+    fn the_fog_fix_keeps_its_last_instruction_and_table_in_place() {
+        // Its four stretches lie in the program, apart, and before 0x7b4, where its
+        // `s_cbranch_execz`s land: the exit and the code after it are the title's.
+        let fog: Vec<_> = CODE.iter().filter(|c| c.len == 2240).collect();
+        assert_eq!(fog.len(), 4);
+        assert!(fog.windows(2).all(|w| w[0].to <= w[1].from));
+        assert!(fog.iter().all(|c| c.to <= 0x7b4 && c.fnv == 0x344d_95a2_00f6_26b7));
+        // s_cbranch_execz simm16 jumps to pc + 4 + 4 * simm16.
+        assert_eq!(0x708 + 4 + 4 * 0x2A, 0x7b4);
+        assert_eq!(0x758 + 4 + 4 * 0x16, 0x7b4);
+        assert!(fog_fix_for("022eb4531da1421b") && !water_fixes_for("022eb4531da1421b"));
     }
 
     #[test]

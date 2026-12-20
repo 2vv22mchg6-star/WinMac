@@ -917,11 +917,13 @@ pub(crate) fn host_shader_with(
     // for, under a key of their own (below).
     let water = water_fix_on()
         && winmac_shader::emit::water_fixes_for(&blake3::hash(container).to_hex()[..16]);
+    // The fog classifier's fix, through the same mechanism, under its own key.
+    let fog = fog_fix_on() && winmac_shader::emit::fog_fix_for(&blake3::hash(container).to_hex()[..16]);
     let translate = |c: &[u8]| {
-        // The water's fixes wrap every translation of this program (below).
+        // The water's and the fog classifier's fixes wrap every translation of this program (below).
         let translate = |opts: winmac_shader::emit::Options| {
             winmac_shader::emit::with_postfx_strips(strips, || {
-                winmac_shader::emit::with_water_fixes(water, || winmac_shader::emit::translate_with(c, opts))
+                winmac_shader::emit::with_water_fixes(water || fog, || winmac_shader::emit::translate_with(c, opts))
             })
         };
         let made = translate(options);
@@ -997,6 +999,15 @@ pub(crate) fn host_shader_with(
         *h.finalize().as_bytes()
     });
     let build = watered.as_ref().unwrap_or(build);
+    // A program the fog classifier's fix changes: its own key over that one.
+    let fogged = fog.then(|| {
+        tracing::info!(hash = %&blake3::hash(container).to_hex()[..16], "fog fix in this program");
+        let mut h = blake3::Hasher::new();
+        h.update(build);
+        h.update(b"fog fix 1");
+        *h.finalize().as_bytes()
+    });
+    let build = fogged.as_ref().unwrap_or(build);
     match CACHE.get() {
         Some(cache) => cached(cache, build, container, translate),
         None => (translate(container), false),
@@ -1009,6 +1020,16 @@ fn water_fix_on() -> bool {
     *ON.get_or_init(|| {
         let on = std::env::var("WINMAC_WATER_FIX").map_or(true, |v| v.trim() != "0");
         tracing::info!(on, "water fixes (WINMAC_WATER_FIX)");
+        on
+    })
+}
+
+/// The fog classifier's fix, on unless `WINMAC_FOG_FIX=0` (read once).
+fn fog_fix_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("WINMAC_FOG_FIX").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "fog fix (WINMAC_FOG_FIX)");
         on
     })
 }
