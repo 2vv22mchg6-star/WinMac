@@ -59,8 +59,11 @@ pub const REUSE: u32 = 4;
 pub const FACTS: u32 = 8;
 /// One read for one place within a block, while nothing is stored.
 pub const LOADS: u32 = 16;
+/// One read for one place of the host's own tables (`Module::host_tables`) wherever an earlier one reaches,
+/// not only within a block: nothing a shader runs stores there. Works through [`REUSE`].
+pub const TABLES: u32 = 32;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | TABLES;
 /// Every pass.
 pub const ALL: u32 = MODULE;
 
@@ -957,7 +960,15 @@ impl Module {
                     changed = true;
                     continue;
                 }
-                let class = self.class(&effects, i);
+                let mut class = self.class(&effects, i);
+                if passes & TABLES != 0
+                    && class == Effect::Reads
+                    && let Op::Call(_, args) = &self.insts[i as usize].op
+                    && args.len() > 1
+                    && self.host_tables.contains(&args[1])
+                {
+                    class = Effect::Pure;
+                }
                 if passes & REUSE != 0
                     && class == Effect::Pure
                     && let Some(key) = self.key(i)
