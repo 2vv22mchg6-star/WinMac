@@ -324,7 +324,13 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_SHADOW_26 1
   # Metal 4: command queue with inline MetalFX, exact-box blit coalescing, Metal 4 pipeline compiler (families 7 and 8
   # kept Metal 3 before; unmeasured there), forward-progress and contention hints (macOS 27).
-  d WINMAC_METAL4_CMD 1
+  # With FSR 4 the Metal 4 command queue stays off (20 Dec 2026): together they stall for about 4 s with no GPU error,
+  # about every 10 minutes on Apple family 10 (24 GB M5 Pro) and every few seconds on a 16 GB Mac (#452). Not seen with
+  # MetalFX temporal or on the Metal 3 queue. WINMAC_METAL4_CMD=1 puts the queue back.
+  case "${WINMAC_FSR4:-0}" in
+    1|412) d WINMAC_METAL4_CMD 0 ;;
+    *) d WINMAC_METAL4_CMD 1 ;;
+  esac
   d WINMAC_MTL4_BLIT_COALESCE 2
   d WINMAC_MTL4_FX 1
   d WINMAC_METAL_MTL4_COMPILER 1
