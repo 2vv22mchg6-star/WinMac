@@ -198,7 +198,7 @@ fn first_lane_wave_ops(reg: u32, uniform_first: bool) -> bool {
         bias_as_gradients: false,
         narrow_waves: false,
         halves_local: Default::default(),
-        mac: lower::mac::Mac { uniform_first, ..Default::default() },
+        mac: lower::Mac { uniform_first, ..Default::default() },
         host_wave32: true,
     })
     .expect("translated")
