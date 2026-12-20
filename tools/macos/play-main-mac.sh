@@ -346,7 +346,12 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_METAL_IR_YIELD 0
   # Barriers: targeted compute barriers in place of serial compute, enhanced-barrier no-op filter and stage/access
   # scoping, one clamp pass.
-  d WINMAC_METAL_SERIAL_COMPUTE 0
+  # 0 needs the barrier of the second switch: with that list emptied by hand, `direct` stays.
+  if [ -n "${WINMAC_METAL_BARRIER_AFTER_PIPES-unset}" ]; then
+    d WINMAC_METAL_SERIAL_COMPUTE 0
+  else
+    d WINMAC_METAL_SERIAL_COMPUTE direct
+  fi
   d WINMAC_METAL_BARRIER_AFTER_PIPES d511f57ab09c0a90
   d WINMAC_METAL_BARRIER_FILTER 1
   d WINMAC_METAL_SCOPED_BARRIERS 1

@@ -20,4 +20,8 @@ check() {
 check '0 d511f57ab09c0a90'
 check 'direct d511f57ab09c0a90' WINMAC_METAL_SERIAL_COMPUTE=direct
 check '1 d511f57ab09c0a90' WINMAC_METAL_SERIAL_COMPUTE=1
+# Without the barrier after the histogram clear 0 shows a white screen.
+check 'direct ' WINMAC_METAL_BARRIER_AFTER_PIPES=
+check '0 ' WINMAC_METAL_BARRIER_AFTER_PIPES= WINMAC_METAL_SERIAL_COMPUTE=0
+check '0 0123456789abcdef' WINMAC_METAL_BARRIER_AFTER_PIPES=0123456789abcdef
 echo 'Compute barrier defaults passed'
