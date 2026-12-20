@@ -340,6 +340,25 @@ static uint64_t mtl4_tlab_push(
     return tmp.gpuAddress;
 }
 
+// --- Late command buffers (#452) ---
+// A command buffer that completes more than WINMAC_MTL4_SLOW_MS (default 500, 0 = off) after its commit is named
+// once on stderr with where its time went: before the GPU started it (queued or waiting for an event) or on the GPU.
+static void mtl4_slow_note(const char *where, u64 commit_ns, double ks, double ke, double gs, double ge)
+{
+    static int lim = -1;
+    if (lim < 0) { const char *e = getenv("WINMAC_MTL4_SLOW_MS"); lim = (e && e[0]) ? atoi(e) : 500; }
+    if (lim <= 0) return;
+    u64 t = now_ns();
+    if (t < commit_ns || (t - commit_ns) / 1000000ull < (u64)lim) return;
+    double c = (double)commit_ns / 1e9;
+    fprintf(stderr, "winmac_metal: late command buffer (%s): committed at %.3f s, done %.0f ms after commit; kernel start +%.0f end +%.0f, gpu start +%.0f end +%.0f ms; xev %llu/%llu inflight %d\n",
+            where, c, (double)(t - commit_ns) / 1e6,
+            ks > 0 ? (ks - c) * 1e3 : -1.0, ke > 0 ? (ke - c) * 1e3 : -1.0,
+            gs > 0 ? (gs - c) * 1e3 : -1.0, ge > 0 ? (ge - c) * 1e3 : -1.0,
+            mtl4_xev ? (unsigned long long)mtl4_xev.signaledValue : 0ull, (unsigned long long)mtl4_xval,
+            (int)atomic_load(&cb_inflight));
+}
+
 // --- Cross-queue sync helpers (MTL4 queue <-> Metal 3 queue) ---
 
 static void mtl4_sync_to_m3(id<MTLCommandBuffer> m3_cb)
