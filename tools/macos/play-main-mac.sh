@@ -261,6 +261,10 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # An output that is not 16:9 (WINMAC_OUTPUT=1728x1080, the 16:10 of a MacBook screen) goes through the ultrawide
   # patches, which leave the title on its own upscaler: no MetalFX or FSR 4, and so no frame generation. The upscaler
   # above is asked for there too. WINMAC_UPSCALER=own gives the title's own back.
+  # The Series X profile (--console series-x) picks the title's own upscaler as well, at every output size, so it is
+  # asked for there by the same rule: without it Series X had no MetalFX, FSR 4 or frame generation unless
+  # WINMAC_UPSCALER=metalfx was typed. Played on Apple family 10 (M5 Pro) at 2560x1440.
+  case " $* " in *series-x*) [ "$WINMAC_FIDELITYFX_METALFX" != 0 ] && d WINMAC_UPSCALER metalfx;; esac
   case "${WINMAC_OUTPUT:-}" in
     *[!0-9x]*|x*|*x|*x*x*) ;;
     *x*)

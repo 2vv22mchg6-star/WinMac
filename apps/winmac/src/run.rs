@@ -466,6 +466,7 @@ pub fn run(
                     if winmac_loader::virtual_ui::wanted(
                         std::env::var(winmac_loader::virtual_ui::SWITCH).ok().as_deref(),
                         (w, h),
+                        !series_s,
                     ) {
                         match crate::tables::virtual_ui(None) {
                             Ok((vui_table, vui_origin)) => {
