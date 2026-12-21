@@ -224,6 +224,12 @@ Two different things look alike here:
 - **Specks, black blocks or holes on water**, next to anything standing in front of it (a shoreline, a pole, a figure), by day or night. Fixed by default since 21 Dec 2026 (`WINMAC_WATER_FIX`, #469). `WINMAC_WATER_FIX=0` brings the old picture back, for comparing.
 - **Green or magenta fringes on object edges in dark scenes** that move with the camera (#356). Set `WINMAC_METALFX_TEMPORAL_CLAMP=1` (**WinMac.app:** under **Advanced**, type the name as a custom switch; **command line:** in front of the launcher). It is off by default. Testers report it removes the fringes with MetalFX temporal; with FSR 4 it is not confirmed yet.
 
+### Black squares at lamps by night, and small lamps that give no light
+
+**Applies to:** every Apple family, as none has conservative rasterization. Played on Apple family 10 (M5 Pro) only.
+
+Lamps lose their light in whole squares of the picture, which come and go as you move past, mostly at the foot of buildings; small and distant lamps may stay dark. Set `WINMAC_CONSERVATIVE_GRID=1` (**WinMac.app:** under **Advanced**, type the name as a custom switch; **command line:** in front of the launcher). It is off by default and cost about 1 fps on one drive by day (35.1 to 34.0, one start each).
+
 ### Faster defaults from 20 Dec 2026: what to switch off if something breaks
 
 **Applies to:** every Apple family. Measured on family 10 (M5) and family 9 (M4 Max); families 7 and 8 (M1, M2) are not measured yet.

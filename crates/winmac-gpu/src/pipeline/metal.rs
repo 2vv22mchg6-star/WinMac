@@ -69,6 +69,9 @@ pub(crate) struct MetalPipeline {
     /// A pipeline with a geometry program: its draw sizes. Its vertex
     /// program's arguments go to the object stage.
     pub(crate) geometry: Option<GeometrySizes>,
+    /// `WINMAC_CONSERVATIVE_GRID`: the geometry program stands in for conservative rasterization
+    /// ([`conservative_grid`]). The same pipeline without it, for draws that are no triangle lists.
+    pub(crate) grid_plain: Option<Handle>,
     /// The title's vertex buffer slots its input layout reads (bit per slot).
     pub(crate) vertex_slots: u32,
     /// Per-vertex input elements `(slot, byte_offset, dxgi_format)` when this
@@ -118,6 +121,40 @@ fn scene_wire(g: &GraphicsState, blend: &D3D12_BLEND_DESC, stencil_on: bool) -> 
         && (!stencil_on || [&d.FrontFace, &d.BackFace].iter().all(|f| replay_safe_stencil(f)))
         && (0..(g.targets.NumRenderTargets as usize).min(8))
             .all(|i| !blend.RenderTarget[if independent { i } else { 0 }].BlendEnable.as_bool())
+}
+
+/// `WINMAC_CONSERVATIVE_GRID=1`: programs that bin volumes into a grid get every cell a volume touches.
+///
+/// The title draws a box for each light and fog volume into its view-space grids, one pixel a cell (35x20
+/// at 1120x624), with conservative rasterization and no target: the pixel program tests its cell against the
+/// volume and sets the volume's bit in the cell's mask. Apple GPUs have no conservative rasterization, so a
+/// cell whose centre a box missed never ran, and the volume was gone from all of the cell's 32x32 pixels: a
+/// lamp's light cut off at the cell's edge, coming and going as the camera's jitter moved the box.
+///
+/// Such pipelines (conservative, a triangle vertex program without an input layout, no colour, depth or
+/// stencil target, a pixel program whose inputs are all flat) draw through
+/// [`winmac_shader::emit::conservative_gs`]. Read once.
+fn conservative_grid_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("WINMAC_CONSERVATIVE_GRID"))
+}
+
+/// Whether a pipeline with rasterizer state `r` and targets `t` draws volumes into a grid: conservative
+/// triangles of a vertex program without an input layout, and no target.
+fn volume_draw(r: &D3D12_RASTERIZER_DESC, t: &RenderTargets, vertex: bool, inputs: usize) -> bool {
+    r.ConservativeRaster.0 != 0
+        && r.FillMode != D3D12_FILL_MODE_WIREFRAME
+        && vertex
+        && inputs == 0
+        && t.topology == 3
+        && t.colors.iter().all(|&c| c == 0)
+        && t.depth == 0
+        && t.stencil == 0
+}
+
+/// [`volume_draw`] with a pixel program that runs the same over the grid's rectangles ([`conservative_grid_on`]).
+fn conservative_grid(r: &D3D12_RASTERIZER_DESC, t: &RenderTargets, vertex: bool, inputs: usize, pixel: Option<&[u8]>) -> bool {
+    volume_draw(r, t, vertex, inputs) && pixel.is_some_and(winmac_shader::emit::only_flat_inputs)
 }
 
 /// The parts of a render pipeline that is made again for other target formats.
@@ -196,6 +233,7 @@ impl Drop for MetalPipeline {
     fn drop(&mut self) {
         let mut made: Vec<Handle> = self.variants.get_mut().map(|v| v.values().copied().collect()).unwrap_or_default();
         made.extend(self.overlay.get().copied().flatten());
+        made.extend(self.grid_plain);
         for h in [self.handle, self.depth].into_iter().chain(made) {
             if h != 0 {
                 #[cfg(windows)]
@@ -635,6 +673,7 @@ impl MetalPipeline {
                     layout,
                     stages,
                     geometry: None,
+                    grid_plain: None,
                     vertex_slots: 0,
                     rect_inputs: Vec::new(),
                     static_samplers: compute_samplers,
@@ -685,6 +724,22 @@ impl MetalPipeline {
             Ok(t) => t,
             Err(why) => return refuse(2, why, shaders),
         };
+        // `WINMAC_CONSERVATIVE_GRID`: the geometry shader that covers every cell a volume touches.
+        let grid = geometry.is_none()
+            && conservative_grid_on()
+            && conservative_grid(&g.rasterizer, &targets, stages[0].1 == Visibility::Vertex, inputs.len(), host.get(1).map(|(ps, _)| ps.dxil.as_slice()));
+        let geometry = if grid {
+            let culled = match raster.cull {
+                1 => winmac_shader::emit::Culled::Front,
+                2 => winmac_shader::emit::Culled::Back,
+                _ => winmac_shader::emit::Culled::None,
+            };
+            winmac_shader::emit::conservative_gs(&host[0].0.dxil, culled, raster.winding == 1)
+                .inspect_err(|e| tracing::warn!(error = %e, ?shaders, "WINMAC_CONSERVATIVE_GRID: no geometry shader; drawn as before"))
+                .ok()
+        } else {
+            geometry
+        };
         let containers: Option<Vec<Vec<u8>>> = host.iter().map(|&(s, v)| container(s, v).ok()).collect();
         let Some(containers) = containers else {
             return refuse(2, "container", shaders);
@@ -726,6 +781,37 @@ impl MetalPipeline {
             }),
             None => m.render_pipeline(first, fragment, &targets, &inputs),
         };
+        // The same pipeline without the grid's geometry shader: for draws that are no triangle lists, and in its
+        // place where Metal refuses it.
+        let mut grid_plain = None;
+        let mut geometry = geometry;
+        let mut geometry_bytes = geometry_bytes;
+        let result = if grid && geometry.is_some() {
+            match (result, m.render_pipeline(Program::Vertex(&containers[0]), fragment, &targets, &inputs)) {
+                (Ok(p), Ok(plain)) => {
+                    grid_plain = Some(plain.handle);
+                    tracing::info!(?shaders, cull = raster.cull, "WINMAC_CONSERVATIVE_GRID: draws into every cell its volumes touch");
+                    Ok(p)
+                }
+                (Err(e), Ok(plain)) => {
+                    if crate::metal::not_cached() {
+                        return None;
+                    }
+                    tracing::warn!(error = %e, ?shaders, "WINMAC_CONSERVATIVE_GRID: refused; drawn as before");
+                    geometry = None;
+                    geometry_bytes = None;
+                    Ok(plain)
+                }
+                (made, Err(e)) => {
+                    if let Ok(p) = made {
+                        m.release(p.handle);
+                    }
+                    Err(e)
+                }
+            }
+        } else {
+            result
+        };
         let pipeline = match result {
             Ok(p) => p,
             Err(_) if crate::metal::not_cached() => return None,
@@ -764,6 +850,7 @@ impl MetalPipeline {
             layout,
             stages,
             geometry: geometry.map(|_| pipeline.threads),
+            grid_plain,
             vertex_slots,
             rect_inputs,
             static_samplers,
@@ -892,6 +979,32 @@ mod tests {
         assert_eq!((r.cull, r.winding, r.clip), (0, 1, 0));
         // D3D12's default blend: one, zero, add, every channel.
         assert_eq!(t.blend[0], blend_word(false, [1, 0, 0], [1, 0, 0], 15));
+    }
+
+    /// Volumes binned into a grid: conservative, no target, a vertex program without an input layout. Wires (three
+    /// colour targets) and anything with a target keep their own path, and so does a program whose inputs can't be read.
+    #[test]
+    fn only_conservative_draws_without_targets_bin_volumes() {
+        let mut g = GraphicsState::default();
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        let (t, ..) = graphics(&g).unwrap();
+        let mut r = g.rasterizer;
+        assert!(!conservative_grid(&r, &t, true, 0, Some(b"")), "not conservative");
+        r.ConservativeRaster.0 = 1;
+        assert!(!conservative_grid(&r, &t, true, 0, None), "no pixel program");
+        assert!(!conservative_grid(&r, &t, true, 0, Some(b"")), "inputs not readable");
+        assert!(volume_draw(&r, &t, true, 0));
+        assert!(!volume_draw(&r, &t, false, 0), "a mesh program");
+        assert!(!volume_draw(&r, &t, true, 1), "an input layout");
+        for change in [
+            |t: &mut RenderTargets| t.colors[2] = mtl::RGBA8_UNORM,
+            |t: &mut RenderTargets| t.depth = mtl::DEPTH32_FLOAT_STENCIL8,
+            |t: &mut RenderTargets| t.topology = 1,
+        ] {
+            let (mut other, ..) = graphics(&g).unwrap();
+            change(&mut other);
+            assert!(!volume_draw(&r, &other, true, 0));
+        }
     }
 
     #[test]
