@@ -1002,6 +1002,13 @@ pub struct Options {
     /// above all) can then be merged. Off: the host wave's first lane, as before. The shader cache keys on
     /// it. Mac.
     pub uniform_first: bool,
+    /// A traced ray must also have every component of its origin and
+    /// direction finite and a direction that is not zero, or it is a miss
+    /// (`lower::bvh`'s `ray_valid`; sahib453/WinMac#512). The console's walk of
+    /// such a ray commits nothing; the host's is not defined, and on an M5
+    /// Pro such rays went with 200-680 ms frames in crowds. Off: only NaNs and
+    /// t min above t max are misses, as before. The shader cache keys on it. Mac.
+    pub ray_strict: bool,
     /// A wave64 compute program of more than 32 threads, on a host of
     /// 32-lane waves, that loads a UAV (or runs an atomic on one) after a
     /// UAV store with no group barrier between, which the console wave's
@@ -1739,6 +1746,7 @@ fn emit_form_with(
             whole_wave_no_lds: options.halves_whole_wave_no_lds,
             uniform_strict: options.halves_uniform_strict,
             uniform_first: options.uniform_first,
+            ray_strict: options.ray_strict,
             halves_order: options.halves_order,
             fast_math: options.fast_math,
             fast_first: options.halves_fast_first,

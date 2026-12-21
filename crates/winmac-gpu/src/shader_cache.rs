@@ -619,6 +619,16 @@ pub(crate) fn translation_build(options: winmac_shader::emit::Options) -> &'stat
     } else {
         key
     };
+    // And rays with an infinite component or no direction taken as misses
+    // (`WINMAC_RAY_STRICT=1`); off, nothing.
+    let key = if options.ray_strict {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"ray strict");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And first-lane reads of values the same in every lane taken as the lane's own
     // (`WINMAC_UNIFORM_FIRST=1`); off, nothing.
     let key = if options.uniform_first {
@@ -838,6 +848,7 @@ pub(crate) fn runtime_options() -> winmac_shader::emit::Options {
         thread_counts: false,
         halves_uniform_strict: crate::mac_switches::uniform_strict(),
         uniform_first: crate::mac_switches::uniform_first(),
+        ray_strict: crate::mac_switches::ray_strict(),
         halves_order: false,
         shader_clean: crate::mac_switches::shader_clean(),
         fast_math: crate::mac_switches::fast_math(),

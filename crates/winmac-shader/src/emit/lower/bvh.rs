@@ -403,9 +403,27 @@ impl Lower<'_> {
     /// Whether a ray is one to trace on the host: t min not above t max and
     /// no component a NaN. The console's walk of any other ray tests
     /// nodes and commits nothing; the host's answer to one is not defined.
+    /// With [`Mac::ray_strict`] also every component finite and a direction
+    /// that is not zero (a denormal counts as zero: the host flushes it),
+    /// read from the exponent bits, which no float optimisation folds.
     fn ray_valid(&mut self, ray: &[V], t_min: V) -> V {
         let c = self.cur;
         let mut ok = self.s.m.cmp(c, pred::OLE, t_min, ray[0]);
+        if self.x.mac.ray_strict {
+            let (exponent, zero) = (self.s.m.i32(0x7F80_0000), self.s.m.i32(0));
+            let mut direction = zero;
+            for (k, &x) in ray[1..7].iter().enumerate() {
+                let bits = self.as_int(x);
+                let e = self.s.m.bin(c, Bin::And, bits, exponent);
+                let finite = self.s.m.cmp(c, pred::NE, e, exponent);
+                ok = self.s.m.bin(c, Bin::And, ok, finite);
+                if k >= 3 {
+                    direction = self.s.m.bin(c, Bin::Or, direction, e);
+                }
+            }
+            let moves = self.s.m.cmp(c, pred::NE, direction, zero);
+            return self.s.m.bin(c, Bin::And, ok, moves);
+        }
         for &x in &ray[1..7] {
             let ordered = self.s.m.cmp(c, pred::ORD, x, x);
             ok = self.s.m.bin(c, Bin::And, ok, ordered);
