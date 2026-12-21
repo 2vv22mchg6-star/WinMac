@@ -2117,6 +2117,26 @@ pub(crate) fn query_bound(hash: &str, slot: u8, dword: u32, named: bool) {
     }
 }
 
+/// `WINMAC_RAY_EMPTY_PROGRAMS=<hash>,...`: whether program `hash`'s structure slots get the empty top level, so its
+/// rays miss at once (a program whose rays cost more than they show). Adapted from earlier GPL-3.0-or-later projects
+/// (see NOTICE).
+pub(crate) fn empty_program(hash: &str) -> bool {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let list: Vec<String> = std::env::var("WINMAC_RAY_EMPTY_PROGRAMS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !list.is_empty() {
+            tracing::info!(?list, "WINMAC_RAY_EMPTY_PROGRAMS: these programs' rays miss");
+        }
+        list
+    });
+    !list.is_empty() && list.iter().any(|h| h.eq_ignore_ascii_case(hash))
+}
+
 /// Structure views bound for a replacement's query since the start: to the top level built at
 /// the address the view names, and to the empty one (no view, or nothing built there).
 static TRACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -2125,8 +2145,9 @@ static TRACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// `t248+k space1` is given for the title's structure view that names `title`: the header of
 /// the Metal top level built there, with what the list must keep while its dispatch may run;
 /// the empty top level's where the view names nothing or nothing is built there. `None` on a
-/// device with no ray tracing: the dispatch is dropped.
-pub(crate) fn traced(title: Option<u64>, k: u8) -> Option<(u64, u64, Option<Kept>)> {
+/// device with no ray tracing: the dispatch is dropped. `miss`: the empty top level whatever the view names
+/// ([`empty_program`]).
+pub(crate) fn traced(title: Option<u64>, k: u8, miss: bool) -> Option<(u64, u64, Option<Kept>)> {
     // `WINMAC_METAL_RT_TRACE_EMPTY` (a diagnostic): `1`: every structure slot gets the empty top level, so every
     // query misses; `k0` to `k3`: only slot `t248+k` does. Against a run without it, this shows whether a
     // replacement's rays hit anything, and through which of its views.
@@ -2142,7 +2163,8 @@ pub(crate) fn traced(title: Option<u64>, k: u8) -> Option<(u64, u64, Option<Kept
         }
         mask
     });
-    if always_empty & (1 << (k & 3)) == 0
+    if !miss
+        && always_empty & (1 << (k & 3)) == 0
         && let Some(built) = title.and_then(structure).filter(|b| b.top)
         && let Some(header) = built.header()
     {

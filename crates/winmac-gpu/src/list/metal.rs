@@ -1092,7 +1092,8 @@ impl Recording {
                                     .and_then(crate::descriptor::host::structure_location),
                                 _ => None,
                             };
-                            let Some((header, array, kept)) = crate::metal::rt::traced(title, s_k) else { return false };
+                            let empty = positions.is_none() && crate::metal::rt::empty_program(&shader.hash);
+                            let Some((header, array, kept)) = crate::metal::rt::traced(title, s_k, empty) else { return false };
                             // `WINMAC_RAY_QUERIES=1`: said once a program, at its first dispatch that traces.
                             if positions.is_none() && crate::mac_switches::ray_queries() {
                                 crate::metal::rt::query_bound(&shader.hash, slot, dword, title.is_some());

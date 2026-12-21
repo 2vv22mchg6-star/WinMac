@@ -3309,7 +3309,7 @@ fn a_replacements_query_traces_the_top_level_its_structure_view_names() {
     let (pool, _counts) = rt::positions_views().expect("the pool's address");
     let group_base = crate::shader_replace::host_word(crate::shader_replace::USER_GROUP_BASE).expect("the replacements' word");
     let mut run = |title: Option<u64>, built: bool| -> Vec<[u32; 12]> {
-        let (header, array, held) = rt::traced(title, 0).expect("a header for the slot");
+        let (header, array, held) = rt::traced(title, 0, false).expect("a header for the slot");
         assert_eq!(held.is_some(), built, "the list keeps a built top level, and nothing for the empty one");
         let arguments = replacement_arguments_with(&layout, &[(4, TABLE as u32 * 32), (5, group_base)], &[(false, u32::from(crate::shader_replace::SLOT_RTAS), header), (true, 248, array), (true, 254, pool)]);
         memory.bytes()[OUT..OUT + 16384].fill(0xEE);
