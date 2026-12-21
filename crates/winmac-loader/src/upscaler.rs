@@ -304,7 +304,28 @@ pub fn series_x_ffx_default_scale(mode_spec: Option<&str>, output: Option<(u32, 
             .unwrap_or(0.67),
     };
     let (clamped, dims, _) = clamp_series_x_ffx_scale(scale, output);
-    (clamped, dims)
+    whole_tiles(output.unwrap_or(DEFAULT_SERIES_X_OUTPUT), clamped, dims)
+}
+
+/// A default render size the Series X profile is known to draw wrongly, replaced by the nearest one it draws
+/// right. At 2304x1440 Balanced the size was 1332x832, and the water's reflection passes left coloured blobs
+/// along the right edge of the screen (Apple family 10, M5 Pro, with `WINMAC_WATER_FIX` on): the same scene at
+/// 1280x800, 1328x830 and 1344x840 had none. 1344x840 is the output's exact shape and a multiple of 16 wide.
+/// Why 1332 fails is not known; sizes not listed here are left as they are. An explicit
+/// `WINMAC_RENDER_SCALE` or `WINMAC_RENDER_SIZE` does not pass through here.
+fn whole_tiles(output: (u32, u32), scale: f32, dims: (u32, u32)) -> (f32, (u32, u32)) {
+    const KNOWN: &[((u32, u32), (u32, u32), (u32, u32))] = &[((2304, 1440), (1332, 832), (1344, 840))];
+    let Some(&(_, _, want)) = KNOWN.iter().find(|k| k.0 == output && k.1 == dims) else {
+        return (scale, dims);
+    };
+    let mut s = want.0 as f32 / output.0 as f32;
+    for _ in 0..8 {
+        if render_size(output, s) == want {
+            return (s, want);
+        }
+        s = s.next_up();
+    }
+    (scale, dims)
 }
 
 /// `table` for an image the ultrawide and 16:10 patches (`winmac-ultrawide`)
@@ -604,6 +625,16 @@ mod tests {
         // Already-even scales stay exact.
         let (s625, d625) = wanted_render_scale(None, Some("0.625"), Some((2560, 1440)), false).unwrap().unwrap();
         assert_eq!((s625, d625), (0.625, (1600, 900)));
+    }
+
+    #[test]
+    fn series_x_balanced_at_2304x1440_renders_at_1344x840() {
+        let (scale, dims) = series_x_ffx_default_scale(Some("balanced"), Some((2304, 1440)));
+        assert_eq!(dims, (1344, 840));
+        assert_eq!(render_size((2304, 1440), scale), (1344, 840));
+        // Other sizes are left as they were.
+        assert_eq!(series_x_ffx_default_scale(Some("balanced"), Some((2560, 1440))).1, (1484, 834));
+        assert_eq!(series_x_ffx_default_scale(Some("balanced"), Some((1728, 1080))).1, (1002, 626));
     }
 
     #[test]

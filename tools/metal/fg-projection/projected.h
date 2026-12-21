@@ -18,7 +18,7 @@ static BOOL fg_project_size(NSUInteger w, NSUInteger h, NSUInteger outW, NSUInte
     if (outW == 1920 && outH == 1080)
         return (w == 1120 && h == 624) || (w == 1280 && h == 720) || (fg_project_adaptive && w == 960 && h == 544);
     if (outW == 1728 && outH == 1080) return w == 1008 && h == 624; // 16:10, Balanced
-    if (outW == 2304 && outH == 1440) return w == 1332 && h == 832; // 16:10 on the Series X profile, Balanced
+    if (outW == 2304 && outH == 1440) return w == 1344 && h == 840; // 16:10 on the Series X profile, Balanced
     if (outW == 2560 && outH == 1440)
         return (w == 1280 && h == 720) || (w == 1484 && h == 834) || (w == 1600 && h == 900) || (w == 1706 && h == 960);
     return outW == 3840 && outH == 2160 && w == 2560 && h == 1440;
