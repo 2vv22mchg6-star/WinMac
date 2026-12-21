@@ -19,6 +19,11 @@ if [ "${RAYS:-}" = hybrid ]; then
 else
   d WINMAC_METAL_RT only
 fi
+# The world radiance cache's second tier (b58eb3ca6ee46427) traces against the empty top level: its rays cost more
+# than they show. Series X, 2304x1440, FSR 4 Balanced, frame generation off: about 0.9 fps (1.2 ms of GPU time)
+# faster in both interleaved pairs, no visible change at dusk. Played on Apple family 10 (M5 Pro) only.
+# WINMAC_RAY_EMPTY_PROGRAMS= (empty) traces it again.
+d WINMAC_RAY_EMPTY_PROGRAMS b58eb3ca6ee46427
 d WINMAC_METAL_RT_FREE 1
 d WINMAC_METAL_RT_REFIT 1
 d WINMAC_METAL_RT_COPY 1
