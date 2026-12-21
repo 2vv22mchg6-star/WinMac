@@ -878,11 +878,14 @@ fn conservative_hiz(container: &[u8]) -> bool {
 }
 
 /// Whether the positions' pool is on (`WINMAC_METAL_RT_POSITIONS_MB`, `crate::metal::rt`): a translation that
-/// reads its hits' vertices from it is used only then.
+/// reads its hits' vertices from it is used only then. The native shader preparation (macOS) has no pool and answers
+/// as the game will: the answer is in the key, and the game does not find entries made under the other one.
 fn positions_pool() -> bool {
     #[cfg(windows)]
     return crate::metal::rt::positions_on();
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    return crate::mac_switches::rt_positions_mb() != 0;
+    #[cfg(not(any(windows, target_os = "macos")))]
     false
 }
 
