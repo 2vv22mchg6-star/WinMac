@@ -142,6 +142,8 @@ To compare the compute pack, build with `tools/macos/winmac.sh --version` and ru
 
 On native Metal, `WINMAC_METAL_F16_RNE=1` opts into [native half conversion](metal/FP16.md) when the shader requests nearest-even rounding. The switch defaults off. It uses a separate shader cache, so let translation finish before comparing frame rates.
 
+On native Metal, `WINMAC_METALFX_TEMPORAL_CLAMP=1` (off unless set, #364) clamps negative and non-finite colour to zero before temporal upscaling: MetalFX temporal, and FSR 4 on either command queue. It targets green and magenta speckles on edges and lights in dark scenes, mostly near water (#356). One compute pass a frame at render size, on half-float colour only. Reported to help on Apple family 10 (M5 Air, M5 Pro, M5 Max) with MetalFX temporal; with FSR 4 it runs without errors on an M5 Pro but the effect on the speckles is not confirmed yet. Other families are not measured.
+
 On native Metal, `WINMAC_METAL_LIGHTING_OPT=1` (default) enables compiler cleanup for two classified lighting gather shaders. Each gets a separate cache entry on first use. Set `WINMAC_METAL_LIGHTING_OPT=0` to restore the original translations. Ray counts, shadow resolution and MetalFX settings stay the same.
 
 Set `WINMAC_METAL_REFLECTION_OPT=1` to test the same compiler cleanup on 16 reflection material shaders. Each selected shader compiles once into a separate cache entry. This switch is independent of `WINMAC_METAL_LIGHTING_OPT`. Set `WINMAC_METAL_REFLECTION_OPT=0` (default) to use the original translations.
