@@ -924,8 +924,20 @@ pub(crate) fn host_shader_with(
     // The screen effects left out at the switches' request (`crate::postfx`): only a program
     // they change is translated without them, under a key of its own (below).
     let strips = crate::postfx::strips(container);
+    // The water's fixes (`winmac_shader::emit::with_water_fixes`): only the programs they are
+    // for, under a key of their own (below).
+    let water = water_fix_on()
+        && winmac_shader::emit::water_fixes_for(&blake3::hash(container).to_hex()[..16]);
+    // The fog classifier's fix, through the same mechanism, under its own key.
+    let fog = fog_fix_on() && winmac_shader::emit::fog_fix_for(&blake3::hash(container).to_hex()[..16]);
     let translate = |c: &[u8]| {
-        let made = winmac_shader::emit::with_postfx_strips(strips, || winmac_shader::emit::translate_with(c, options));
+        // The water's and the fog classifier's fixes wrap every translation of this program (below).
+        let translate = |opts: winmac_shader::emit::Options| {
+            winmac_shader::emit::with_postfx_strips(strips, || {
+                winmac_shader::emit::with_water_fixes(water || fog, || winmac_shader::emit::translate_with(c, opts))
+            })
+        };
+        let made = translate(options);
         // A translation that reads its hits' vertices reads them from the positions' pool
         // (`winmac_shader::emit::queries::SLOT_POOL`, bound as for a replacement that declares
         // `positions`): with no pool the program's walks stay as they are.
@@ -936,7 +948,7 @@ pub(crate) fn host_shader_with(
                 tracing::info!(hash = %hash, "ray queries: not used for this program: it reads its hits' vertices and there is no positions' pool (WINMAC_METAL_RT_POSITIONS_MB)");
                 let _ = winmac_shader::emit::queries::last_why();
                 let plain = winmac_shader::emit::Options { ray_queries: false, ..options };
-                winmac_shader::emit::with_postfx_strips(strips, || winmac_shader::emit::translate_with(c, plain))
+                translate(plain)
             }
             made => made,
         };
@@ -989,10 +1001,48 @@ pub(crate) fn host_shader_with(
         );
     }
     let build = stripped.as_ref().unwrap_or(build);
+    // A program the water's fixes change: its own key over that one.
+    let watered = water.then(|| {
+        tracing::info!(hash = %&blake3::hash(container).to_hex()[..16], "water fixes in this program");
+        let mut h = blake3::Hasher::new();
+        h.update(build);
+        h.update(b"water fixes 1");
+        *h.finalize().as_bytes()
+    });
+    let build = watered.as_ref().unwrap_or(build);
+    // A program the fog classifier's fix changes: its own key over that one.
+    let fogged = fog.then(|| {
+        tracing::info!(hash = %&blake3::hash(container).to_hex()[..16], "fog fix in this program");
+        let mut h = blake3::Hasher::new();
+        h.update(build);
+        h.update(b"fog fix 1");
+        *h.finalize().as_bytes()
+    });
+    let build = fogged.as_ref().unwrap_or(build);
     match CACHE.get() {
         Some(cache) => cached(cache, build, container, translate),
         None => (translate(container), false),
     }
+}
+
+/// The water's fixes, on unless `WINMAC_WATER_FIX=0` (read once).
+fn water_fix_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("WINMAC_WATER_FIX").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "water fixes (WINMAC_WATER_FIX)");
+        on
+    })
+}
+
+/// The fog classifier's fix, on unless `WINMAC_FOG_FIX=0` (read once).
+fn fog_fix_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("WINMAC_FOG_FIX").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "fog fix (WINMAC_FOG_FIX)");
+        on
+    })
 }
 
 /// Linked translation of a mesh shader and optional paired pixel shader,

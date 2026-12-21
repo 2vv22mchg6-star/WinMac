@@ -332,6 +332,8 @@ mod mesh_probe_tests;
 mod mesh_size;
 mod postfx;
 pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
+mod water;
+pub use water::{fog_fix_for, water_fixes_for, with_water_fixes};
 #[cfg(all(test, target_os = "macos"))]
 mod msc_tests;
 #[cfg(test)]
@@ -1253,6 +1255,8 @@ fn prepare_for(container: &[u8], thread_counts: bool) -> Result<Prepared<'_>, Sh
     // anything reads it: every form and retry starts from this program.
     // Nothing changes unless a strip is asked.
     postfx::apply(&mut native);
+    // The water's fixes [`with_water_fixes`] asks for, likewise.
+    water::apply(&mut native);
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let (mut p, mut st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
