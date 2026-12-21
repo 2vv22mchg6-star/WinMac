@@ -6,8 +6,6 @@
 struct tex_census_group { uint32_t w, h, depth, layers, levels, format, usage, pooled; long long count, bytes, made, last; };
 static struct tex_census_group tex_census[TEX_CENSUS_MAX];
 static int tex_census_n;
-// Where tex_census_say put the table's last group (the shapes past its end) in its copy, if the table is full.
-static const struct tex_census_group *tex_census_other;
 static os_unfair_lock tex_census_lock = OS_UNFAIR_LOCK_INIT;
 
 @interface WinmacTexNote : NSObject
@@ -54,9 +52,9 @@ static void tex_census_note(id<MTLTexture> t, int pooled)
     objc_setAssociatedObject(t, &key, note, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
-static void tex_census_line(const char *what, const struct tex_census_group *g)
+static void tex_census_line(const char *what, const struct tex_census_group *g, int overflow)
 {
-    if (g == &tex_census_other) {
+    if (overflow) {
         fprintf(stderr, "winmac_metal: texture census %s: every shape past the table's %d: alive %lld (%+lld), %.1f MiB, made %lld\n",
                 what, TEX_CENSUS_MAX - 1, g->count, g->count - g->last, g->bytes / 1048576.0, g->made);
         return;
@@ -80,15 +78,20 @@ static void tex_census_say(void)
     memcpy(copy, tex_census, sizeof(copy[0]) * (size_t)n);
     for (int i = 0; i < n; i++) tex_census[i].last = tex_census[i].count;
     os_unfair_lock_unlock(&tex_census_lock);
-    tex_census_other = n == TEX_CENSUS_MAX ? &copy[TEX_CENSUS_MAX - 1] : NULL;
+    // The last slot mixes heap and standalone textures, so its zeroed shape has no pool identity.
+    int named = n == TEX_CENSUS_MAX ? n - 1 : n;
     long long count[3] = {0}, bytes[3] = {0};
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; i < named; i++) {
         int k = !copy[i].pooled ? 2 : (copy[i].usage & MTLTextureUsageRenderTarget) ? 1 : 0;
         count[k] += copy[i].count;
         bytes[k] += copy[i].bytes;
     }
     fprintf(stderr, "winmac_metal: texture census: %d shapes; tex heap %lld textures %.2f GiB, rt heap %lld textures %.2f GiB, own %lld textures %.2f GiB\n",
-            n, count[0], bytes[0] / 1073741824.0, count[1], bytes[1] / 1073741824.0, count[2], bytes[2] / 1073741824.0);
+            named, count[0], bytes[0] / 1073741824.0, count[1], bytes[1] / 1073741824.0, count[2], bytes[2] / 1073741824.0);
+    if (named < n) {
+        fprintf(stderr, "winmac_metal: texture census: overflow %lld textures %.2f GiB across all pools\n",
+                copy[named].count, copy[named].bytes / 1073741824.0);
+    }
     // The eight groups with the most bytes, then the six that grew most since the last line.
     for (int pass = 0; pass < 2; pass++) {
         for (int k = 0; k < (pass ? 6 : 8); k++) {
@@ -99,7 +102,7 @@ static void tex_census_say(void)
                 if (v > b) best = i;
             }
             if (best < 0) break;
-            tex_census_line(pass ? "grew" : "most", &copy[best]);
+            tex_census_line(pass ? "grew" : "most", &copy[best], best == named);
             if (pass) copy[best].last = copy[best].count; else copy[best].bytes = -copy[best].bytes;
         }
         if (!pass) for (int i = 0; i < n; i++) if (copy[i].bytes < 0) copy[i].bytes = -copy[i].bytes;
