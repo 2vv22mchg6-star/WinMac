@@ -292,6 +292,11 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # texture of its size stands at its memory and nothing else holds it. Without it targets from before a reset (a
   # settings change that "resets") stay beside the new ones: render-target heaps 1.76 -> 3.1 GiB at each reset. 0 turns it off.
   d WINMAC_METAL_TARGET_EVICT 1
+  # The same for a render target the title released at any time, not only at a frame reset (nothing marks a reset, so
+  # without it no target went): cutscenes and new areas left theirs behind, 1920x1088 targets 6 -> 19 alive in 75 min
+  # of Series X; with it 65 targets (319 MiB) went in 31 min and render-target heaps stayed at 0.69 GiB. Played on
+  # Apple family 10 (M5 Pro) only. 0 turns it off.
+  d WINMAC_METAL_TARGET_EVICT_ANY 1
   # Repair invalid motion with the title's camera, keeping valid vectors at depth edges.
   # The guard corrects outliers in generated frames when both rendered frames agree.
   # Only a caller-supplied switch takes precedence over settings.ini.
