@@ -8503,6 +8503,7 @@ static NTSTATUS wait_serial(void *p)
 // Private texture heap pools: separate long-lived render/depth targets (64 MiB
 // heaps) from streamed CPU-fed textures (32 MiB heaps) so transient loading
 // textures never pin render-target heaps and empty heaps reclaim cleanly.
+#include "tex-census.h"
 static os_unfair_lock tex_heap_lock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock buf_heap_lock = OS_UNFAIR_LOCK_INIT;
 // Smaller texture heaps fragment less: a heap goes back to the system once its
@@ -8576,7 +8577,7 @@ static void prune_empty_tex_heaps(void)
     static _Atomic u64 last_say;
     if (getenv("WINMAC_METAL_MEMLOG")) {
         u64 n = now_ns(), l = atomic_load(&last_say);
-        if (n - l > 5000000000ull) { atomic_store(&last_say, n); say_memory("periodic"); }
+        if (n - l > 5000000000ull) { atomic_store(&last_say, n); say_memory("periodic"); tex_census_say(); }
     }
     NSUInteger keep[3];
     keep_heaps(keep);
@@ -8914,6 +8915,7 @@ static NTSTATUS make_texture(void *p)
         }
         if (!t) return 0;
         if (!pooled) { make_resident(t); atomic_fetch_add(&mem_tex, (long long)t.allocatedSize); }
+        tex_census_note(t, pooled);
         a->resource_id = t.gpuResourceID._impl;
         a->handle = hand_out(t);
         a->ok = 1;
