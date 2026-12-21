@@ -273,6 +273,14 @@ pub(crate) fn present(
 ) {
     // mac: the auto-exposure's step (`WINMAC_EXPOSURE_REALTIME`).
     crate::exposure_rate::presented();
+    // `WINMAC_WIRE_OVERLAY`: wires no upscale drew this frame go, unless work held behind a wait may still
+    // bring its upscale.
+    if super::wire_overlay::on()
+        && let Some(s) = try_state()
+        && s.held.is_empty()
+    {
+        super::wire_overlay::presented();
+    }
     let Some(m) = super::metal() else {
         return;
     };
@@ -499,6 +507,7 @@ fn pump(s: &mut State) -> u32 {
         let _wrap_cache = super::memory::pump_wrap_cache().then(super::memory::WrapCacheGuard::enter);
         for (segment, need_barrier) in items {
             o.writes.extend_from_slice(&segment.after);
+            super::wire_overlay::submitted(&segment.wire_captures);
             let has_commands = !segment.stream.is_empty();
             if step_barrier(any_commands, &mut pending_barrier, need_barrier, has_commands) {
                 batch_words.barrier();
@@ -547,6 +556,29 @@ fn pump(s: &mut State) -> u32 {
                     keep_bytes.push(b);
                 } else {
                     batch_words.segment(&segment);
+                }
+                any_commands = true;
+            }
+            // `WINMAC_WIRE_OVERLAY`: the wires kept so far, drawn over the output of the upscale this segment
+            // ends with.
+            if let Some(target) = segment.wire_replay
+                && let Some(mut overlay) = super::wire_overlay::replay(&super::wire_overlay::take(), &target)
+            {
+                let (resolved, pins) = super::memory::collecting(|| {
+                    overlay.resolved(|va, len, root_view| {
+                        if root_view { super::memory::resolve_root_view(va) } else { super::memory::resolve(va, len) }
+                    })
+                });
+                o.pins.extend_from(pins);
+                if any_commands {
+                    batch_words.barrier();
+                }
+                if let Some((w, b)) = resolved {
+                    batch_words.resolved(w);
+                    keep_bytes.push(b);
+                } else {
+                    batch_words.resolved(overlay.sealed().to_vec());
+                    keep_bytes.push(overlay.into_bytes());
                 }
                 any_commands = true;
             }

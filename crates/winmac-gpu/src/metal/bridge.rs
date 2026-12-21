@@ -21,7 +21,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 36;
+pub(crate) const ABI: u64 = 38;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -377,6 +377,10 @@ pub(crate) const ONLY_CACHED: u64 = 1 << 32;
 /// Set in `Call::Pipeline`'s `kind`: convert DXIL to Metal IR (`.ir` cache)
 /// only, without compiling a PSO.
 pub(crate) const WARM_IR_ONLY: u64 = 1 << 33;
+/// `GraphicsArgs::kind` flag: the bridge's wire coverage fragment program in place of the title's
+/// (`WINMAC_WIRE_OVERLAY`, tools/metal/bridge/wire-overlay.h); not cached in binary archives.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const WIRE_OVERLAY: u64 = 1 << 34;
 
 #[repr(C)]
 pub(crate) struct PipelineArgs {
@@ -528,6 +532,7 @@ pub(crate) struct SamplerArgs {
     pub(crate) anisotropy: u64,
     pub(crate) lod_min: u64,
     pub(crate) lod_max: u64,
+    pub(crate) lod_bias: u64,
     pub(crate) border: u64,
     pub(crate) normalized: u64,
     pub(crate) ok: u64,

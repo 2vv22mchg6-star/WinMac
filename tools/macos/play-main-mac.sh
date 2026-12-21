@@ -212,11 +212,13 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # Title commits of 64 MiB or more are wrapped as 32 MiB steps made resident only once used, so memory the title
   # commits and never writes is not wired (wired memory 15.9 -> 14.3 GiB, far fewer memory-pressure warnings). 0 turns it off.
   d WINMAC_METAL_LAZY_RESIDENCY 1
-  # Compute dispatches overlap until the title's own barrier: WINMAC_METAL_SERIAL_COMPUTE is set once, to 0, with the
-  # barrier switches below (`d` keeps the first value it is given, so a value here would win). `direct` also puts a
-  # barrier where a direct dispatch changes the pipeline, 1 is the old order (`pipeline` showed wrong exposure, 0 a white
-  # screen without WINMAC_METAL_BARRIER_AFTER_PIPES=d511f57ab09c0a90 after the exposure histogram clear).
-  # With any of them but 1 WINMAC_METAL_CONCURRENT_RUN has nothing to do.
+  # Compute dispatches overlap until the title's own barrier (WINMAC_METAL_SERIAL_COMPUTE=0, set with the other
+  # barrier defaults below, with a targeted barrier after the exposure histogram clear). An older default here,
+  # `direct` (a barrier wherever a direct dispatch changes the pipeline), was set first and so kept the later 0 from
+  # ever taking effect outside the m4max-seriesx set. Measured on Apple family 10 only (M5 Pro 24 GB, 1920x1080
+  # Balanced, FSR 4, hardware rays, frame generation off, uncapped, two interleaved pairs): `direct` 31.7 / 31.0 fps
+  # median and 31.6 / 32.2 ms GPU, 0 34.3 / 33.4 fps and 28.9 / 29.9 ms. WINMAC_METAL_SERIAL_COMPUTE=direct is the
+  # order before, 1 the oldest (`pipeline` showed wrong exposure).
   # Indirect dispatches go through the clamp again since 20 Dec 2026: with the 20 Dec defaults below, running them from
   # the title's arguments made far trees and buildings blink for a frame (seen on Apple family 10, 24 GB M5 Pro, FSR 4,
   # hardware rays; 0 stopped it at once). Which of the new defaults it needs is not found yet, and the GPU time 0 costs
@@ -256,6 +258,20 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # winmac.sh does; unsigned it falls back to MetalFX spatial. 0 gives the title's own upscaler back; spatial and
   # bilinear are the others.
   d WINMAC_FIDELITYFX_METALFX temporal
+  # An output that is not 16:9 (WINMAC_OUTPUT=1728x1080, the 16:10 of a MacBook screen) goes through the ultrawide
+  # patches, which leave the title on its own upscaler: no MetalFX or FSR 4, and so no frame generation. The upscaler
+  # above is asked for there too. WINMAC_UPSCALER=own gives the title's own back.
+  # The Series X profile (--console series-x) picks the title's own upscaler as well, at every output size, so it is
+  # asked for there by the same rule: without it Series X had no MetalFX, FSR 4 or frame generation unless
+  # WINMAC_UPSCALER=metalfx was typed. Played on Apple family 10 (M5 Pro) at 2560x1440.
+  case " $* " in *series-x*) [ "$WINMAC_FIDELITYFX_METALFX" != 0 ] && d WINMAC_UPSCALER metalfx;; esac
+  case "${WINMAC_OUTPUT:-}" in
+    *[!0-9x]*|x*|*x|*x*x*) ;;
+    *x*)
+      if [ "$WINMAC_FIDELITYFX_METALFX" != 0 ] && [ $((${WINMAC_OUTPUT%x*} * 9)) -ne $((${WINMAC_OUTPUT#*x} * 16)) ]; then
+        d WINMAC_UPSCALER metalfx
+      fi ;;
+  esac
   # Let MetalFX compute per-frame exposure from the HDR scene so bright noon skies do not clip and daytime shade keeps
   # its contrast (safe now that ambient_keep and ambient_hold sanitize outlier radiance spikes). 0 restores fixed 1.0.
   d WINMAC_METALFX_AUTO_EXPOSURE 1
@@ -276,6 +292,15 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # texture of its size stands at its memory and nothing else holds it. Without it targets from before a reset (a
   # settings change that "resets") stay beside the new ones: render-target heaps 1.76 -> 3.1 GiB at each reset. 0 turns it off.
   d WINMAC_METAL_TARGET_EVICT 1
+  # The same for a render target the title released at any time, not only at a frame reset (nothing marks a reset, so
+  # without it no target went): cutscenes and new areas left theirs behind, 1920x1088 targets 6 -> 19 alive in 75 min
+  # of Series X; with it 65 targets (319 MiB) went in 31 min and render-target heaps stayed at 0.69 GiB. Played on
+  # Apple family 10 (M5 Pro) only. 0 turns it off.
+  d WINMAC_METAL_TARGET_EVICT_ANY 1
+  # Overhead wires drawn again at output resolution after the upscale: the title draws them with conservative
+  # rasterization, which Apple GPUs lack, so they came out thin and broken (dotted against the sky) with MetalFX and
+  # FSR 4 alike; with it they are solid, anti-aliased lines. Played on Apple family 10 (M5 Pro) only. 0 turns it off.
+  d WINMAC_WIRE_OVERLAY 1
   # Repair invalid motion with the title's camera, keeping valid vectors at depth edges.
   # The guard corrects outliers in generated frames when both rendered frames agree.
   # Only a caller-supplied switch takes precedence over settings.ini.
@@ -328,13 +353,11 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_SHADOW_26 1
   # Metal 4: command queue with inline MetalFX, exact-box blit coalescing, Metal 4 pipeline compiler (families 7 and 8
   # kept Metal 3 before; unmeasured there), forward-progress and contention hints (macOS 27).
-  # With FSR 4 the Metal 4 command queue stays off (20 Dec 2026): together they stall for about 4 s with no GPU error,
-  # about every 10 minutes on Apple family 10 (24 GB M5 Pro) and every few seconds on a 16 GB Mac (#452). Not seen with
-  # MetalFX temporal or on the Metal 3 queue. WINMAC_METAL4_CMD=1 puts the queue back.
-  case "${WINMAC_FSR4:-0}" in
-    1|412) d WINMAC_METAL4_CMD 0 ;;
-    *) d WINMAC_METAL4_CMD 1 ;;
-  esac
+  # FSR 4 runs on the Metal 4 command queue too: it is encoded in line on the queue's own command buffer. The
+  # hand-off to a Metal 3 command buffer it took before stalled for about 4 s, about every 10 minutes on Apple family
+  # 10 (24 GB M5 Pro) and every few seconds on a 16 GB Mac (#452). In line: 40,499 frames on the M5 Pro without one;
+  # not yet confirmed on a 16 GB Mac. WINMAC_METAL4_CMD=0 takes the Metal 3 queue.
+  d WINMAC_METAL4_CMD 1
   d WINMAC_MTL4_BLIT_COALESCE 2
   d WINMAC_MTL4_FX 1
   d WINMAC_METAL_MTL4_COMPILER 1

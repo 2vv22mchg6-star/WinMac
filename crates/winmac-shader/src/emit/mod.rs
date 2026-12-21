@@ -332,6 +332,8 @@ mod mesh_probe_tests;
 mod mesh_size;
 mod postfx;
 pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
+mod water;
+pub use water::{fog_fix_for, water_fixes_for, with_water_fixes};
 #[cfg(all(test, target_os = "macos"))]
 mod msc_tests;
 #[cfg(test)]
@@ -994,6 +996,12 @@ pub struct Options {
     /// of such a value is handed over across the halves or refused instead
     /// of kept. The shader cache keys on it. Mac.
     pub halves_uniform_strict: bool,
+    /// Outside halves too, a first-lane read (`v_readfirstlane_b32`) of a value that is the same in every lane
+    /// of the console wave ([`lower::halves::lane_uniform`]'s rule) is the lane's own value, with no wave
+    /// operation: the host wave's first lane holds the same, and the words made from it (descriptor indices
+    /// above all) can then be merged. Off: the host wave's first lane, as before. The shader cache keys on
+    /// it. Mac.
+    pub uniform_first: bool,
     /// A wave64 compute program of more than 32 threads, on a host of
     /// 32-lane waves, that loads a UAV (or runs an atomic on one) after a
     /// UAV store with no group barrier between, which the console wave's
@@ -1247,6 +1255,8 @@ fn prepare_for(container: &[u8], thread_counts: bool) -> Result<Prepared<'_>, Sh
     // anything reads it: every form and retry starts from this program.
     // Nothing changes unless a strip is asked.
     postfx::apply(&mut native);
+    // The water's fixes [`with_water_fixes`] asks for, likewise.
+    water::apply(&mut native);
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let (mut p, mut st) = crate::range::build(&native.patched_code(), native.wave64, native.vgprs)?;
@@ -1728,6 +1738,7 @@ fn emit_form_with(
             whole_wave: options.halves_whole_wave,
             whole_wave_no_lds: options.halves_whole_wave_no_lds,
             uniform_strict: options.halves_uniform_strict,
+            uniform_first: options.uniform_first,
             halves_order: options.halves_order,
             fast_math: options.fast_math,
             fast_first: options.halves_fast_first,

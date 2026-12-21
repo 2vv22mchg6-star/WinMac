@@ -1147,6 +1147,8 @@ impl<'a> Lower<'a> {
             level: 0,
             alike: if halves {
                 computed_alike.unwrap_or_else(|| halves::lane_uniform_with(x, lockstep))
+            } else if x.mac.uniform_first {
+                halves::lane_uniform_with(x, None)
             } else {
                 HashSet::new()
             },
@@ -7916,6 +7918,15 @@ impl<'a> Lower<'a> {
                     self.same_half(halves::FIRST_ACROSS)?;
                 }
                 let a = s(self, 0)?;
+                // Mac (`uniform_first`): the same in every lane of the console wave, so the lane's own
+                // value is the console's first lane's, with no wave operation.
+                if self.x.mac.uniform_first
+                    && !self.halves
+                    && matches!(v.src.first(), Some(&Operand::Vector { reg, .. })
+                        if inst.read(Reg::V(reg)).is_some_and(|x| self.alike.contains(&x)))
+                {
+                    return int(self, a);
+                }
                 // shortcut: without console lanes, the first lane of the host
                 // wave (whose waves are the driver's choice): the console's
                 // where the value is the same in every lane, what the compiler
@@ -10184,6 +10195,8 @@ impl<'a> Lower<'a> {
         let h = self.handle(site, src, false, props)?;
         let fu = self.s.m.undef(self.s.t.f32);
         let iu = self.s.m.undef(self.s.t.i32);
+        // The water resolve's fallback searches (`water`): whether the texel's ray was kept.
+        let mut ray_kept = None;
         let r = if sample {
             let ss = self
                 .descriptors
@@ -10522,6 +10535,9 @@ impl<'a> Lower<'a> {
             let mut args = vec![h, mip];
             args.extend(&cs);
             args.extend([iu, iu, iu]);
+            if kind == 2 && !uav && !*d16 && super::water::fallback_load(inst.machine.offset) {
+                ray_kept = self.water_ray_kept(src, &args);
+            }
             self.s.op(
                 c,
                 "textureLoad.f32",
@@ -10542,6 +10558,14 @@ impl<'a> Lower<'a> {
         let mut xs = Vec::new();
         for ch in channels {
             let x = self.s.m.extract(c, r, ch);
+            // A texel whose ray was rejected was never written: black, as the search expects.
+            let x = match ray_kept {
+                Some(kept) => {
+                    let black = self.s.m.f32(0);
+                    self.s.m.select(c, kept, x, black)
+                }
+                None => x,
+            };
             xs.push(if *d16 {
                 // shortcut: d16 results are taken as floats (rounded to
                 // nearest even); integer formats would keep 16 bits.
@@ -10735,6 +10759,64 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg + k as u8), v, guard);
         }
         Ok(())
+    }
+
+    /// CS_TemporalResolve2_Water's fallback searches (`water`, TibixDev's fix there): a rejected
+    /// ray leaves its radiance texel unwritten in aliased memory. The ray ID at the same level and texel, from the same table as the
+    /// radiance (the program reads it there itself, at its guided taps): whether the ray was
+    /// kept, `None` where the radiance is not where the program has it.
+    fn water_ray_kept(&mut self, radiance: &Source, args: &[V]) -> Option<V> {
+        let Source::Loaded { load, first } = *radiance else {
+            return None;
+        };
+        let a = *self.scalar.get(&load)?;
+        if a.dynamic.is_some() || self.x.res.waterfall.loads.contains(&load) {
+            return None;
+        }
+        let rp = *self.x.native.layout.get(a.param)?;
+        let dword = a.offset / 4 + u32::from(first);
+        if rp.root != RootType::Table || (rp.slot, dword) != super::water::RADIANCE {
+            return None;
+        }
+        let (slot, ray) = super::water::RAY_ID;
+        self.x
+            .native
+            .used
+            .iter()
+            .any(|u| {
+                u.root == RootType::Table
+                    && u.kind == ResourceType::Srv
+                    && u.user_data == rp.user_data
+                    && (u.slot, u.table_offset_dwords) == (slot, ray)
+                    && u.dwords == 8
+            })
+            .then_some(())?;
+        // A handle as `handle_made` makes one at a fixed address: once, in the entry block,
+        // read as the program reads that view (floats whose bits are the IDs).
+        let at: EntryAddress = (a.param, 4 * ray);
+        let props = (2, 0x409);
+        let key = (at, 0, false, props);
+        let h = match self.entry_handles.get(&key) {
+            Some(&h) => h,
+            None => {
+                let here = std::mem::replace(&mut self.cur, self.s.entry);
+                let index = self.entry_heap_index(at, 0, false);
+                let h = self.s.heap_handle(self.cur, index, false, false, props);
+                self.cur = here;
+                self.entry_handles.insert(key, h);
+                h
+            }
+        };
+        let c = self.cur;
+        let mut args = args.to_vec();
+        args[0] = h;
+        let r = self.s.op(c, "textureLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 66, &args);
+        let id = self.s.m.extract(c, r, 0);
+        let id = self.as_int(id);
+        let bit = self.s.m.i32(super::water::REJECT_BIT);
+        let rejected = self.s.m.bin(c, Bin::And, id, bit);
+        let zero = self.s.m.i32(0);
+        Some(self.s.m.cmp(c, pred::EQ, rejected, zero))
     }
 
     /// The first texel of a gather's footprint along an axis of `size`
