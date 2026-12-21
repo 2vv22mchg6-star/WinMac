@@ -27,6 +27,9 @@ pub(crate) mod rt;
 pub(crate) mod stream;
 #[cfg(windows)]
 pub(crate) mod texture;
+// `WINMAC_WIRE_OVERLAY`: overhead wires drawn again at output resolution after the upscale.
+#[cfg(windows)]
+pub(crate) mod wire_overlay;
 #[cfg(all(test, windows))]
 mod tests;
 
@@ -108,8 +111,17 @@ pub(crate) fn on() -> bool {
 /// The Metal device behind the bridge.
 pub(crate) struct Metal {
     bridge: Bridge,
+    native_lod_bias: bool,
     #[cfg(windows)]
     presenting: Mutex<Presenting>,
+}
+
+impl Metal {
+    /// Whether the bridge applies `MTLSamplerDescriptor.lodBias` natively and clears
+    /// `IRCompatibilityFlagSamplerLODBias` (bit 3) so `Entry.metadata` must be 0.
+    pub(crate) fn native_lod_bias(&self) -> bool {
+        self.native_lod_bias
+    }
 }
 
 static METAL: OnceLock<Option<Metal>> = OnceLock::new();
@@ -286,6 +298,7 @@ fn make() -> Result<Metal, String> {
         argument_buffer_samplers = init.max_samplers,
         host_arch = if init.host_flags & 1 != 0 { "arm64" } else { "x86_64" },
         rosetta = init.host_flags & 2 != 0,
+        native_lod_bias = init.host_flags & 4 != 0,
         call_ns,
         "Metal device ready through the bridge"
     );
@@ -302,6 +315,7 @@ fn make() -> Result<Metal, String> {
     crate::texback::announce();
     Ok(Metal {
         bridge,
+        native_lod_bias: init.host_flags & 4 != 0,
         #[cfg(windows)]
         presenting: Mutex::new(Presenting::default()),
     })
@@ -644,6 +658,48 @@ impl Metal {
         }
         tracing::debug!(convert_us = a.convert_us, build_us = a.build_us, mesh, "metal: render pipeline");
         Ok(RenderPipeline { handle: a.handle, threads: a.threads })
+    }
+
+    /// `WINMAC_WIRE_OVERLAY`: a vertex (or, with `mesh`, a mesh) program (a DXIL container carrying its
+    /// root signature) with the bridge's wire coverage fragment program (kind flag [`bridge::WIRE_OVERLAY`]):
+    /// one `R16Float` target with additive blending, no depth.
+    #[cfg(windows)]
+    pub(crate) fn wire_overlay_pipeline(&self, first: &[u8], mesh: bool, topology: u64) -> Result<Handle, String> {
+        let one = 1; // MTLBlendFactorOne
+        let mut colors = [0; 8];
+        colors[0] = format::mtl::R16_FLOAT;
+        let mut blend = [0; 8];
+        blend[0] = blend_word(true, [one, one, 0], [one, one, 0], 15);
+        let mut a = bridge::GraphicsArgs {
+            kind: (if mesh { 2 } else { 1 }) | bridge::WIRE_OVERLAY,
+            first: first.as_ptr() as u64,
+            first_len: first.len() as u64,
+            geometry: 0,
+            geometry_len: 0,
+            fragment: 0,
+            fragment_len: 0,
+            colors,
+            depth: 0,
+            stencil: 0,
+            samples: 1,
+            alpha_to_coverage: 0,
+            topology,
+            blend,
+            inputs: 0,
+            input: [VertexInput::default(); 16],
+            ok: 0,
+            handle: 0,
+            threads: [0; 3],
+            convert_us: 0,
+            build_us: 0,
+            err: [0; 256],
+        };
+        // SAFETY: the entry's struct; the container outlives the call.
+        unsafe { self.bridge.call(Call::Graphics, &mut a) };
+        if a.ok != 1 {
+            return Err(bridge::text(&a.err));
+        }
+        Ok(a.handle)
     }
 }
 

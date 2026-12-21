@@ -776,7 +776,15 @@ const FLOAT3: u64 = 30;
 /// under `WINMAC_METAL_RT_REFIT` `MTLAccelerationStructureUsageRefit` (1) for a bottom level's
 /// `ALLOW_UPDATE` (1).
 fn usage(flags: u32, top: bool) -> u64 {
-    (if flags & 8 != 0 { 2 } else { 0 }) | u64::from(!top && flags & 1 != 0 && refit_on())
+    usage_with(flags, top, if cfg!(test) { 0 } else { crate::mac_switches::metal_rt_fast_trace() })
+}
+
+/// [`usage`] under `WINMAC_METAL_RT_FAST_TRACE` = `fast`: `MTLAccelerationStructureUsagePreferFastIntersection`
+/// (16) in place of the fast build for every top level (1 and 2), and (2) for a bottom level the title asks to
+/// trace fast (D3D12's `PREFER_FAST_TRACE`, 4) and does not allow updates of (1): one built once and traced often.
+fn usage_with(flags: u32, top: bool, fast: u8) -> u64 {
+    let trace = if top { fast >= 1 } else { fast >= 2 && flags & 4 != 0 && flags & 1 == 0 };
+    (if trace { 16 } else if flags & 8 != 0 { 2 } else { 0 }) | u64::from(!top && flags & 1 != 0 && refit_on())
 }
 
 thread_local! {
@@ -2421,6 +2429,17 @@ mod tests {
         assert_eq!(usage(8, true), 2);
         assert_eq!(usage(1 | 2 | 4 | 16, true), 0);
         assert_eq!(usage(1 | 8, false), 2, "a refit is asked for only under its switch");
+    }
+
+    #[test]
+    fn fast_trace_is_asked_only_under_its_switch_and_never_for_a_bottom_level_that_updates() {
+        assert_eq!(usage_with(4, false, 0), 0);
+        assert_eq!(usage_with(8, true, 1), 16, "a top level, whatever the title asked");
+        assert_eq!(usage_with(4, false, 1), 0, "bottom levels only from 2");
+        assert_eq!(usage_with(4, false, 2), 16);
+        assert_eq!(usage_with(4 | 8, false, 2), 16);
+        assert_eq!(usage_with(4 | 1, false, 2), 0, "one the title updates keeps its build");
+        assert_eq!(usage_with(8, false, 2), 2);
     }
 
     #[test]

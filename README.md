@@ -215,6 +215,15 @@ Each entry says which Macs it applies to, by chip and Apple GPU family: M1 is fa
 
 **If an AI agent is setting WinMac up for you:** it must read this section, find your chip, and tell you which entries apply to your Mac before the first start.
 
+### Coloured speckles on water, and fringes on edges in dark scenes
+
+**Applies to:** seen on Apple family 10 (M5 Air, M5 Pro, M5 Max, with temporal upscaling) and on an M6; other families are not measured.
+
+Two different things look alike here:
+
+- **Specks, black blocks or holes on water**, next to anything standing in front of it (a shoreline, a pole, a figure), by day or night. Fixed by default since 21 Dec 2026 (`WINMAC_WATER_FIX`, #469). `WINMAC_WATER_FIX=0` brings the old picture back, for comparing.
+- **Green or magenta fringes on object edges in dark scenes** that move with the camera (#356). Set `WINMAC_METALFX_TEMPORAL_CLAMP=1` (**WinMac.app:** under **Advanced**, type the name as a custom switch; **command line:** in front of the launcher). It is off by default. Testers report it removes the fringes with MetalFX temporal; with FSR 4 it is not confirmed yet.
+
 ### Faster defaults from 20 Dec 2026: what to switch off if something breaks
 
 **Applies to:** every Apple family. Measured on family 10 (M5) and family 9 (M4 Max); families 7 and 8 (M1, M2) are not measured yet.
@@ -223,11 +232,31 @@ Each entry says which Macs it applies to, by chip and Apple GPU family: M1 is fa
 
 If you see new GPU errors, crashes at start, flickering or wrong colours, add these switches one group at a time (**WinMac.app:** under **Advanced**; **command line:** in front of the launcher) and tell us which group fixed it:
 
-- Freezes of about 4 seconds with FSR 4 (#452): fixed on `main` since 20 Dec 2026, where the Metal 4 command queue stays off while FSR 4 is the upscaler (measured on Apple family 10, M5 Pro; reported on a 16 GB Mac). On v0.1.13 set `WINMAC_METAL4_CMD=0`, or choose MetalFX temporal.
-- Far trees and buildings blinking for a frame, which came back with these defaults (v0.1.13): fixed on `main` since 20 Dec 2026, where indirect compute dispatches go through the clamp again (seen and checked on Apple family 10, M5 Pro, only). On v0.1.13 set `WINMAC_METAL_DIRECT_INDIRECT_COMPUTE=0`. The **M4 Max Series X RT** preset still sets it to 1.
+- Freezes of about 4 seconds with FSR 4 (#452): from v0.1.14 FSR 4 is encoded in line on the Metal 4 command queue, which removes the hand-off that stalled (measured on Apple family 10, M5 Pro: 40,499 frames without one; not yet confirmed on the 16 GB Mac it was reported on). If freezes come back, set `WINMAC_METAL4_CMD=0`. On v0.1.13 set `WINMAC_METAL4_CMD=0`, or choose MetalFX temporal.
+- Far trees and buildings blinking for a frame, which came back with these defaults (v0.1.13): fixed in v0.1.14, where indirect compute dispatches go through the clamp again (seen and checked on Apple family 10, M5 Pro, only). On v0.1.13 set `WINMAC_METAL_DIRECT_INDIRECT_COMPUTE=0`. The **M4 Max Series X RT** preset still sets it to 1.
+- Black or flickering surfaces after a cutscene or a new area (from 21 Dec 2026 render targets the title gave up are released, so memory no longer climbs across scenes; played on Apple family 10, M5 Pro, only): `WINMAC_METAL_TARGET_EVICT_ANY=0`.
+- Dark lines or black blocks around overhead wires, or wires drawn in front of things that should hide them (from 21 Dec 2026 power lines are drawn again at full resolution after the upscale, so they are no longer thin and broken; played on Apple family 10, M5 Pro, only): `WINMAC_WIRE_OVERLAY=0`.
 - M1 or M2 crashes or GPU faults: `WINMAC_METAL_BOUNDS=1`, then `WINMAC_METAL4_CMD=0 WINMAC_METAL_MTL4_COMPILER=0`.
 - Flicker, missing shadows or reflections: `WINMAC_METAL_BARRIER_FILTER=0 WINMAC_METAL_SCOPED_BARRIERS=0 WINMAC_METAL_SERIAL_COMPUTE=1`.
 - Wrong colours, black spots or NaN-looking pixels: `WINMAC_DXIL_FAST_MATH=0 WINMAC_FAST_LEGACY_MUL=0 WINMAC_FAST_MATH=0`.
+
+### A MacBook screen with no black bars, and Series X defaults (v0.1.14)
+
+**Applies to:** every Apple family. Played on family 10 (M5 Pro) only; not checked on families 7, 8 and 9.
+
+- **16:10 output.** In **WinMac.app** choose **Output size → 1728 × 1080** (or `WINMAC_OUTPUT=1728x1080`): the picture fills a MacBook screen, with FSR 4 or MetalFX and frame generation as at 1920 × 1080. With the Series X profile there is **2304 × 1440** as well. Loading-screen art is cut a little at the sides at these sizes. `WINMAC_UPSCALER=own` gives the title's own upscaler back (no FSR 4 or frame generation).
+- **Series X profile.** Its menus and HUD are now the right size below 3840 × 2160 by default (`WINMAC_VIRTUAL_4K_UI=0` turns that off), and it takes MetalFX or FSR 4 with frame generation by default (`WINMAC_UPSCALER=own` turns that off). Series X is still heavy: about 24 to 27 fps at 2560 × 1440 on a 24 GB M5 Pro, close to that Mac's memory limit.
+- **FSR 4 above 1920 × 1080** needs the FSR 4 Lite model's larger tier: install the FSR 4 component again (**System → FSR 4 upscaler**) if you installed it before v0.1.14. Until then MetalFX temporal upscales at those sizes. The full FSR 4 models run at 1920 × 1080 only.
+- **Missing heads or faces right after shaders were prepared again** (#456): compute pipelines now get a wait allowance of their own.
+
+### Solid power lines, and memory that stays down across scenes (v0.1.15)
+
+**Applies to:** every Apple family. Played on family 10 (M5 Pro) only; not checked on families 7, 8 and 9.
+
+- **Overhead wires.** Power lines were thin and broken (dotted against the sky) with MetalFX and FSR 4 alike: the title draws them with conservative rasterization, which Apple GPUs do not have. They are now drawn again at full output resolution right after the upscale, as solid, smooth lines. `WINMAC_WIRE_OVERLAY=0` turns it off.
+- **Render targets after cutscenes and new areas** are released once the title gives them up, so memory no longer climbs from scene to scene. `WINMAC_METAL_TARGET_EVICT_ANY=0` turns it off.
+- Fixes to Metal 4 residency, buffer overflows and releases, the texture census in the memory log, and opt-in memory switches (`WINMAC_DEPTH_TWIN_POOL`, `WINMAC_METAL_EVICT_IDLE_WRAPS`, `WINMAC_METAL_ASYNC_REAP`, see [docs/tuning.md](docs/tuning.md)).
+- The bridges' interface changed (ABI 38): updating rebuilds them, as usual.
 
 ### The game closes at the start on M1 and M2 (v0.1.10)
 

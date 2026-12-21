@@ -17,8 +17,20 @@
 enum { W = 1920, H = 1080, IW = 960, IH = 544 };
 #elif defined(BALANCED)
 enum { W = 1920, H = 1080, IW = 1120, IH = 624 };
+#elif defined(WQHD_SX)
+enum { W = 2560, H = 1440, IW = 1472, IH = 828 };
+#elif defined(TALL_SX)
+enum { W = 2304, H = 1440, IW = 1344, IH = 840 };
+#elif defined(TALL)
+enum { W = 1728, H = 1080, IW = 1008, IH = 624 };
 #elif defined(QUALITY)
 enum { W = 1920, H = 1080, IW = 1280, IH = 720 };
+#elif defined(WQHD_BAL)
+enum { W = 2560, H = 1440, IW = 1600, IH = 900 };
+#elif defined(WQHD_QUAL)
+enum { W = 2560, H = 1440, IW = 1706, IH = 960 };
+#elif defined(UHD_QUAL)
+enum { W = 3840, H = 2160, IW = 2560, IH = 1440 };
 #else
 enum { W = 2560, H = 1440, IW = 1280, IH = 720 };
 #endif
@@ -178,7 +190,7 @@ static double encode(BOOL useFx, BOOL reset, BOOL reverse)
         fx.nearPlane = 0.15;
         fx.farPlane = 10000;
         fx.fieldOfView = measuredFov;
-        fx.aspectRatio = 16.0 / 9.0;
+        fx.aspectRatio = (float)W / H;
         fx.depthReversed = reverse;
         fx.fence = gate;
         [fx encodeToCommandBuffer:c];
@@ -392,7 +404,7 @@ static void checkGuards(void)
     check(!fg_project_ready, "invalid history reused after fallback");
     check(
         !fg_project_size(0, 0, W, H) && !fg_project_size(IW, IH, 1, 1) &&
-            !fg_project_size(1920, 1080, 3840, 2160),
+            !fg_project_size(1920, 1080, 3840, 2160) && !fg_project_size(2560, 1639, 3840, 2160),
         "unsupported grid");
     check(fg_project_size(IW, IH, W, H), "supported grid");
     finish(cb);

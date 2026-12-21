@@ -387,6 +387,21 @@ pub(crate) fn uniform_strict() -> bool {
     })
 }
 
+/// Whether a first-lane read of a value that is the same in every lane of the console wave is the lane's own
+/// value outside halves too (`winmac_shader::emit::Options::uniform_first`): only with
+/// `WINMAC_UNIFORM_FIRST=1`. Fewer wave operations, and descriptor words that can be merged; it changes
+/// translations. Not measured on any Apple family yet.
+pub(crate) fn uniform_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_UNIFORM_FIRST").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_UNIFORM_FIRST=1: a first-lane read of a value the same in every lane is the lane's own value");
+        }
+        on
+    })
+}
+
 /// Whether the halves' walk also opens regions holding whole-wave code, and
 /// a first-lane read under a narrowed EXEC is handed over across the halves
 /// (`winmac_shader::emit::Options::halves_whole_wave`):
@@ -943,6 +958,24 @@ pub(crate) fn metal_rt_refit() -> bool {
     metal_rt_and(&ON, "WINMAC_METAL_RT_REFIT", "a bottom level's update where it stands is a Metal refit")
 }
 
+/// mac, `WINMAC_METAL_RT_FAST_TRACE` (0 unless set; needs [`metal_rt`]; not measured on any Apple family yet):
+/// which structures are built for faster ray traversal (`MTLAccelerationStructureUsagePreferFastIntersection`)
+/// at the cost of slower builds. `1`: every top level. `2`: also the bottom levels the title asks to trace fast
+/// (D3D12 `PREFER_FAST_TRACE`) and never updates, which are built once; they may grow.
+pub(crate) fn metal_rt_fast_trace() -> u8 {
+    static ON: OnceLock<u8> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var("WINMAC_METAL_RT_FAST_TRACE").ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(0);
+        let on = if metal_rt() { asked.min(2) } else { 0 };
+        if on != 0 {
+            tracing::info!("WINMAC_METAL_RT_FAST_TRACE={on}: ray structures built for fast traversal (1 top levels, 2 static bottom levels too)");
+        } else if asked != 0 {
+            tracing::warn!("WINMAC_METAL_RT_FAST_TRACE is ignored: it needs WINMAC_METAL_RT=1");
+        }
+        on
+    })
+}
+
 /// mac, `WINMAC_METAL_RT_COPY=1` (off unless set; needs [`metal_rt`]; Stage 3): the title's copy of
 /// a bottom level makes a Metal structure of its own at the destination, copied on the title's
 /// list. Unset, the destination names the source's structure.
@@ -1095,7 +1128,8 @@ fn shader_opt_wide(value: Option<&str>) -> bool {
 /// pass unless `WINMAC_SHADER_CLEAN_PASSES` names some (a mask of
 /// `winmac_shader::emit::clean`'s bits, decimal or `0x` hex: 1 dead code,
 /// 2 constants and identities, 4 one instruction for one value, 8 what a
-/// branch taken says, 16 one read for one place within a block). Off by
+/// branch taken says, 16 one read for one place within a block, 32 one read for one place of the host's
+/// own tables wherever an earlier one reaches). Off by
 /// default. Exact: fewer instructions, the same results. It changes every
 /// translation, so the first run with it translates every program again.
 pub(crate) fn shader_clean() -> u32 {
