@@ -446,6 +446,21 @@ fn target_evict() -> bool {
     })
 }
 
+/// mac (`WINMAC_METAL_TARGET_EVICT_ANY=1`, off unless set; needs `WINMAC_METAL_TARGET_EVICT`): a target whose
+/// resource the title released at any time, not only in a frame reset's window, may go. Nothing opens that window
+/// (`frame_reset_begins` has no caller), so without it no target is ever let go: each cutscene or new area left its
+/// render targets behind (1920x1088 colour targets 6 -> 19 alive, none freed, in a 75 min Series X session).
+fn target_evict_any() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_METAL_TARGET_EVICT_ANY");
+        if on {
+            tracing::info!("WINMAC_METAL_TARGET_EVICT_ANY=1: a render target the title released at any time may be released");
+        }
+        on
+    })
+}
+
 /// Texture resources of the title's released lately: memory, width, height
 /// and the frame, the newest last.
 static RELEASED: Mutex<VecDeque<(usize, u32, u32, u64)>> = Mutex::new(VecDeque::new());
@@ -471,14 +486,20 @@ pub(crate) fn resource_released(memory: u64, width: u64, height: u32) {
 /// reset: from the frame before the reset's first callback (the title gives
 /// its alias pool back ahead of the callbacks) to [`RESET_FRAMES`] after it.
 fn mark_reset_orphans() {
+    let any = target_evict_any();
     let until = RESET_UNTIL.load(Ordering::Relaxed);
-    if until == 0 {
+    if until == 0 && !any {
         return;
     }
-    let begin = until - RESET_FRAMES;
+    let begin = until.saturating_sub(RESET_FRAMES);
     let gone: std::collections::HashSet<(usize, u32, u32)> = {
         let mut released = RELEASED.lock().unwrap_or_else(|e| e.into_inner());
         let mut gone = std::collections::HashSet::new();
+        if any {
+            // Every release counts, not only a reset's: the eviction pass still keeps a target looked up in the
+            // last 300 frames, one with a texture of its size at its memory, and one anything else holds.
+            gone.extend(released.drain(..).map(|(memory, width, height, _)| (memory, width, height)));
+        }
         released.retain(|&(memory, width, height, frame)| {
             let in_reset = frame + 1 >= begin && frame <= until;
             if in_reset {
