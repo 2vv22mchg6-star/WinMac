@@ -237,6 +237,7 @@ If you see new GPU errors, crashes at start, flickering or wrong colours, add th
 - Black or flickering surfaces after a cutscene or a new area (from 21 Dec 2026 render targets the title gave up are released, so memory no longer climbs across scenes; played on Apple family 10, M5 Pro, only): `WINMAC_METAL_TARGET_EVICT_ANY=0`.
 - Dark lines or black blocks around overhead wires, or wires drawn in front of things that should hide them (from 21 Dec 2026 power lines are drawn again at full resolution after the upscale, so they are no longer thin and broken; played on Apple family 10, M5 Pro, only): `WINMAC_WIRE_OVERLAY=0`.
 - Darker or flatter bounce light with `RAYS=1` (from 22 Dec 2026 one radiance-cache program's rays miss, about 0.9 fps faster on Series X; played on Apple family 10, M5 Pro, only): `WINMAC_RAY_EMPTY_PROGRAMS=` (empty).
+- HDR10 (opt-in from 22 Dec 2026: **WinMac.app → Graphics → HDR (HDR10)**, or `WINMAC_HDR=1`; played on Apple family 10, M5 Pro, only): on a screen with HDR headroom the game renders HDR10. If the picture stops at the start screen (seen once in two launches), or looks too dark or bright, turn it off, or try `WINMAC_HDR_PAPER_WHITE=150` or `300`.
 - M1 or M2 crashes or GPU faults: `WINMAC_METAL_BOUNDS=1`, then `WINMAC_METAL4_CMD=0 WINMAC_METAL_MTL4_COMPILER=0`.
 - Flicker, missing shadows or reflections: `WINMAC_METAL_BARRIER_FILTER=0 WINMAC_METAL_SCOPED_BARRIERS=0 WINMAC_METAL_SERIAL_COMPUTE=1`.
 - Wrong colours, black spots or NaN-looking pixels: `WINMAC_DXIL_FAST_MATH=0 WINMAC_FAST_LEGACY_MUL=0 WINMAC_FAST_MATH=0`.
