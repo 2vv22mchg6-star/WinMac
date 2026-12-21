@@ -2602,8 +2602,11 @@ static NTSTATUS present(void *p)
                                     fg.prevColorTexture = fg_prev_color;
                                     fg.depthTexture = fg_depth_r32f;
                                     fg.motionTexture = fg_motion_snap;
-                                    fg.uiTexture = split ? src : nil;
-                                    fg.uiTextureComposited = split;
+                                    // The cache keys on UI format. Unsplit entries never bind UI.
+                                    if (split) {
+                                        fg.uiTexture = src;
+                                        fg.uiTextureComposited = YES;
+                                    }
                                     fg.outputTexture = out_c;
                                     fg.motionVectorScaleX = mv_sx;
                                     fg.motionVectorScaleY = mv_sy;
@@ -2624,7 +2627,7 @@ static NTSTATUS present(void *p)
                                     fg.prevColorTexture = nil;
                                     fg.depthTexture = nil;
                                     fg.motionTexture = nil;
-                                    fg.uiTexture = nil;
+                                    if (split) fg.uiTexture = nil;
                                     fg.outputTexture = nil;
                                 } else if (!fg_was_projected) {
                                     static dispatch_once_t notice;
