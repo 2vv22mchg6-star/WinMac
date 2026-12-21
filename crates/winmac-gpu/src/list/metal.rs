@@ -235,6 +235,11 @@ pub(crate) struct Segment {
     /// was recorded (0: no commands yet). When unchanged at submission and
     /// `!pins.had_miss`, no title address in `stream` could have moved.
     pub(crate) move_epoch: u64,
+    /// `WINMAC_WIRE_OVERLAY`: the wire draws it recorded, drawn again after the next upscale in submission
+    /// order (`metal::queue`).
+    pub(crate) wire_captures: Vec<Arc<crate::metal::wire_overlay::Capture>>,
+    /// `WINMAC_WIRE_OVERLAY`: it ends with an upscale; the wires kept so far are drawn over its output.
+    pub(crate) wire_replay: Option<crate::metal::wire_overlay::Target>,
 }
 
 impl Segment {
@@ -1585,6 +1590,29 @@ impl Recording {
         self.bind_draw_rects(None)
     }
 
+    /// `WINMAC_WIRE_OVERLAY`: keeps a wire draw of `p` (its non-fragment arguments as just bound, and the draw
+    /// `emit` records) on this segment, to be drawn again after the upscale. The draw itself stays in the
+    /// G-buffer. Call right after `bind_draw`.
+    fn capture_wire(&mut self, p: &'static crate::pipeline::metal::MetalPipeline, emit: &dyn Fn(&mut crate::metal::Stream)) {
+        if !p.raster.scene_wire || !crate::metal::wire_overlay::on() || !p.has_wire_overlay() {
+            return;
+        }
+        let heaps = self.heap_handles();
+        let mut s = crate::metal::Stream::default();
+        for (stage, args, fixes) in &self.stage_args[..p.stages.len()] {
+            if *stage != RenderStage::Fragment {
+                s.args(*stage, heaps, args);
+                s.fix_bytes(fixes);
+            }
+        }
+        emit(&mut s);
+        self.current.wire_captures.push(Arc::new(crate::metal::wire_overlay::Capture {
+            pipeline: p,
+            viewports: self.viewports.clone(),
+            stream: s,
+        }));
+    }
+
     /// Records the draw's state and arguments; when `expand` is `Some((rects, first))`,
     /// expands per-vertex input-layout rectangle buffers (`p.rect_inputs`) into shared
     /// Metal staging buffers for a triangle-list draw of `rects * 6` vertices from 0.
@@ -2284,10 +2312,14 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
         let Some(kind) = primitive(r.topology).or(geometry.map(|_| 3)) else {
             return;
         };
-        if r.bind_draw().is_some() {
+        if let Some(p) = r.bind_draw() {
             match geometry {
                 Some(sizes) => r.current.stream.draw_geometry(sizes, None, vertices, instances, first, 0, first_instance),
-                None => r.current.stream.draw(kind, first, vertices, instances, first_instance),
+                None => {
+                    let emit = |s: &mut crate::metal::Stream| s.draw(kind, first, vertices, instances, first_instance);
+                    emit(&mut r.current.stream);
+                    r.capture_wire(p, &emit);
+                }
             }
         }
     });
@@ -2308,7 +2340,7 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
         // R16_UINT (57) or R32_UINT (42).
         let wide = format == 42;
         let Some(place) = r.translate_cached(address, u64::from(size)) else { return };
-        if r.bind_draw().is_some() {
+        if let Some(p) = r.bind_draw() {
             match geometry {
                 // The converter's emulation reads the indices from their
                 // start, at the first index.
@@ -2320,8 +2352,12 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
                 None => {
                     let skip = u64::from(first) * if wide { 4 } else { 2 };
                     let offset = place.offset + skip;
-                    r.current.stream.draw_indexed(kind, indices, wide, (place.handle, offset), instances, base, first_instance);
-                    r.current.stream.fix_place(3, 4, address + skip, u64::from(size).saturating_sub(skip).max(1));
+                    let emit = |s: &mut crate::metal::Stream| {
+                        s.draw_indexed(kind, indices, wide, (place.handle, offset), instances, base, first_instance);
+                        s.fix_place(3, 4, address + skip, u64::from(size).saturating_sub(skip).max(1));
+                    };
+                    emit(&mut r.current.stream);
+                    r.capture_wire(p, &emit);
                 }
             }
         }
@@ -2333,7 +2369,9 @@ extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
     super::count_masked(this);
     with(this, |r| {
         if let Some(p) = r.bind_draw().filter(|p| p.mesh) {
-            r.current.stream.draw_mesh([x, y, z], p.threads);
+            let emit = |s: &mut crate::metal::Stream| s.draw_mesh([x, y, z], p.threads);
+            emit(&mut r.current.stream);
+            r.capture_wire(p, &emit);
         }
     });
 }
@@ -2548,6 +2586,22 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
             desc.flags,
         );
         r.current.stream.barrier();
+        // `WINMAC_WIRE_OVERLAY`: the wires kept so far are drawn over the output right after this upscale,
+        // in submission order (`metal::queue`), so before any pass recorded after it in this list.
+        let wire_replay = crate::metal::wire_overlay::on()
+            && depth.as_ref().is_some_and(|d| d.usage & 1 != 0 && d.resource_id != 0)
+            && target.usage & 3 == 3;
+        if wire_replay && let Some(ref d) = depth {
+            r.current.wire_replay = Some(crate::metal::wire_overlay::Target {
+                dst: target.handle,
+                depth_resource_id: d.resource_id,
+                input: desc.input_size,
+                output: desc.output_size,
+                jitter: desc.jitter,
+                reversed: desc.flags & 0x8 != 0,
+                near: desc.near_plane,
+            });
+        }
         target.gpu_wrote();
         r.current.keep.push(color);
         if let Some(d) = depth { r.current.keep.push(d); }
@@ -2556,6 +2610,9 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
         if let Some(rx) = reactive { r.current.keep.push(rx); }
         r.current.keep.push(target);
         r.note_texback(desc.output);
+        if wire_replay {
+            r.close_with(Vec::new());
+        }
     });
     crate::frame_budget::temporal(desc.input_size, desc.output_size);
     true
@@ -3851,15 +3908,21 @@ impl Recording {
             (3, _, _, _) if p.mesh => Indirect::Mesh { threads: p.threads },
             _ => return why(7, "topology or non-mesh mismatch"),
         };
-        self.current.stream.indirect(what, at, stride, max, counted, widest);
-        fix_indirect(&mut self.current.stream);
-        // An indexed one's index buffer: operands 10 and 11 (plain) or operand 12 (geometry GPU address).
-        if let Some((_, _, _, _, va, len)) = index {
-            if geometry.is_some() {
-                self.current.stream.fix_gpu(12, va, len);
-            } else {
-                self.current.stream.fix_place(10, 11, va, len);
+        let emit = |s: &mut crate::metal::Stream| {
+            s.indirect(what, at, stride, max, counted, widest);
+            fix_indirect(s);
+            // An indexed one's index buffer: operands 10 and 11 (plain) or operand 12 (geometry GPU address).
+            if let Some((_, _, _, _, va, len)) = index {
+                if geometry.is_some() {
+                    s.fix_gpu(12, va, len);
+                } else {
+                    s.fix_place(10, 11, va, len);
+                }
             }
+        };
+        emit(&mut self.current.stream);
+        if geometry.is_none() {
+            self.capture_wire(p, &emit);
         }
         true
     }

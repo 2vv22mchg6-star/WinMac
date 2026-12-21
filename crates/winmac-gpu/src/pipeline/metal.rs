@@ -46,6 +46,10 @@ pub(crate) struct Raster {
     pub(crate) fill: u64,
     pub(crate) bias: [f32; 3],
     pub(crate) clip: u64,
+    /// Opaque scene geometry the title draws with conservative rasterization (three or more colour targets
+    /// and depth, no blending, stencil off or only keep, zero or replace): overhead wires and rails, which
+    /// `WINMAC_WIRE_OVERLAY` draws again after the upscale ([`scene_wire`]).
+    pub(crate) scene_wire: bool,
 }
 
 /// A title pipeline on Metal.
@@ -82,6 +86,38 @@ pub(crate) struct MetalPipeline {
     /// Emit a compute memory barrier immediately after dispatching this pipeline
     /// (`WINMAC_METAL_BARRIER_AFTER_PIPES=<hash,...>`, default off).
     pub(crate) barrier_after: bool,
+    /// `WINMAC_WIRE_OVERLAY`: a wire pipeline's first program, for its overlay variant
+    /// ([`MetalPipeline::wire_overlay`]); taken when that is made.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    overlay_src: std::sync::Mutex<Option<Box<OverlaySrc>>>,
+    overlay: std::sync::OnceLock<Option<Handle>>,
+}
+
+/// A wire pipeline's first program (a container with its root signature), made again with the bridge's
+/// coverage fragment program (`crate::metal::wire_overlay`).
+#[cfg_attr(not(windows), allow(dead_code))]
+struct OverlaySrc {
+    first: Vec<u8>,
+    mesh: bool,
+    topology: u64,
+}
+
+/// Stencil operations a second draw of the same geometry repeats harmlessly: keep, zero, replace.
+fn replay_safe_stencil(f: &D3D12_DEPTH_STENCILOP_DESC) -> bool {
+    [f.StencilFailOp, f.StencilDepthFailOp, f.StencilPassOp].iter().all(|op| matches!(op.0, 1..=3))
+}
+
+/// Whether a pipeline draws opaque scene geometry with conservative rasterization: at least three colour
+/// targets and a depth target, no blending, and stencil off or only replay-safe ([`replay_safe_stencil`]).
+fn scene_wire(g: &GraphicsState, blend: &D3D12_BLEND_DESC, stencil_on: bool) -> bool {
+    let independent = blend.IndependentBlendEnable.as_bool();
+    let d = &g.depth;
+    g.rasterizer.ConservativeRaster.0 != 0
+        && g.targets.NumRenderTargets >= 3
+        && g.depth_format.0 != 0
+        && (!stencil_on || [&d.FrontFace, &d.BackFace].iter().all(|f| replay_safe_stencil(f)))
+        && (0..(g.targets.NumRenderTargets as usize).min(8))
+            .all(|i| !blend.RenderTarget[if independent { i } else { 0 }].BlendEnable.as_bool())
 }
 
 /// The parts of a render pipeline that is made again for other target formats.
@@ -158,7 +194,8 @@ impl Drop for MetalPipeline {
     // Lists recorded or running may still use it (command buffers keep no
     // references): released frames on (`metal::memory::bury`).
     fn drop(&mut self) {
-        let made: Vec<Handle> = self.variants.get_mut().map(|v| v.values().copied().collect()).unwrap_or_default();
+        let mut made: Vec<Handle> = self.variants.get_mut().map(|v| v.values().copied().collect()).unwrap_or_default();
+        made.extend(self.overlay.get().copied().flatten());
         for h in [self.handle, self.depth].into_iter().chain(made) {
             if h != 0 {
                 #[cfg(windows)]
@@ -296,6 +333,7 @@ fn graphics(g: &GraphicsState) -> Result<(RenderTargets, DepthArgs, bool, Raster
         fill: u64::from(r.FillMode == D3D12_FILL_MODE_WIREFRAME),
         bias: [r.DepthBias as f32, r.SlopeScaledDepthBias, r.DepthBiasClamp],
         clip: u64::from(!r.DepthClipEnable.as_bool()),
+        scene_wire: scene_wire(g, &blend, stencil_on),
     };
     Ok((t, depth, depth_on || stencil_on, raster))
 }
@@ -350,7 +388,65 @@ fn static_glass(mesh: &str, pixel: &str, color: u64, blend: u64) -> bool {
     mesh == STATIC_GLASS_MESH && pixel == STATIC_GLASS_PIXEL && color == 115 && blend == 0x788843c3
 }
 
+/// `WINMAC_WIRE_OVERLAY` (Windows side: the module that draws the overlay).
+fn wire_overlay_on() -> bool {
+    #[cfg(windows)]
+    {
+        crate::metal::wire_overlay::on()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 impl MetalPipeline {
+    /// `WINMAC_WIRE_OVERLAY`: this wire pipeline's first program with the bridge's coverage fragment program,
+    /// drawing into one `R16Float` target with additive blending; made at its first replay.
+    #[cfg(windows)]
+    pub(crate) fn wire_overlay(&self) -> Option<Handle> {
+        if let Some(h) = self.overlay.get() {
+            return *h;
+        }
+        let mut src = self.overlay_src.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(h) = self.overlay.get() {
+            return *h;
+        }
+        let Some(src) = src.take() else {
+            let _ = self.overlay.set(None);
+            return None;
+        };
+        let started = std::time::Instant::now();
+        let h = match crate::metal::metal().map(|m| m.wire_overlay_pipeline(&src.first, src.mesh, src.topology)) {
+            Some(Ok(h)) => {
+                tracing::info!(
+                    first = %self.stages.first().map_or("", |(s, _)| s.hash.as_str()),
+                    mesh = src.mesh,
+                    build_ms = started.elapsed().as_millis() as u64,
+                    "WINMAC_WIRE_OVERLAY: overlay pipeline made"
+                );
+                Some(h)
+            }
+            Some(Err(e)) => {
+                tracing::warn!(error = %e, mesh = src.mesh, "WINMAC_WIRE_OVERLAY: overlay pipeline refused");
+                None
+            }
+            None => None,
+        };
+        let _ = self.overlay.set(h);
+        h
+    }
+
+    /// Whether this pipeline's draws are kept for `WINMAC_WIRE_OVERLAY` (it has, or may still get, an overlay
+    /// variant).
+    #[cfg(windows)]
+    pub(crate) fn has_wire_overlay(&self) -> bool {
+        match self.overlay.get() {
+            Some(h) => h.is_some(),
+            None => self.overlay_src.lock().unwrap_or_else(|e| e.into_inner()).is_some(),
+        }
+    }
+
     /// The Metal pipeline to draw with into colour attachments of Metal formats `attached` (0: none): the title's
     /// own, or, where an attachment's format is not the one the title's pipeline names for it, one made with the
     /// attachment's. A pipeline made for R10G10B10A2 that draws into an R11G11B10 target stores its output in
@@ -545,6 +641,8 @@ impl MetalPipeline {
                     variant_src: None,
                     variants: Default::default(),
                     barrier_after,
+                    overlay_src: Default::default(),
+                    overlay: Default::default(),
                 }))
                 }
                 Err(_) if crate::metal::not_cached() => None,
@@ -648,6 +746,14 @@ impl MetalPipeline {
             0
         };
         let static_samplers = stages.iter().map(|&(_, v)| stage_samplers(v)).collect();
+        // `WINMAC_WIRE_OVERLAY`: wires with no input layout and no geometry program, that write no UAV or
+        // title memory (atomics, counters are not scene geometry), keep their first program for the overlay.
+        let writes = stages.iter().any(|(s, _)| {
+            s.translated().is_none_or(|t| t.host.memory_writes || t.host.heap_writes || !t.host.root_uavs.is_empty())
+        });
+        let raster = Raster { scene_wire: raster.scene_wire && !writes, ..raster };
+        let overlay_src = (raster.scene_wire && wire_overlay_on() && geometry.is_none() && inputs.is_empty() && !prebuild)
+            .then(|| Box::new(OverlaySrc { first: containers[0].clone(), mesh: is_mesh, topology: targets.topology }));
         Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
             compute: false,
             mesh: is_mesh,
@@ -671,6 +777,8 @@ impl MetalPipeline {
             }),
             variants: Default::default(),
             barrier_after: false,
+            overlay_src: std::sync::Mutex::new(overlay_src),
+            overlay: Default::default(),
         }))
     }
 }

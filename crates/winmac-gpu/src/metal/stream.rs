@@ -90,6 +90,8 @@ pub(crate) enum Kind {
     Resolve = 43,
     /// `ClearRenderTargetView` of a rectangle, drawn ([`Stream::clear_rect`]).
     ClearRect = 44,
+    /// `WINMAC_WIRE_OVERLAY`: darkens an upscaled output by a wire coverage target ([`Stream::wire_resolve`]).
+    WireResolve = 45,
 }
 
 /// The pass of [`Stream::rt_decode`].
@@ -124,6 +126,7 @@ pub(crate) const RT_REFIT: u64 = 0x100;
 pub(crate) const RT_GEOMETRY: usize = 13;
 
 /// What an indirect execution runs per record ([`Stream::indirect`]).
+#[derive(Clone, Copy)]
 pub(crate) enum Indirect<'a> {
     Draw { primitive: u64 },
     Indexed { primitive: u64, wide: bool, index: (Handle, u64) },
@@ -782,6 +785,55 @@ impl Stream {
                 pair(values[2], values[3]),
             ],
         );
+    }
+
+    /// `WINMAC_WIRE_OVERLAY`: darkens `dst` (an upscaler's output, float or RGB9E5 packed in R32Uint)
+    /// toward `color` (linear) by the `R16Float` coverage in `coverage` times `gain`, over `size`.
+    /// Outside a render pass.
+    pub(crate) fn wire_resolve(&mut self, coverage: Handle, dst: Handle, size: [u32; 2], gain: f32, color: [f32; 3]) {
+        self.push(
+            Kind::WireResolve,
+            &[
+                coverage,
+                dst,
+                u64::from(size[0]) | u64::from(size[1]) << 32,
+                pair(gain, 0.0),
+                pair(color[0], color[1]),
+                pair(color[2], 0.0),
+            ],
+        );
+    }
+
+    /// `other`'s commands after this stream's, with its argument bytes and title-address fixups.
+    pub(crate) fn append(&mut self, other: &Stream) {
+        if other.commands == 0 {
+            return;
+        }
+        let (w, u) = (self.words.len(), self.bytes.len());
+        self.words.extend_from_slice(&other.words);
+        self.bytes.extend_from_slice(&other.bytes);
+        self.patches.extend(other.patches.iter().map(|&(word, at)| (word + w, at + u)));
+        self.fixups.extend(other.fixups.iter().map(|f| Fixup {
+            fix: match f.fix {
+                Fix::Place { handle, offset } => Fix::Place { handle: handle + w, offset: offset + w },
+                Fix::Gpu { word } => Fix::Gpu { word: word + w },
+                Fix::Bytes { unit, byte } => Fix::Bytes { unit: unit + u, byte },
+                Fix::PairIndex { unit, byte, first, uav } => Fix::PairIndex { unit: unit + u, byte, first, uav },
+                Fix::WrapOffset { unit, byte } => Fix::WrapOffset { unit: unit + u, byte },
+            },
+            ..*f
+        }));
+        self.commands += other.commands;
+        self.last_op = other.last_op + w;
+        self.last_kept = other.last_kept + u;
+        self.last_barrier = other.last_barrier;
+        self.held = None;
+        self.run_known = false;
+    }
+
+    /// The argument bytes, to keep alive while the sealed words that point into them are in use.
+    pub(crate) fn into_bytes(self) -> Vec<u128> {
+        self.bytes
     }
 
     /// One stage's root arguments (at buffer 2) and heaps (at 0 and 1).
