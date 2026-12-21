@@ -407,7 +407,9 @@ impl Lower<'_> {
         let c = self.cur;
         let mut ok = self.s.m.cmp(c, pred::OLE, t_min, ray[0]);
         for &x in &ray[1..7] {
-            let ordered = self.s.m.cmp(c, pred::ORD, x, x);
+            let nan = self.is_nan(x);
+            let yes = self.s.m.bool(true);
+            let ordered = self.s.m.bin(c, Bin::Xor, nan, yes);
             ok = self.s.m.bin(c, Bin::And, ok, ordered);
         }
         ok

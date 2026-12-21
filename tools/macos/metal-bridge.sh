@@ -3252,6 +3252,13 @@ static uint64_t ir_compat_flags(void)
     static int bounds = -1;
     if (bounds < 0) { const char *e = getenv("WINMAC_METAL_BOUNDS"); bounds = e ? strcmp(e, "0") != 0 : family < 1010; }
     if (!bounds) flags &= ~(uint64_t)1;
+    // mac: WINMAC_NAN_BITS=1 leaves 0x200 (DisableNanInfOptimization) out, so the converter optimises as if no
+    // value were a NaN or an infinity. The translation then makes its NaN tests on the bits
+    // (winmac_shader::emit::Options::nan_bits), which that optimisation cannot fold. M5 Pro, hardware rays, full
+    // crowds: GPU the same by day, 0.5-0.7 ms less a frame by night.
+    static int nan_bits = -1;
+    if (nan_bits < 0) { const char *e = getenv("WINMAC_NAN_BITS"); nan_bits = e && strcmp(e, "1") == 0; }
+    if (nan_bits) flags &= ~(uint64_t)0x200;
     return flags;
 }
 

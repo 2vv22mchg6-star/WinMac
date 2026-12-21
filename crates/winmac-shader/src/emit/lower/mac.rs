@@ -254,6 +254,8 @@ pub(crate) struct Mac {
     /// Outside halves, a first-lane read of a value the same in every lane is the lane's own
     /// (`emit::Options::uniform_first`).
     pub uniform_first: bool,
+    /// NaN tests on the bits (`emit::Options::nan_bits`, [`Lower::is_nan`]).
+    pub nan_bits: bool,
     /// A wave64 compute program of more than 32 threads that loads a UAV
     /// after a UAV store with no barrier between gets group barriers where
     /// every lane of the group runs together ([`super::uav_order`],

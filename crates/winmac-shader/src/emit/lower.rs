@@ -2847,6 +2847,35 @@ impl<'a> Lower<'a> {
         self.s.m.cast(self.cur, Cast::Bitcast, f, self.s.t.i32)
     }
 
+    /// Whether 32-bit float `x` is a NaN: with [`Mac::nan_bits`] on its bits
+    /// (magnitude above the infinity's), which a compiler assuming no NaNs
+    /// cannot fold; otherwise, and for a value of another type, `x`
+    /// unordered with itself.
+    pub(super) fn is_nan(&mut self, x: V) -> V {
+        let c = self.cur;
+        if !self.x.mac.nan_bits || self.s.m.type_of(x) != self.s.t.f32 {
+            return self.s.m.cmp(c, pred::UNO, x, x);
+        }
+        let bits = self.as_int(x);
+        let abs = self.s.m.i32(0x7fff_ffff);
+        let mag = self.s.m.bin(c, Bin::And, bits, abs);
+        let inf = self.s.m.i32(0x7f80_0000);
+        self.s.m.cmp(c, pred::IUGT, mag, inf)
+    }
+
+    /// Whether `a` or `b` is a NaN (`fcmp uno`), through [`Lower::is_nan`].
+    pub(super) fn unordered(&mut self, a: V, b: V) -> V {
+        if !self.x.mac.nan_bits {
+            return self.s.m.cmp(self.cur, pred::UNO, a, b);
+        }
+        let na = self.is_nan(a);
+        if a == b {
+            return na;
+        }
+        let nb = self.is_nan(b);
+        self.s.m.bin(self.cur, Bin::Or, na, nb)
+    }
+
     /// The SDWA operand selection of source `k`: a byte or word of the
     /// dword, zero- or sign-extended (none: the whole dword).
     fn sdwa_src(inst: &Inst, k: usize) -> Option<(u8, bool)> {
@@ -3359,8 +3388,8 @@ impl<'a> Lower<'a> {
         let t = self.max_min_flushed(false, hi, third);
         let median = self.max_min_flushed(true, lo, t);
         let least = self.max_min_flushed(false, lo, third);
-        let ab = self.s.m.cmp(c, pred::UNO, a, b);
-        let nan3 = self.s.m.cmp(c, pred::UNO, third, third);
+        let ab = self.unordered(a, b);
+        let nan3 = self.is_nan(third);
         let nan = self.s.m.bin(c, Bin::Or, ab, nan3);
         let r = self.s.m.select(c, nan, least, median);
         self.note_flushed(r);
@@ -7469,7 +7498,7 @@ impl<'a> Lower<'a> {
                     let neg = self.s.m.cmp(c, pred::SLT, xi, zero);
                     let (lo, hi) = (self.s.m.i32(0x8000_0000), self.s.m.i32(0x7FFF_FFFF));
                     let sat = self.s.m.select(c, neg, lo, hi);
-                    let nan = self.s.m.cmp(c, pred::UNO, x, x);
+                    let nan = self.is_nan(x);
                     r = self.s.m.select(c, nan, sat, r);
                 }
                 int(self, r)
@@ -8366,7 +8395,7 @@ impl<'a> Lower<'a> {
                 let t = self.binary(35, a, lo);
                 let t = self.binary(36, t, hi);
                 let r = self.s.m.cast(c, Cast::FpToSi, t, i32t);
-                let nan = self.s.m.cmp(c, pred::UNO, a, a);
+                let nan = self.is_nan(a);
                 let z = self.s.m.i32(0);
                 self.s.m.select(c, nan, z, r)
             }
@@ -9216,7 +9245,40 @@ impl<'a> Lower<'a> {
                         "tru" => pred::TRUE,
                         _ => return Err(inst.name()),
                     };
-                    self.s.m.cmp(c, p, a, b)
+                    // With `Mac::nan_bits` the NaN part of an ordered or
+                    // unordered test is on the bits (`Lower::is_nan`): an
+                    // unordered compare is "either is a NaN, or the ordered
+                    // one" (6, ONE, made as OLT | OGT as for `lg`).
+                    let ordered = match p {
+                        pred::ULT => Some(pred::OLT),
+                        pred::UEQ => Some(pred::OEQ),
+                        pred::ULE => Some(pred::OLE),
+                        pred::UGT => Some(pred::OGT),
+                        pred::UNE => Some(6),
+                        pred::UGE => Some(pred::OGE),
+                        _ => None,
+                    };
+                    if !self.x.mac.nan_bits {
+                        self.s.m.cmp(c, p, a, b)
+                    } else if p == pred::UNO {
+                        self.unordered(a, b)
+                    } else if p == pred::ORD {
+                        let u = self.unordered(a, b);
+                        let yes = self.s.m.bool(true);
+                        self.s.m.bin(c, Bin::Xor, u, yes)
+                    } else if let Some(o) = ordered {
+                        let u = self.unordered(a, b);
+                        let r = if o == 6 {
+                            let lt = self.s.m.cmp(c, pred::OLT, a, b);
+                            let gt = self.s.m.cmp(c, pred::OGT, a, b);
+                            self.s.m.bin(c, Bin::Or, lt, gt)
+                        } else {
+                            self.s.m.cmp(c, o, a, b)
+                        };
+                        self.s.m.bin(c, Bin::Or, u, r)
+                    } else {
+                        self.s.m.cmp(c, p, a, b)
+                    }
                 }
             }
             "u64" | "i64" => {
