@@ -125,6 +125,7 @@ enum SubmitJob {
         frame: u64,
         size: Option<(u32, u32)>,
         texture: Option<Arc<super::texture::MetalTexture>>,
+        pq: bool,
         overlay: Option<Arc<super::texture::MetalTexture>>,
     },
     Sync(Arc<(Mutex<bool>, Condvar)>),
@@ -264,11 +265,13 @@ fn note_present_on_submit(frame: u64) {
 /// stalls the title's render thread waiting for command-buffer encoding or
 /// drawable acquisition; runs synchronously only when attaching or refitting
 /// the window layer (`macdrv->on_main_thread`). `WINMAC_METAL_PRESENT_DEPTH`
-/// presents may be in flight at once (1 unless set).
+/// presents may be in flight at once (1 unless set). `pq`: `texture` is the
+/// title's HDR10 plane (`WINMAC_HDR`).
 pub(crate) fn present(
     frame: u64,
     size: Option<(u32, u32)>,
     texture: Option<Arc<super::texture::MetalTexture>>,
+    pq: bool,
     overlay: Option<Arc<super::texture::MetalTexture>>,
 ) {
     // mac: the auto-exposure's step (`WINMAC_EXPOSURE_REALTIME`).
@@ -287,11 +290,11 @@ pub(crate) fn present(
     if !m.has_layer() || frame.is_multiple_of(super::REFIT) {
         flush_submits();
         note_present_on_submit(frame);
-        capture_photo_if_pending(m, texture.as_deref());
+        capture_photo_if_pending(m, texture.as_deref(), pq);
         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
         let t0 = std::time::Instant::now();
-        m.present(frame, size, tex_h, ov_h);
+        m.present(frame, size, tex_h, pq, ov_h);
         crate::advisor::record_frame(frame, t0.elapsed().as_secs_f64() * 1000.0);
         return;
     }
@@ -307,11 +310,12 @@ pub(crate) fn present(
         }
         *pending += 1;
     }
-    enqueue_submit(SubmitJob::Present { frame, size, texture, overlay });
+    enqueue_submit(SubmitJob::Present { frame, size, texture, pq, overlay });
 }
 
-/// One-shot full-resolution texture readback for photo mode PNG export.
-fn capture_photo_if_pending(m: &super::Metal, texture: Option<&super::texture::MetalTexture>) {
+/// One-shot full-resolution texture readback for photo mode PNG export. `pq`:
+/// the texture is the title's HDR10 plane, mapped back to SDR at the paper white.
+fn capture_photo_if_pending(m: &super::Metal, texture: Option<&super::texture::MetalTexture>, pq: bool) {
     let Some(sender) = crate::photo::claim_pending() else {
         return;
     };
@@ -359,7 +363,7 @@ fn capture_photo_if_pending(m: &super::Metal, texture: Option<&super::texture::M
                 height: h,
                 pitch: bytes_per_row,
                 format,
-                hdr_paper_white: None,
+                hdr_paper_white: if pq { crate::hdr::paper_white() } else { None },
                 data,
             });
         }
@@ -1132,13 +1136,13 @@ fn workers() {
                             finish_pending(&[pending_id]);
                         }
                     }
-                    SubmitJob::Present { frame, size, texture, overlay } => {
+                    SubmitJob::Present { frame, size, texture, pq, overlay } => {
                         note_present_on_submit(frame);
-                        capture_photo_if_pending(m, texture.as_deref());
+                        capture_photo_if_pending(m, texture.as_deref(), pq);
                         let tex_h = texture.as_ref().map_or(0, |t| t.handle);
                         let ov_h = overlay.as_ref().map_or(0, |t| t.handle);
                         let t0 = std::time::Instant::now();
-                        m.present(frame, size, tex_h, ov_h);
+                        m.present(frame, size, tex_h, pq, ov_h);
                         crate::advisor::record_frame(frame, t0.elapsed().as_secs_f64() * 1000.0);
                         drop(texture);
                         drop(overlay);

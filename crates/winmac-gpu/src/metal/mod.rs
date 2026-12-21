@@ -50,7 +50,7 @@ use bridge::{
 };
 #[cfg(windows)]
 use bridge::{
-    LayerArgs, NewBufferArgs, PanelArgs, PresentArgs, ResidentArgs, SubmitArgs, WaitArgs, WrapArgs,
+    DisplayArgs, LayerArgs, NewBufferArgs, PanelArgs, PresentArgs, ResidentArgs, SubmitArgs, WaitArgs, WrapArgs,
 };
 #[cfg(windows)]
 pub(crate) use bridge::{SamplerArgs, TextureArgs, ViewArgs};
@@ -143,6 +143,16 @@ pub(crate) fn metal() -> Option<&'static Metal> {
             }
         })
         .as_ref()
+}
+
+/// What HDR10 output can show on the connected screens (`WINMAC_HDR`,
+/// `crate::hdr`), or `None` without the Metal backend.
+#[cfg(windows)]
+pub(crate) fn hdr_display() -> Option<DisplayArgs> {
+    let mut a = DisplayArgs::default();
+    // SAFETY: the entry's struct.
+    unsafe { metal()?.bridge.call(Call::HdrDisplay, &mut a) };
+    Some(a)
 }
 
 /// Words the library writes: the last serial the GPU finished, and how many
@@ -1108,8 +1118,9 @@ impl Metal {
     }
 
     /// Shows title frame `frame`, whose shown plane is `size` (width,
-    /// height) when known, in WinMac's window.
-    pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, overlay: Handle) {
+    /// height) when known, in WinMac's window. `pq`: the plane is the title's
+    /// HDR10 picture (`WINMAC_HDR`), shown as it is on the HDR10 layer.
+    pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, pq: bool, overlay: Handle) {
         let mut p = self.presenting.lock().unwrap_or_else(|e| e.into_inner());
         if p.window.is_none() && !self.find_layer(&mut p, size) {
             return;
@@ -1130,6 +1141,7 @@ impl Metal {
             overlay,
             pipes_left: crate::pipeline::making(),
             pipes_done: crate::pipeline::made_so_far(),
+            pq: u64::from(pq),
             ..Default::default()
         };
         // SAFETY: the entry's struct.
