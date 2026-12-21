@@ -204,8 +204,84 @@ unsafe impl Send for MetalTexture {}
 // SAFETY: as above.
 unsafe impl Sync for MetalTexture {}
 
+/// `WINMAC_DEPTH_TWIN_POOL=1`: opt-in pool of up to 64 released writable depth
+/// twin planes reused across depth textures of matching shape/format, drained
+/// under memory pressure in `evict_unused`.
+fn depth_twin_pool_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("WINMAC_DEPTH_TWIN_POOL");
+        if on {
+            tracing::info!("WINMAC_DEPTH_TWIN_POOL=1: pooling up to 64 writable depth twin planes");
+        }
+        on
+    })
+}
+
+const MAX_DEPTH_TWIN_POOL: usize = 64;
+static DEPTH_TWIN_POOL: Mutex<Vec<Arc<MetalTexture>>> = Mutex::new(Vec::new());
+
+fn take_pooled_twin(
+    pool: &mut Vec<Arc<MetalTexture>>,
+    kind: u64,
+    fmt: u64,
+    w: u32,
+    h: u32,
+    layers: u32,
+    mips: u32,
+    usage: u64,
+) -> Option<Arc<MetalTexture>> {
+    let pos = pool.iter().position(|p| {
+        p.kind == kind
+            && p.format == fmt
+            && p.width == w
+            && p.height == h
+            && p.depth_or_layers == layers
+            && p.mips == mips
+            && p.usage == usage
+    })?;
+    Some(pool.swap_remove(pos))
+}
+
+fn recycle_depth_twin_planes(
+    pool: &mut Vec<Arc<MetalTexture>>,
+    planes: Vec<Arc<MetalTexture>>,
+    cap: usize,
+) -> Vec<Arc<MetalTexture>> {
+    let mut dropped = Vec::new();
+    for plane in planes {
+        if pool.len() < cap && Arc::strong_count(&plane) == 1 {
+            pool.push(plane);
+        } else {
+            dropped.push(plane);
+        }
+    }
+    dropped
+}
+
+/// Drops all pooled writable depth twin planes outside the pool lock.
+pub(crate) fn drain_depth_twin_pool() {
+    let drained = {
+        let mut pool = DEPTH_TWIN_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *pool)
+    };
+    drop(drained);
+}
+
 impl Drop for MetalTexture {
     fn drop(&mut self) {
+        if depth_twin_pool_on()
+            && let Some(Some(twin)) = self.twin.take()
+        {
+            let leftover = {
+                let mut pool = DEPTH_TWIN_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                recycle_depth_twin_planes(&mut pool, twin.planes, MAX_DEPTH_TWIN_POOL)
+            };
+            drop(leftover);
+        }
         if let Ok(mut views) = self.views.write() {
             for (_, v) in views.drain() {
                 if v.handle != 0 {
@@ -694,6 +770,9 @@ pub(crate) fn evict_unused(frame: u64) {
     }
     const MAX_EVICT_PER_PASS: usize = 256;
     let fixed = unused_b > UNUSED_HIGH || live_b + unused_b > TOTAL_HIGH;
+    if fixed || over > 0 {
+        drain_depth_twin_pool();
+    }
     if (fixed || over > 0) && !cands.is_empty() {
         cands.sort_unstable_by_key(|&(lu, _, _, _)| lu);
         let mut rem_unused = unused_b;
@@ -3477,8 +3556,27 @@ impl MetalTexture {
                     _ => return None,
                 };
                 let m = super::metal()?;
+                let use_pool = depth_twin_pool_on();
                 let mut planes = Vec::with_capacity(formats.len());
                 for &fmt in formats {
+                    if use_pool
+                        && let Some(pooled) = {
+                            let mut pool = DEPTH_TWIN_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                            take_pooled_twin(
+                                &mut pool,
+                                self.kind,
+                                fmt,
+                                self.width,
+                                self.height,
+                                self.depth_or_layers.max(1),
+                                self.mips.max(1),
+                                1 | 2 | 0x10,
+                            )
+                        }
+                    {
+                        planes.push(pooled);
+                        continue;
+                    }
                     let made = m.texture(TextureArgs {
                         kind: self.kind,
                         format: fmt,
@@ -3500,8 +3598,8 @@ impl MetalTexture {
                         kind: self.kind,
                         width: self.width,
                         height: self.height,
-                        depth_or_layers: self.depth_or_layers,
-                        mips: self.mips,
+                        depth_or_layers: self.depth_or_layers.max(1),
+                        mips: self.mips.max(1),
                         samples: 1,
                         target: true,
                         card: false,
@@ -4924,5 +5022,96 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn synthetic_twin_plane(fmt: u64, w: u32, h: u32) -> Arc<MetalTexture> {
+        Arc::new(MetalTexture {
+            handle: 0,
+            resource_id: 0,
+            format: fmt,
+            console_format: 0,
+            kind: kind::TWO,
+            width: w,
+            height: h,
+            depth_or_layers: 1,
+            mips: 1,
+            samples: 1,
+            target: true,
+            card: false,
+            gpu_written: AtomicBool::new(true),
+            usage: 1 | 2 | 0x10,
+            memory: 0,
+            layout: None,
+            spans: Vec::new(),
+            state: Mutex::new(RefreshState::default()),
+            tracked: Mutex::new(None),
+            tracked_state: AtomicU8::new(2),
+            tracked_bit: AtomicU32::new(u32::MAX),
+            tracked_len: std::sync::atomic::AtomicUsize::new(0),
+            final_gen: AtomicU64::new(0),
+            tried: AtomicBool::new(true),
+            min_viewed_mip: AtomicU8::new(0),
+            needs_mip_upload: AtomicBool::new(false),
+            last_clamp: AtomicU8::new(u8::MAX),
+            least_clamp: AtomicU8::new(u8::MAX),
+            last_view: Default::default(),
+            views_made: Default::default(),
+            slot_levels: Default::default(),
+            checked: AtomicU64::new(u64::MAX),
+            sum: AtomicU64::new(0),
+            uploading: AtomicBool::new(false),
+            listed: AtomicBool::new(false),
+            live_slots: AtomicUsize::new(0),
+            last_used: AtomicU64::new(0),
+            est_bytes: 0,
+            views: RwLock::new(HashMap::new()),
+            drop: 0,
+            floor: 0,
+            finer_since: AtomicU64::new(u64::MAX),
+            next: Mutex::new(None),
+            ready_since: AtomicU64::new(u64::MAX),
+            twin: OnceLock::new(),
+            written: AtomicU64::new(u64::MAX),
+            evicted: AtomicBool::new(false),
+            reset_orphan: AtomicBool::new(false),
+            pool: None,
+        })
+    }
+
+    #[test]
+    fn depth_twin_pool_reuses_caps_and_drains() {
+        let mut pool = Vec::new();
+        let a = synthetic_twin_plane(mtl::R32_UINT, 256, 256);
+        let shared = synthetic_twin_plane(mtl::R16_UINT, 128, 128);
+        let shared_keep = Arc::clone(&shared);
+        let leftover = recycle_depth_twin_planes(&mut pool, vec![a, shared], MAX_DEPTH_TWIN_POOL);
+        // Only uniquely owned plane enters the pool.
+        assert_eq!(pool.len(), 1);
+        assert_eq!(leftover.len(), 1);
+        drop(leftover);
+        drop(shared_keep);
+
+        // Non-matching shape misses; matching shape reuses and removes from pool.
+        assert!(take_pooled_twin(&mut pool, kind::TWO, mtl::R32_UINT, 512, 256, 1, 1, 1 | 2 | 0x10).is_none());
+        let hit = take_pooled_twin(&mut pool, kind::TWO, mtl::R32_UINT, 256, 256, 1, 1, 1 | 2 | 0x10)
+            .expect("matching twin plane must be reused");
+        assert_eq!((hit.format, hit.width, hit.height), (mtl::R32_UINT, 256, 256));
+        assert!(pool.is_empty());
+
+        // Pool respects MAX_DEPTH_TWIN_POOL cap.
+        let batch: Vec<_> = (0..MAX_DEPTH_TWIN_POOL + 5)
+            .map(|_| synthetic_twin_plane(mtl::R32_UINT, 64, 64))
+            .collect();
+        let extra = recycle_depth_twin_planes(&mut pool, batch, MAX_DEPTH_TWIN_POOL);
+        assert_eq!(pool.len(), MAX_DEPTH_TWIN_POOL);
+        assert_eq!(extra.len(), 5);
+
+        // Global drain empties DEPTH_TWIN_POOL cleanly.
+        {
+            let mut global = DEPTH_TWIN_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            global.push(synthetic_twin_plane(mtl::R8_UINT, 32, 32));
+        }
+        drain_depth_twin_pool();
+        assert!(DEPTH_TWIN_POOL.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
     }
 }
