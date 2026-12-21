@@ -2440,16 +2440,13 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             }
             case K_WIRE_RESOLVE: {
                 // WINMAC_WIRE_OVERLAY (wire-overlay.h): darkens the upscaled output by the wire coverage.
-                if (len != 7) { ok = 0; break; }
+                if (len != 11) { ok = 0; break; }
                 id<MTLTexture> cov_tex = o[0] ? OBJ(o[0]) : nil;
-                id<MTLTexture> dst_tex = o[1] ? OBJ(o[1]) : nil;
+                id<MTLTexture> wire_tex = o[1] ? OBJ(o[1]) : nil;
+                id<MTLTexture> dst_tex = o[2] ? OBJ(o[2]) : nil;
                 id<MTLComputePipelineState> wp_pipe = dst_tex ? wire_resolve_pipeline(dst_tex.pixelFormat == MTLPixelFormatR32Uint) : nil;
-                if (!cov_tex || !wp_pipe) break;
-                struct wire_resolve_params wp = {
-                    { (uint32_t)(o[2] & 0xffffffffull), (uint32_t)(o[2] >> 32) },
-                    wire_f32(o[3] & 0xffffffffull), 0.0f,
-                    { wire_f32(o[4] & 0xffffffffull), wire_f32(o[4] >> 32), wire_f32(o[5] & 0xffffffffull), 0.0f },
-                };
+                if (!cov_tex || !wire_tex || !wp_pipe) break;
+                struct wire_resolve_params wp = wire_resolve_args(o);
                 M4_PREP_DISPATCH();
                 if (!ok) break;
                 if (compute_dirty) {
@@ -2460,6 +2457,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 M4_RESET_C();
                 [at_c setTexture:cov_tex.gpuResourceID atIndex:0];
                 [at_c setTexture:dst_tex.gpuResourceID atIndex:1];
+                [at_c setTexture:wire_tex.gpuResourceID atIndex:2];
                 [at_c setAddress:M4_TLAB(&wp, sizeof(wp)) atIndex:0];
                 [ce4 dispatchThreadgroups:MTLSizeMake((wp.size[0] + 7) / 8, (wp.size[1] + 7) / 8, 1)
                     threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];

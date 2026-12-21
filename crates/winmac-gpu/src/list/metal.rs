@@ -235,11 +235,10 @@ pub(crate) struct Segment {
     /// was recorded (0: no commands yet). When unchanged at submission and
     /// `!pins.had_miss`, no title address in `stream` could have moved.
     pub(crate) move_epoch: u64,
-    /// `WINMAC_WIRE_OVERLAY`: the wire draws it recorded, drawn again after the next upscale in submission
-    /// order (`metal::queue`).
-    pub(crate) wire_captures: Vec<Arc<crate::metal::wire_overlay::Capture>>,
-    /// `WINMAC_WIRE_OVERLAY`: it ends with an upscale; the wires kept so far are drawn over its output.
-    pub(crate) wire_replay: Option<crate::metal::wire_overlay::Target>,
+    /// `WINMAC_WIRE_OVERLAY`: it draws wire coverage, into targets of this size.
+    pub(crate) wire_cover: Option<[u32; 2]>,
+    /// `WINMAC_WIRE_OVERLAY`: it ends with an upscale; the frame's wire coverage darkens its output.
+    pub(crate) wire_resolve: Option<crate::metal::wire_overlay::Target>,
 }
 
 impl Segment {
@@ -410,6 +409,8 @@ pub(crate) struct Recording {
     // Cleared for each user-data block. Retain only the allocation across recordings.
     arg_places: Vec<(u64, Option<crate::metal::memory::Place>)>,
     stage_args: Vec<(RenderStage, Vec<u8>, ArgFixes)>,
+    /// `WINMAC_WIRE_OVERLAY`: the open pass's wire draws, drawn again when it ends.
+    pass_wires: Vec<crate::metal::wire_overlay::Capture>,
     colors: Vec<Option<RtvRecord>>,
     depth: Option<RtvRecord>,
     viewports: Vec<[f32; 6]>,
@@ -467,6 +468,7 @@ impl Default for Recording {
             arg_buf: Vec::new(),
             arg_places: Vec::new(),
             stage_args: Vec::new(),
+            pass_wires: Vec::new(),
             colors: Vec::new(),
             depth: None,
             viewports: Vec::new(),
@@ -693,6 +695,13 @@ impl Recording {
         if self.pass.take().is_some() {
             self.current.stream.end_pass();
             self.reset_pass_state();
+            // `WINMAC_WIRE_OVERLAY`: the pass's wires, while what their draws read is still theirs.
+            if !self.pass_wires.is_empty() {
+                let wires = std::mem::take(&mut self.pass_wires);
+                if let Some(size) = crate::metal::wire_overlay::cover(&mut self.current.stream, &wires) {
+                    self.current.wire_cover = Some(size);
+                }
+            }
         }
     }
 
@@ -1582,6 +1591,7 @@ impl Recording {
             layers,
         );
         self.pass = Some(key);
+        self.pass_wires.clear();
         self.reset_pass_state();
         true
     }
@@ -1592,10 +1602,10 @@ impl Recording {
     }
 
     /// `WINMAC_WIRE_OVERLAY`: keeps a wire draw of `p` (its non-fragment arguments as just bound, and the draw
-    /// `emit` records) on this segment, to be drawn again after the upscale. The draw itself stays in the
+    /// `emit` records), to be drawn again when the pass ends. The draw itself stays in the
     /// G-buffer. Call right after `bind_draw`.
     fn capture_wire(&mut self, p: &'static crate::pipeline::metal::MetalPipeline, emit: &dyn Fn(&mut crate::metal::Stream)) {
-        if !p.raster.scene_wire || !crate::metal::wire_overlay::on() || !p.has_wire_overlay() {
+        if !p.raster.scene_wire || !crate::metal::wire_overlay::on() || !p.has_wire_overlay() || self.pass_wires.len() >= crate::metal::wire_overlay::MOST {
             return;
         }
         let heaps = self.heap_handles();
@@ -1607,11 +1617,7 @@ impl Recording {
             }
         }
         emit(&mut s);
-        self.current.wire_captures.push(Arc::new(crate::metal::wire_overlay::Capture {
-            pipeline: p,
-            viewports: self.viewports.clone(),
-            stream: s,
-        }));
+        self.pass_wires.push(crate::metal::wire_overlay::Capture { pipeline: p, viewports: self.viewports.clone(), stream: s });
     }
 
     /// Records the draw's state and arguments; when `expand` is `Some((rects, first))`,
@@ -2587,13 +2593,13 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
             desc.flags,
         );
         r.current.stream.barrier();
-        // `WINMAC_WIRE_OVERLAY`: the wires kept so far are drawn over the output right after this upscale,
+        // `WINMAC_WIRE_OVERLAY`: the frame's wire coverage goes over the output right after this upscale,
         // in submission order (`metal::queue`), so before any pass recorded after it in this list.
-        let wire_replay = crate::metal::wire_overlay::on()
+        let wire_resolve = crate::metal::wire_overlay::on()
             && depth.as_ref().is_some_and(|d| d.usage & 1 != 0 && d.resource_id != 0)
             && target.usage & 3 == 3;
-        if wire_replay && let Some(ref d) = depth {
-            r.current.wire_replay = Some(crate::metal::wire_overlay::Target {
+        if wire_resolve && let Some(ref d) = depth {
+            r.current.wire_resolve = Some(crate::metal::wire_overlay::Target {
                 dst: target.handle,
                 depth_resource_id: d.resource_id,
                 input: desc.input_size,
@@ -2611,7 +2617,7 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
         if let Some(rx) = reactive { r.current.keep.push(rx); }
         r.current.keep.push(target);
         r.note_texback(desc.output);
-        if wire_replay {
+        if wire_resolve {
             r.close_with(Vec::new());
         }
     });

@@ -672,14 +672,16 @@ impl Metal {
 
     /// `WINMAC_WIRE_OVERLAY`: a vertex (or, with `mesh`, a mesh) program (a DXIL container carrying its
     /// root signature) with the bridge's wire coverage fragment program (kind flag [`bridge::WIRE_OVERLAY`]):
-    /// one `R16Float` target with additive blending, no depth.
+    /// an `R16Float` target with additive blending, an `R32Float` one that keeps the most, no depth.
     #[cfg(windows)]
     pub(crate) fn wire_overlay_pipeline(&self, first: &[u8], mesh: bool, topology: u64) -> Result<Handle, String> {
         let one = 1; // MTLBlendFactorOne
         let mut colors = [0; 8];
         colors[0] = format::mtl::R16_FLOAT;
+        colors[1] = format::mtl::R32_FLOAT;
         let mut blend = [0; 8];
         blend[0] = blend_word(true, [one, one, 0], [one, one, 0], 15);
+        blend[1] = blend_word(true, [one, one, 4], [one, one, 4], 15); // MTLBlendOperationMax
         let mut a = bridge::GraphicsArgs {
             kind: (if mesh { 2 } else { 1 }) | bridge::WIRE_OVERLAY,
             first: first.as_ptr() as u64,

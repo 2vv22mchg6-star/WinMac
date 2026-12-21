@@ -48,7 +48,7 @@ pub(crate) struct Raster {
     pub(crate) clip: u64,
     /// Opaque scene geometry the title draws with conservative rasterization (three or more colour targets
     /// and depth, no blending, stencil off or only keep, zero or replace): overhead wires and rails, which
-    /// `WINMAC_WIRE_OVERLAY` draws again after the upscale ([`scene_wire`]).
+    /// `WINMAC_WIRE_OVERLAY` draws again at output resolution ([`scene_wire`]).
     pub(crate) scene_wire: bool,
 }
 
@@ -402,7 +402,7 @@ fn wire_overlay_on() -> bool {
 
 impl MetalPipeline {
     /// `WINMAC_WIRE_OVERLAY`: this wire pipeline's first program with the bridge's coverage fragment program,
-    /// drawing into one `R16Float` target with additive blending; made at its first replay.
+    /// drawing into the coverage and wire depth targets; made at its first use.
     #[cfg(windows)]
     pub(crate) fn wire_overlay(&self) -> Option<Handle> {
         if let Some(h) = self.overlay.get() {

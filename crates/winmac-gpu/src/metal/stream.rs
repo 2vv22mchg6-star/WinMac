@@ -156,6 +156,25 @@ impl Attachment {
     }
 }
 
+/// [`Stream::wire_resolve`]: what darkens `dst` (an upscaler's output, float or RGB9E5 packed in R32Uint, of
+/// `size`) toward `color` (linear) by the `R16Float` `coverage` times `gain`, where the wire at `wire_depth`
+/// (`R32Float`; 1 - depth unless `reversed`) is not behind the scene depth, `bias` allowed.
+pub(crate) struct WireResolve {
+    pub(crate) coverage: Handle,
+    pub(crate) wire_depth: Handle,
+    pub(crate) dst: Handle,
+    pub(crate) size: [u32; 2],
+    pub(crate) gain: f32,
+    pub(crate) bias: f32,
+    pub(crate) color: [f32; 3],
+    pub(crate) reversed: bool,
+    /// Where an output pixel is in the coverage, in output pixels from itself.
+    pub(crate) shift: [f32; 2],
+    /// Scene depth texels per output pixel.
+    pub(crate) scale: [f32; 2],
+    pub(crate) depth_resource_id: u64,
+}
+
 /// A Metal shader stage of a render pipeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u64)]
@@ -787,19 +806,22 @@ impl Stream {
         );
     }
 
-    /// `WINMAC_WIRE_OVERLAY`: darkens `dst` (an upscaler's output, float or RGB9E5 packed in R32Uint)
-    /// toward `color` (linear) by the `R16Float` coverage in `coverage` times `gain`, over `size`.
+    /// `WINMAC_WIRE_OVERLAY`: darkens an upscaler's output by a wire coverage target ([`WireResolve`]).
     /// Outside a render pass.
-    pub(crate) fn wire_resolve(&mut self, coverage: Handle, dst: Handle, size: [u32; 2], gain: f32, color: [f32; 3]) {
+    pub(crate) fn wire_resolve(&mut self, r: &WireResolve) {
         self.push(
             Kind::WireResolve,
             &[
-                coverage,
-                dst,
-                u64::from(size[0]) | u64::from(size[1]) << 32,
-                pair(gain, 0.0),
-                pair(color[0], color[1]),
-                pair(color[2], 0.0),
+                r.coverage,
+                r.wire_depth,
+                r.dst,
+                u64::from(r.size[0]) | u64::from(r.size[1]) << 32,
+                pair(r.gain, r.bias),
+                pair(r.color[0], r.color[1]),
+                u64::from(r.color[2].to_bits()) | u64::from(r.reversed) << 32,
+                pair(r.shift[0], r.shift[1]),
+                pair(r.scale[0], r.scale[1]),
+                r.depth_resource_id,
             ],
         );
     }
@@ -829,11 +851,6 @@ impl Stream {
         self.last_barrier = other.last_barrier;
         self.held = None;
         self.run_known = false;
-    }
-
-    /// The argument bytes, to keep alive while the sealed words that point into them are in use.
-    pub(crate) fn into_bytes(self) -> Vec<u128> {
-        self.bytes
     }
 
     /// One stage's root arguments (at buffer 2) and heaps (at 0 and 1).

@@ -180,7 +180,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 39
+#define ABI 40
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -3909,7 +3909,7 @@ static NTSTATUS make_graphics(void *p)
             }
             if (a->kind == 2) three(json, "num_threads", a->threads);
             id<MTLRenderPipelineState> pipeline = wire_overlay_pipeline(first, a->kind == 2, a->topology, a->threads,
-                                                                        a->colors[0], a->blend[0], a->err, sizeof(a->err));
+                                                                        a->colors, a->blend, a->err, sizeof(a->err));
             a->convert_us = (now_ns() - t) / 1000;
             if (!pipeline) return 0;
             a->handle = hand_out(pipeline);
@@ -6797,15 +6797,15 @@ static NTSTATUS submit(void *p)
                 END_BLIT
                 break;
             case K_WIRE_RESOLVE: {
-                if (len != 7) { ok = 0; break; }
+                if (len != 11) { ok = 0; break; }
                 COMPUTE
                 if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                 RESET_COMPUTE_CACHE();
-                if (wire_resolve(compute, OBJ(o[0]), OBJ(o[1]), o)) compute_dirty = 0;
+                if (wire_resolve(compute, OBJ(o[0]), OBJ(o[1]), OBJ(o[2]), o)) compute_dirty = 0;
                 break;
             }
             case K_SPATIAL_UPSCALE: {
-                if (len != 7) { ok = 0; break; }
+                if (len != 11) { ok = 0; break; }
                 id<MTLTexture> src_tex = OBJ(o[0]);
                 id<MTLTexture> dst_tex = OBJ(o[1]);
                 if (!src_tex || !dst_tex) { ok = 0; break; }
