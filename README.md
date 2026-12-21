@@ -215,11 +215,14 @@ Each entry says which Macs it applies to, by chip and Apple GPU family: M1 is fa
 
 **If an AI agent is setting WinMac up for you:** it must read this section, find your chip, and tell you which entries apply to your Mac before the first start.
 
-### Green or magenta speckles in dark scenes, mostly near water
+### Coloured speckles on water, and fringes on edges in dark scenes
 
-**Applies to:** seen on Apple family 10 (M5 Air, M5 Pro, M5 Max) with temporal upscaling; other families are not measured.
+**Applies to:** seen on Apple family 10 (M5 Air, M5 Pro, M5 Max, with temporal upscaling) and on an M6; other families are not measured.
 
-At night, edges of objects and lights on water can get green or magenta specks that move with the camera (#356). Set `WINMAC_METALFX_TEMPORAL_CLAMP=1` (**WinMac.app:** under **Advanced**, type the name as a custom switch; **command line:** in front of the launcher). It is off by default. Testers report it removes the specks with MetalFX temporal; with FSR 4 it is not confirmed yet.
+Two different things look alike here:
+
+- **Specks, black blocks or holes on water**, next to anything standing in front of it (a shoreline, a pole, a figure), by day or night. Fixed by default since 21 Dec 2026 (`WINMAC_WATER_FIX`, #469). `WINMAC_WATER_FIX=0` brings the old picture back, for comparing.
+- **Green or magenta fringes on object edges in dark scenes** that move with the camera (#356). Set `WINMAC_METALFX_TEMPORAL_CLAMP=1` (**WinMac.app:** under **Advanced**, type the name as a custom switch; **command line:** in front of the launcher). It is off by default. Testers report it removes the fringes with MetalFX temporal; with FSR 4 it is not confirmed yet.
 
 ### Faster defaults from 20 Dec 2026: what to switch off if something breaks
 
