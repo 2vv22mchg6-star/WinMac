@@ -24,6 +24,8 @@
 //! - `WINMAC_WIRE_OVERLAY_BIAS`: relative depth tolerance (0.01).
 //! - `WINMAC_WIRE_OVERLAY_FADE=<metres>`: fades wires out toward this distance (140; 0: none; reversed
 //!   depth only).
+//! - `WINMAC_WIRE_OVERLAY_OPACITY`: how strongly the title's own opacity of a wire counts (4: a wire it
+//!   draws in a quarter of its pixels or more is drawn in full, one it fades out is not drawn; 0: not at all).
 //! - `WINMAC_WIRE_OVERLAY_JITTER=1|-1|0`: takes the upscaler's jitter out of the replay (1), adds it
 //!   (-1) or leaves it (0).
 
@@ -41,6 +43,7 @@ struct Config {
     bias: f32,
     fade: f32,
     jitter: f32,
+    opacity: f32,
     samples: Vec<(f32, f32)>,
 }
 
@@ -70,6 +73,7 @@ fn config() -> &'static Config {
             bias: env_f32("WINMAC_WIRE_OVERLAY_BIAS").map_or(0.01, |b| b.clamp(0.0, 1.0)),
             fade: env_f32("WINMAC_WIRE_OVERLAY_FADE").map_or(140.0, |f| f.max(0.0)),
             jitter: env_f32("WINMAC_WIRE_OVERLAY_JITTER").map_or(1.0, |j| j.clamp(-1.0, 1.0)),
+            opacity: env_f32("WINMAC_WIRE_OVERLAY_OPACITY").map_or(4.0, |o| o.max(0.0)),
             samples: sample_offsets(n),
         };
         if c.on {
@@ -80,6 +84,7 @@ fn config() -> &'static Config {
                 bias = c.bias,
                 fade = c.fade,
                 jitter = c.jitter,
+                opacity = c.opacity,
                 "WINMAC_WIRE_OVERLAY: wires drawn again at output resolution after the upscale"
             );
         }
@@ -266,7 +271,7 @@ pub(crate) fn record(s: &mut Stream, m: &Metal, t: &Target, items: &[Item]) -> O
     // The upscaler's output has no jitter.
     let shift = [-cfg.jitter * t.jitter[0] * sx, -cfg.jitter * t.jitter[1] * sy];
     let weight = 1.0 / cfg.samples.len() as f32;
-    // struct WireArgs (wire-overlay.h): depth, scale, offset, k, near, fade, weight, flags.
+    // struct WireArgs (wire-overlay.h): depth, scale, offset, k, near, fade, weight, flags, opacity.
     let mut frag = [0u8; 48];
     frag[..8].copy_from_slice(&t.depth_resource_id.to_le_bytes());
     put_f32(&mut frag, 8, 1.0 / sx);
@@ -278,6 +283,7 @@ pub(crate) fn record(s: &mut Stream, m: &Metal, t: &Target, items: &[Item]) -> O
     put_f32(&mut frag, 32, if t.reversed && t.near > 0.0 { cfg.fade } else { 0.0 });
     put_f32(&mut frag, 36, weight);
     frag[40..44].copy_from_slice(&u32::from(t.reversed).to_le_bytes());
+    put_f32(&mut frag, 44, cfg.opacity);
     let clear = Attachment { texture: cov.handle, level: 0, slice: 0, load: 1, store: 0 };
     s.pass(&[(clear, [0.0; 4])], None, None, (ow, oh), 1, 1);
     let mut current = None;

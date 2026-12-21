@@ -4,7 +4,11 @@
 // make_graphics with kind flag WIRE_OVERLAY builds the title's vertex or mesh program with the coverage
 // fragment program below in place of the title's: it tests the scene depth (the nearest of the 4 texels
 // around the pixel, at `(position - offset) * scale`; reversed when flags bit 0, else forward with k an
-// absolute bias) and writes a coverage weight, faded with view distance near / z when fade > 0. Its
+// absolute bias) and writes a coverage weight, faded with view distance near / z when fade > 0. The title's
+// mesh program hands its pixel program the wire's opacity in TEXCOORD0.w, and that one drops pixels by it
+// against a noise pattern: a wire the title fades out is in none of its pixels, however large. So the weight
+// is also scaled by saturate(TEXCOORD0.w * opacity) (opacity > 0), as the title's cable
+// programs (the only ones seen here) have it; where the pipeline is refused with it, it is made without. Its
 // arguments are the fragment root arguments (buffer 2). K_WIRE_RESOLVE then darkens the upscaled output by
 // the coverage.
 
@@ -13,9 +17,10 @@
 static const char *WIRE_OVERLAY_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
-    "struct WireIn { float4 pos [[position]]; };\n"
+    "constant bool has_opacity [[function_constant(0)]];\n"
+    "struct WireIn { float4 pos [[position]]; float4 tex0 [[user(texcoord0), function_constant(has_opacity)]]; };\n"
     "struct WireArgs { depth2d<float, access::read> depth; float2 scale; float2 offset;\n"
-    "    float k; float near_z; float fade; float weight; uint flags; uint pad; };\n"
+    "    float k; float near_z; float fade; float weight; uint flags; float opacity; };\n"
     "fragment half4 winmac_wire_overlay(WireIn in [[stage_in]], constant WireArgs &a [[buffer(2)]]) {\n"
     "    bool rev = (a.flags & 1u) != 0u;\n"
     "    float2 ip = (in.pos.xy - a.offset) * a.scale - 0.5f;\n"
@@ -31,12 +36,13 @@ static const char *WIRE_OVERLAY_SOURCE =
     "    if (rev ? (z * a.k < nearest) : (z > nearest + a.k)) discard_fragment();\n"
     "    float w = a.weight;\n"
     "    if (a.fade > 0.0f && z > 0.0f) w *= saturate((a.fade - a.near_z / z) / (0.5f * a.fade));\n"
+    "    if (has_opacity && a.opacity > 0.0f) w *= saturate(in.tex0.w * a.opacity);\n"
     "    return half4(half(w), 0.0h, 0.0h, 0.0h);\n"
     "}\n";
 
-static id<MTLFunction> wire_overlay_fragment(char *err, size_t errlen)
+static id<MTLFunction> wire_overlay_fragment(int opacity, char *err, size_t errlen)
 {
-    static id<MTLFunction> fn;
+    static id<MTLFunction> fns[2];
     static dispatch_once_t once;
     static char why[200];
     dispatch_once(&once, ^{
@@ -44,21 +50,27 @@ static id<MTLFunction> wire_overlay_fragment(char *err, size_t errlen)
         o.languageVersion = MTLLanguageVersion3_1;
         NSError *e = nil;
         id<MTLLibrary> lib = [device newLibraryWithSource:@(WIRE_OVERLAY_SOURCE) options:o error:&e];
-        fn = lib ? [lib newFunctionWithName:@"winmac_wire_overlay"] : nil;
-        if (!fn) snprintf(why, sizeof(why), "wire overlay fragment: %s", e.localizedDescription.UTF8String ?: "no function");
+        for (int i = 0; i < 2; i++) {
+            bool on = i != 0;
+            MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
+            [v setConstantValue:&on type:MTLDataTypeBool atIndex:0];
+            fns[i] = [lib newFunctionWithName:@"winmac_wire_overlay" constantValues:v error:&e];
+            if (!fns[i]) snprintf(why, sizeof(why), "wire overlay fragment: %s", e.localizedDescription.UTF8String ?: "no function");
+        }
     });
-    if (!fn) snprintf(err, errlen, "%s", why);
-    return fn;
+    if (!fns[opacity]) snprintf(err, errlen, "%s", why);
+    return fns[opacity];
 }
 
 // The overlay's render pipeline: `first` (a vertex program, or a mesh program when `mesh`) with the coverage
 // fragment program, one R16Float target with additive blending (the caller's colors[0] and blend[0]), no
-// depth. Built directly, never through binary archives or the Metal 4 compiler.
-static id<MTLRenderPipelineState> wire_overlay_pipeline(id<MTLFunction> first, int mesh, u64 topology,
-                                                        const u64 threads[3], u64 color, u64 blend,
-                                                        char *err, size_t errlen)
+// depth. Built directly, never through binary archives or the Metal 4 compiler. `opacity`: the fragment
+// program that reads the title's opacity.
+static id<MTLRenderPipelineState> wire_overlay_pipeline_of(id<MTLFunction> first, int opacity, int mesh, u64 topology,
+                                                           const u64 threads[3], u64 color, u64 blend,
+                                                           char *err, size_t errlen)
 {
-    id<MTLFunction> fragment = wire_overlay_fragment(err, errlen);
+    id<MTLFunction> fragment = wire_overlay_fragment(opacity, err, errlen);
     if (!fragment) return nil;
     NSError *e = nil;
     id<MTLRenderPipelineState> pipeline = nil;
@@ -98,6 +110,18 @@ static id<MTLRenderPipelineState> wire_overlay_pipeline(id<MTLFunction> first, i
     }
     if (!pipeline) snprintf(err, errlen, "wire overlay pipeline: %s", e.localizedDescription.UTF8String ?: "?");
     return pipeline;
+}
+
+static id<MTLRenderPipelineState> wire_overlay_pipeline(id<MTLFunction> first, int mesh, u64 topology,
+                                                        const u64 threads[3], u64 color, u64 blend,
+                                                        char *err, size_t errlen)
+{
+    id<MTLRenderPipelineState> p = wire_overlay_pipeline_of(first, 1, mesh, topology, threads, color, blend, err, errlen);
+    if (p) return p;
+    fprintf(stderr, "winmac_metal: wire overlay without the title's opacity: %.200s\n", err);
+    p = wire_overlay_pipeline_of(first, 0, mesh, topology, threads, color, blend, err, errlen);
+    if (p) err[0] = 0;
+    return p;
 }
 
 // K_WIRE_RESOLVE: darkens the output toward the wire colour by the coverage, blending in tone-mapped
