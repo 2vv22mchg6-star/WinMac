@@ -735,6 +735,12 @@ impl Stream {
         self.push(Kind::EndPass, &[]);
     }
 
+    /// Ends a pass whose programs may have written title memory (buffers, unordered access views): what they wrote
+    /// is made visible at its other GPU addresses for the compute work behind it.
+    pub(crate) fn end_pass_written(&mut self) {
+        self.push(Kind::EndPass, &[1]);
+    }
+
     pub(crate) fn render_pipeline(&mut self, pipeline: Handle, depth_stencil: Handle) {
         self.push(Kind::RenderPipeline, &[pipeline, depth_stencil]);
     }

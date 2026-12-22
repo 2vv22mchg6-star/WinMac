@@ -86,6 +86,8 @@ pub(crate) struct MetalPipeline {
     /// Emit a compute memory barrier immediately after dispatching this pipeline
     /// (`WINMAC_METAL_BARRIER_AFTER_PIPES=<hash,...>`, default off).
     pub(crate) barrier_after: bool,
+    /// Its programs may write title memory or unordered access views.
+    pub(crate) writes: bool,
     /// `WINMAC_WIRE_OVERLAY`: a wire pipeline's first program, for its overlay variant
     /// ([`MetalPipeline::wire_overlay`]); taken when that is made.
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -641,6 +643,7 @@ impl MetalPipeline {
                     variant_src: None,
                     variants: Default::default(),
                     barrier_after,
+                    writes: true,
                     overlay_src: Default::default(),
                     overlay: Default::default(),
                 }))
@@ -777,6 +780,7 @@ impl MetalPipeline {
             }),
             variants: Default::default(),
             barrier_after: false,
+            writes,
             overlay_src: std::sync::Mutex::new(overlay_src),
             overlay: Default::default(),
         }))

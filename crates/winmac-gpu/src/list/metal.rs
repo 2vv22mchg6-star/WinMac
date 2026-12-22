@@ -416,6 +416,8 @@ pub(crate) struct Recording {
     viewports: Vec<[f32; 6]>,
     scissors: Vec<[u32; 4]>,
     topology: u32,
+    /// Whether a program drawn with in the open pass may write title memory.
+    pass_writes: bool,
     blend: [f32; 4],
     stencil: u32,
     index: Option<(u64, u32, u32)>,
@@ -474,6 +476,7 @@ impl Default for Recording {
             viewports: Vec::new(),
             scissors: Vec::new(),
             topology: 0,
+            pass_writes: false,
             blend: [1.0; 4],
             stencil: 0,
             index: None,
@@ -693,7 +696,11 @@ impl Recording {
 
     fn end_pass(&mut self) {
         if self.pass.take().is_some() {
-            self.current.stream.end_pass();
+            if std::mem::take(&mut self.pass_writes) {
+                self.current.stream.end_pass_written();
+            } else {
+                self.current.stream.end_pass();
+            }
             self.reset_pass_state();
             // `WINMAC_WIRE_OVERLAY`: the pass's wires, while what their draws read is still theirs.
             if !self.pass_wires.is_empty() {
@@ -1657,6 +1664,7 @@ impl Recording {
             self.stage_args = stages;
             return None;
         }
+        self.pass_writes |= p.writes;
         // Prepare any expanded rectangle vertex buffers before writing into stream.
         let mut expanded_slots: Vec<(u32, Handle, u64, u32)> = Vec::new();
         if let Some((rects, first)) = expand {
