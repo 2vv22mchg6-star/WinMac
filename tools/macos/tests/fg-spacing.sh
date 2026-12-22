@@ -57,4 +57,8 @@ int main(void) {
 }
 C
 "$check"
+# Both presenters, Metal 3's and Metal 4's, go by the gate.
+for file in tools/macos/metal-bridge.sh tools/metal/bridge/mtl4-fx.h; do
+    [ "$(grep -c 'spacing_slow = spacing_gate(&spacing_state, fg_ema_dt, spacing_gpu());' "$file")" = 1 ] || { echo "$file has no spacing gate" >&2; exit 1; }
+done
 echo 'Frame spacing checks passed'

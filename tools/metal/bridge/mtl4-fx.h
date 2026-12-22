@@ -1189,7 +1189,8 @@ static BOOL present_mtl4_body_impl(
         }];
         if (!disp_bail_hold && spacing_enabled()) {
             int was_slow = spacing_slow;
-            spacing_slow = spacing_active(was_slow && !disp_reset_fg, fg_ema_dt);
+            if (disp_reset_fg) spacing_state = (SpacingGate){0};
+            spacing_slow = spacing_gate(&spacing_state, fg_ema_dt, spacing_gpu());
             if (spacing_slow) {
                 disp_half_dt = spacing_pair(drawable_interp, drawable, frame_id, fg_ema_dt, disp_reset_fg || !was_slow);
                 fg_pace_dt = disp_half_dt;
@@ -1338,6 +1339,7 @@ static BOOL present_mtl4_body_impl(
 
     if (!fg_paced_real && spacing_slow) {
         spacing_slow = 0;
+        spacing_state = (SpacingGate){0};
         os_unfair_lock_lock(&spacing_lock);
         spacing_delay(&spacing, 0, 1);
         os_unfair_lock_unlock(&spacing_lock);
