@@ -1640,13 +1640,16 @@ impl Recording {
             stages.resize_with(n_stages, || (RenderStage::Vertex, Vec::new(), Vec::new()));
         }
         let mut ok_stages = true;
+        // `WINMAC_CONSERVATIVE_GRID`: a draw that is no triangle list goes without the geometry program, as
+        // [`Recording::geometry_draw`] says.
+        let plain = p.grid_plain.filter(|_| primitive(self.topology) != Some(3));
         for i in 0..n_stages {
             let stage = match p.stages[i].1 {
                 Visibility::Pixel => RenderStage::Fragment,
                 Visibility::Mesh => RenderStage::Mesh,
                 // The converter's geometry emulation runs the vertex
                 // program as an object program.
-                _ if p.geometry.is_some() => RenderStage::Object,
+                _ if p.geometry.is_some() && plain.is_none() => RenderStage::Object,
                 _ => RenderStage::Vertex,
             };
             let entry = &mut stages[i];
@@ -1699,12 +1702,16 @@ impl Recording {
             }
         }
         let s = &mut self.current.stream;
-        let rpipe = p.handle_for(&self.pass_formats);
+        let rpipe = plain.unwrap_or_else(|| p.handle_for(&self.pass_formats));
         if self.pass_rpipe != Some((rpipe, p.depth)) {
             s.render_pipeline(rpipe, p.depth);
             self.pass_rpipe = Some((rpipe, p.depth));
         }
-        let r = p.raster;
+        let mut r = p.raster;
+        if p.grid_plain.is_some() && plain.is_none() {
+            // The grid's geometry program culls by the triangle's own facing.
+            r.cull = 0;
+        }
         let rkey = (r.cull, r.winding, r.fill, r.bias.map(f32::to_bits), r.clip);
         if self.pass_raster != Some(rkey) {
             s.raster(r.cull, r.winding, r.fill, r.bias, r.clip);
