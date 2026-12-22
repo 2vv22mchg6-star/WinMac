@@ -7,6 +7,7 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include "../bridge/fg-settle-source.h" // there, as every header of that folder is tracked for a rebuild
 
 // Any size the launcher can ask for: 1280x720 to 3840x2160, drawn from 43% of it on a side, in nearly its shape (sides
 // are rounded to 16 pixels). The kernels take the sizes as numbers. The probe checks one of each kind.
@@ -28,6 +29,7 @@ typedef struct {
 } FGProjectParams;
 _Static_assert(sizeof(FGProjectParams) == 48, "metal motion layout");
 static id<MTLComputePipelineState> fg_project_pso, fg_synthesize_pso, fg_camera_pso, fg_risk_pso;
+static id<MTLComputePipelineState> fg_settle_pso; // nil unless WINMAC_METALFX_FG_SETTLE is on
 static id<MTLBuffer> fg_project_map, fg_project_camera;
 static id<MTLTexture> fg_project_depth, fg_project_motion;
 static BOOL fg_project_failed, fg_project_ready;
@@ -354,6 +356,7 @@ static BOOL fg_project_compile(id<MTLDevice> d)
             @"    half4 rgb = mix(b, c, prevWeight);\n"
             @"    output.write(half4(rgb.rgb, actual.a), p);\n"
             @"}\n";
+        if (fg_settle_mode()) code = [code stringByAppendingString:FG_SETTLE_SOURCE];
         MTLCompileOptions *opts = [MTLCompileOptions new];
         opts.mathMode = MTLMathModeSafe;
         NSError *err = nil;
@@ -366,6 +369,12 @@ static BOOL fg_project_compile(id<MTLDevice> d)
         fg_camera_pso = model ? [d newComputePipelineStateWithFunction:model error:&err] : nil;
         id<MTLFunction> risk = [lib newFunctionWithName:@"wmMotionRisk"];
         fg_risk_pso = risk ? [d newComputePipelineStateWithFunction:risk error:&err] : nil;
+        id<MTLFunction> settle = fg_settle_mode() ? [lib newFunctionWithName:@"wmSettle"] : nil;
+        fg_settle_pso = settle ? [d newComputePipelineStateWithFunction:settle error:&err] : nil;
+        if (fg_settle_mode() && (!fg_settle_pso || fg_settle_pso.maxTotalThreadsPerThreadgroup < 128)) {
+            fprintf(stderr, "winmac_metal: FG settle unavailable: %s\n", err.localizedDescription.UTF8String ?: "shape");
+            fg_settle_pso = nil;
+        }
         if (!fg_risk_pso || fg_risk_pso.maxTotalThreadsPerThreadgroup < 128 ||
             !fg_camera_pso || fg_camera_pso.maxTotalThreadsPerThreadgroup < 128 || !fg_project_pso ||
             !fg_synthesize_pso || fg_project_pso.maxTotalThreadsPerThreadgroup < 128 ||
