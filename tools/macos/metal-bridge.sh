@@ -6826,7 +6826,7 @@ static NTSTATUS submit(void *p)
                 END_BLIT
                 break;
             case K_WIRE_RESOLVE: {
-                if (len != 11) { ok = 0; break; }
+                if (len != 12) { ok = 0; break; }
                 COMPUTE
                 if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
                 RESET_COMPUTE_CACHE();
