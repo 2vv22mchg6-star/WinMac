@@ -257,6 +257,9 @@ pub(crate) struct Mac {
     /// With `atomic_locks`, 64-bit image `umax` and `umin` with no old value asked for are the host's
     /// (`emit::Options::atomic_native`).
     pub atomic_native: bool,
+    /// A traced ray needs finite components and a direction that is not
+    /// zero (`emit::Options::ray_strict`).
+    pub ray_strict: bool,
     /// A wave64 compute program of more than 32 threads that loads a UAV
     /// after a UAV store with no barrier between gets group barriers where
     /// every lane of the group runs together ([`super::uav_order`],

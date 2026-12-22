@@ -415,6 +415,20 @@ pub(crate) fn native_atomics() -> bool {
     })
 }
 
+/// Whether a traced ray also needs finite components and a direction that is not zero
+/// (`winmac_shader::emit::Options::ray_strict`, sahib453/WinMac#512): only with `WINMAC_RAY_STRICT=1`. It
+/// changes translations of the ray-traced programs.
+pub(crate) fn ray_strict() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_RAY_STRICT").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_RAY_STRICT=1: rays with an infinite component or no direction are misses");
+        }
+        on
+    })
+}
+
 /// Whether a first-lane read of a value that is the same in every lane of the console wave is the lane's own
 /// value outside halves too (`winmac_shader::emit::Options::uniform_first`): only with
 /// `WINMAC_UNIFORM_FIRST=1`. Fewer wave operations, and descriptor words that can be merged; it changes

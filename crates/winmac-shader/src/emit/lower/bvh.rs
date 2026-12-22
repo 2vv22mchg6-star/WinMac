@@ -47,7 +47,7 @@
 //! public); programs use the ratios and the denominator's sign.
 
 use super::{Lower, Why};
-use crate::emit::bitcode::{Bin, Cast, Term, V, pred};
+use crate::emit::bitcode::{Bin, Cast, Module, Term, V, pred};
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{Inst, Reg};
 use crate::emit::UserData;
@@ -403,14 +403,13 @@ impl Lower<'_> {
     /// Whether a ray is one to trace on the host: t min not above t max and
     /// no component a NaN. The console's walk of any other ray tests
     /// nodes and commits nothing; the host's answer to one is not defined.
+    /// With [`Mac::ray_strict`] also every component finite and a direction
+    /// that is not zero (a denormal counts as zero: the host flushes it),
+    /// read from the exponent bits, which no float optimisation folds.
     fn ray_valid(&mut self, ray: &[V], t_min: V) -> V {
-        let c = self.cur;
-        let mut ok = self.s.m.cmp(c, pred::OLE, t_min, ray[0]);
-        for &x in &ray[1..7] {
-            let ordered = self.s.m.cmp(c, pred::ORD, x, x);
-            ok = self.s.m.bin(c, Bin::And, ok, ordered);
-        }
-        ok
+        let (c, strict) = (self.cur, self.x.mac.ray_strict);
+        let ok = self.s.m.cmp(c, pred::OLE, t_min, ray[0]);
+        parts_valid(&mut self.s.m, c, strict, ok, &ray[1..7])
     }
 
     /// The tracing instruction of a walk whose candidate code stays
@@ -1460,4 +1459,76 @@ fn wide64(l: &mut Lower<'_>, lo: V, hi: V) -> V {
     let k32 = l.s.m.int_const(i64t, 32);
     let hi = l.s.m.bin(c, Bin::Shl, hi, k32);
     l.s.m.bin(c, Bin::Or, lo, hi)
+}
+
+/// `ok`, and each part of a ray (origin xyz, direction xyz) one the host
+/// takes ([`Lower::ray_valid`]).
+fn parts_valid(m: &mut Module, c: usize, strict: bool, mut ok: V, parts: &[V]) -> V {
+    if strict {
+        let (exponent, zero, int) = (m.i32(0x7F80_0000), m.i32(0), m.int(32));
+        let mut direction = zero;
+        for (k, &x) in parts.iter().enumerate() {
+            let bits = m.cast(c, Cast::Bitcast, x, int);
+            let e = m.bin(c, Bin::And, bits, exponent);
+            let finite = m.cmp(c, pred::NE, e, exponent);
+            ok = m.bin(c, Bin::And, ok, finite);
+            if k >= 3 {
+                direction = m.bin(c, Bin::Or, direction, e);
+            }
+        }
+        let moves = m.cmp(c, pred::NE, direction, zero);
+        return m.bin(c, Bin::And, ok, moves);
+    }
+    for &x in parts {
+        let ordered = m.cmp(c, pred::ORD, x, x);
+        ok = m.bin(c, Bin::And, ok, ordered);
+    }
+    ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Module, V, parts_valid, pred};
+
+    const GOOD: [f32; 6] = [1.0, -2.0, 3.0, 0.0, 0.0, -1.0];
+
+    /// The check of a ray whose parts are constants.
+    fn check(strict: bool, ray: [f32; 6]) -> (Module, V) {
+        let mut m = Module::default();
+        let (c, ok) = (m.new_block(), m.bool(true));
+        let parts = ray.map(|x| m.f32(x.to_bits()));
+        let v = parts_valid(&mut m, c, strict, ok, &parts);
+        (m, v)
+    }
+
+    #[test]
+    fn a_strict_ray_is_finite_and_has_a_direction() {
+        let traced = |ray| {
+            let (m, v) = check(true, ray);
+            m.constant_value(v)
+        };
+        assert_eq!(traced(GOOD), Some(1));
+        assert_eq!(traced([0.0, 0.0, f32::MAX, f32::MIN_POSITIVE, 0.0, 0.0]), Some(1));
+        for bad in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            for k in 0..6 {
+                let mut ray = GOOD;
+                ray[k] = bad;
+                assert_eq!(traced(ray), Some(0), "{bad} in part {k}");
+            }
+        }
+        // The largest denormal counts as zero.
+        for none in [0.0, -0.0, f32::from_bits(0x007F_FFFF)] {
+            assert_eq!(traced([1.0, 2.0, 3.0, none, none, none]), Some(0), "direction {none:e}");
+        }
+    }
+
+    /// Off, the parts are compared as floats; on, only their bits are read.
+    #[test]
+    fn only_the_strict_check_reads_the_exponent() {
+        for strict in [false, true] {
+            let (m, v) = check(strict, GOOD);
+            let ordered = m.describe(v, 16).matches(&format!("Cmp{}(", pred::ORD)).count();
+            assert_eq!((ordered, m.has_i32_const(0x7F80_0000)), if strict { (0, true) } else { (6, false) });
+        }
+    }
 }
