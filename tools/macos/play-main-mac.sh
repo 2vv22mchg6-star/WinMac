@@ -360,7 +360,13 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   d WINMAC_METAL4_CMD 1
   d WINMAC_MTL4_BLIT_COALESCE 2
   d WINMAC_MTL4_FX 1
-  d WINMAC_METAL_MTL4_COMPILER 1
+  # On macOS 26 the Metal 4 pipeline compiler ended the game at the start with a divide by zero inside Metal (#484, M4,
+  # Apple family 9: starts with 0), so the Metal 3 compiler is kept there. sw_vers can name macOS 26 "16".
+  macos_major=$(sw_vers -productVersion 2>/dev/null || true); macos_major=${macos_major%%.*}
+  case "$macos_major" in
+    16|26) d WINMAC_METAL_MTL4_COMPILER 0 ;;
+    *) d WINMAC_METAL_MTL4_COMPILER 1 ;;
+  esac
   d WINMAC_METAL_FWD_PROGRESS 2
   d WINMAC_METAL_CONTENTION_RELIEF 1
   # Converter: no bounds checks (already off on family 10) and no inserted loop yields. On families 7 and 8 a stray
