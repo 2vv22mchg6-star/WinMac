@@ -4349,7 +4349,7 @@ enum {
                      // (texture, level | slice << 16, load | store << 8, clear value), width,
                      // height, samples, layers. Load: 0 load, 1 clear, 2 don't care. Store: 0
                      // store, 1 don't care.
-    K_END_PASS = 6,  // (nothing)
+    K_END_PASS = 6,  // (nothing), or 1: programs in the pass may have written title memory
     K_RENDER_PIPELINE = 7, // pipeline, depth-stencil state (0: none)
     K_RASTER = 8,    // cull, winding, fill, depth bias, slope, clamp (float bits), depth clip mode
     K_VIEWPORTS = 9, // count, then x | y << 32, width | height << 32, near | far << 32 (float bits) each

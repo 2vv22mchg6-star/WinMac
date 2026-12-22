@@ -18,6 +18,26 @@
 #define M4_CE_ALL3 (MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure)
 #define M4_ALL_RENDER (MTLStageVertex | MTLStageFragment | MTLStageObject | MTLStageMesh)
 
+// Title memory often has more than one GPU address: the wrap of a commit, and the buffer of a span over several commits
+// (crates/winmac-gpu/src/metal/memory.rs), are separate MTLBuffers over the same pages. A write through one stays unseen
+// through the other behind MTL4VisibilityOptionDevice or a fence alone (measured on Apple10). ResourceAlias makes it seen.
+// Without it CS_PackInstances read the instance counts from before the cull that a barrier had it wait for, and trees and
+// small props lost their shadows in a quarter of the frames.
+// WINMAC_MTL4_ALIAS_VISIBILITY=0 turns it off.
+static int mtl4_alias_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("WINMAC_MTL4_ALIAS_VISIBILITY");
+        on = !(e && !strcmp(e, "0"));
+    }
+    return on;
+}
+// Work whose writes no encoder since has made visible at other addresses: compute, blit or build work that ended an
+// encoder; and render passes with programs that write buffers (the title's light and fog grids), once for the compute
+// encoder and once for the render pass that comes next.
+static int mtl4_alias_due = 0, mtl4_alias_due_render = 0, mtl4_alias_due_pass = 0;
+
 static void mtl4_dispatch_clamp_batch(
     id<MTL4ComputeCommandEncoder> ce4, id<MTL4ArgumentTable> at_c,
     id<MTLBuffer> scratch, u64 jobs_off, u64 n_jobs) API_AVAILABLE(macos(26.0))
@@ -194,6 +214,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         const int blit_coal = mtl4_blit_coalesce_mode();
         const int tbdr_pipe = mtl4_tbdr_pipe_on();
         const int mesh_war = mtl4_mesh_war_mode();
+        const MTL4VisibilityOptions alias_vis = mtl4_alias_on() ? MTL4VisibilityOptionResourceAlias : 0;
         const int rt_split = mtl4_rt_split_n();
         const int gt_level = gt_env_level();
         const int gt_split = (gt_level >= 2);
@@ -498,6 +519,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         [ce4 updateFence:mtl4_fence afterEncoderStages:M4_CE_ALL3]; \
         [ce4 endEncoding]; \
         ce4 = nil; \
+        mtl4_alias_due = 1; \
         mtl4_rfence_armed = 0; \
         mtl4_last_was_render = 0; \
         if (gt4_heap && gt_cur) { \
@@ -528,7 +550,12 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         if (mtl4_need_queue_bar || atomic_exchange(&mtl4_post_fault_bar, 0)) { \
             [ce4 barrierAfterQueueStages:MTLStageAll beforeStages:M4_CE_ALL3 \
                        visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias]; \
-            mtl4_need_queue_bar = 0; \
+            mtl4_need_queue_bar = 0; mtl4_alias_due = 0; mtl4_alias_due_render = 0; \
+        } \
+        if (alias_vis && (mtl4_alias_due || mtl4_alias_due_render)) { \
+            [ce4 barrierAfterQueueStages:M4_CE_ALL3 | (mtl4_alias_due_render ? M4_ALL_RENDER : 0) beforeStages:M4_CE_ALL3 \
+                       visibilityOptions:MTL4VisibilityOptionDevice | alias_vis]; \
+            mtl4_alias_due = 0; mtl4_alias_due_render = 0; \
         } \
         ce4_stages_dirty = 0; ce4_bar_disp = 0; ce4_bar_blit = 0; ce4_bar_accel = 0; \
         ce4_vis_disp = 0; ce4_vis_blit = 0; ce4_vis_accel = 0; render_bar_pending = 0; M4_BLIT_RESET(); \
@@ -540,7 +567,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     MTLStages _x = ce4_stages_dirty & (MTLStageBlit | MTLStageAccelerationStructure); \
     MTLStages _w = ce4_bar_disp | _x; \
     if (_w) { \
-        MTL4VisibilityOptions _v = (_x || ce4_vis_disp) ? MTL4VisibilityOptionDevice : MTL4VisibilityOptionNone; \
+        MTL4VisibilityOptions _v = (_x || ce4_vis_disp) ? (MTL4VisibilityOptionDevice | alias_vis) : MTL4VisibilityOptionNone; \
         [ce4 barrierAfterEncoderStages:_w \
                    beforeEncoderStages:MTLStageDispatch \
                      visibilityOptions:_v]; \
@@ -556,7 +583,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     MTLStages _x = ce4_stages_dirty & (MTLStageDispatch | MTLStageAccelerationStructure); \
     MTLStages _w = ce4_bar_blit | _x; \
     if (_w) { \
-        MTL4VisibilityOptions _v = (_x || ce4_vis_blit) ? MTL4VisibilityOptionDevice : MTL4VisibilityOptionNone; \
+        MTL4VisibilityOptions _v = (_x || ce4_vis_blit) ? (MTL4VisibilityOptionDevice | alias_vis) : MTL4VisibilityOptionNone; \
         [ce4 barrierAfterEncoderStages:_w \
                    beforeEncoderStages:MTLStageBlit \
                      visibilityOptions:_v]; \
@@ -573,7 +600,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     MTLStages _x = ce4_stages_dirty & (MTLStageDispatch | MTLStageBlit); \
     MTLStages _w = ce4_bar_accel | _x; \
     if (_w) { \
-        MTL4VisibilityOptions _v = (_x || ce4_vis_accel) ? MTL4VisibilityOptionDevice : MTL4VisibilityOptionNone; \
+        MTL4VisibilityOptions _v = (_x || ce4_vis_accel) ? (MTL4VisibilityOptionDevice | alias_vis) : MTL4VisibilityOptionNone; \
         [ce4 barrierAfterEncoderStages:_w \
                    beforeEncoderStages:MTLStageAccelerationStructure \
                      visibilityOptions:_v]; \
@@ -858,6 +885,10 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             r4 = [cb4 renderCommandEncoderWithDescriptor:reopen];
                             if (!r4) { ok = 0; break; }
                             [r4 waitForFence:mtl4_fence beforeEncoderStages:M4_ALL_RENDER];
+                            if (alias_vis) {
+                                [r4 barrierAfterQueueStages:M4_ALL_RENDER beforeStages:M4_ALL_RENDER
+                                          visibilityOptions:MTL4VisibilityOptionDevice | alias_vis];
+                            }
                             pass_waited_all_render = 1;
                             [r4 setArgumentTable:at_r0 atStages:MTLRenderStageVertex];
                             [r4 setArgumentTable:at_r1 atStages:MTLRenderStageFragment];
@@ -1128,7 +1159,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             if (compute_dirty) {
                                 [ce4 barrierAfterEncoderStages:MTLStageDispatch
                                            beforeEncoderStages:MTLStageDispatch
-                                             visibilityOptions:MTL4VisibilityOptionDevice];
+                                             visibilityOptions:MTL4VisibilityOptionDevice | alias_vis];
                                 compute_dirty = 0;
                             }
                             mtl4_dispatch_clamp_batch(ce4, at_c, scratch, jobs_off, ji);
@@ -1489,7 +1520,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                         if (compute_dirty) {
                             [ce4 barrierAfterEncoderStages:MTLStageDispatch
                                        beforeEncoderStages:MTLStageDispatch
-                                         visibilityOptions:MTL4VisibilityOptionDevice];
+                                         visibilityOptions:MTL4VisibilityOptionDevice | alias_vis];
                             compute_dirty = 0;
                         }
                         mtl4_dispatch_clamp_batch(ce4, at_c, scratch, jobs_off, ji);
@@ -1511,7 +1542,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             if (!ok) break;
                             [ce4 barrierAfterEncoderStages:MTLStageDispatch
                                        beforeEncoderStages:MTLStageDispatch
-                                         visibilityOptions:MTL4VisibilityOptionDevice];
+                                         visibilityOptions:MTL4VisibilityOptionDevice | alias_vis];
                             for (u64 i = at + len, k = indirect_seen; i < a->words;) {
                                 u64 h = w[i], l = (h >> 16) & 0xffff;
                                 if (l == 0 || (h & 0xffff) == K_END_PASS || (h & 0xffff) == K_PASS) break;
@@ -1614,6 +1645,12 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     [r4 barrierAfterQueueStages:MTLStageAll beforeStages:M4_ALL_RENDER
                               visibilityOptions:MTL4VisibilityOptionDevice | MTL4VisibilityOptionResourceAlias];
                     mtl4_need_queue_bar = 0;
+                    mtl4_alias_due = 0; mtl4_alias_due_pass = 0;
+                }
+                if (alias_vis && (mtl4_alias_due || mtl4_alias_due_pass)) {
+                    [r4 barrierAfterQueueStages:M4_CE_ALL3 | (mtl4_alias_due_pass ? M4_ALL_RENDER : 0) beforeStages:M4_ALL_RENDER
+                              visibilityOptions:MTL4VisibilityOptionDevice | alias_vis];
+                    mtl4_alias_due = 0; mtl4_alias_due_pass = 0;
                 }
                 [r4 setArgumentTable:at_r0 atStages:MTLRenderStageVertex];
                 [r4 setArgumentTable:at_r1 atStages:MTLRenderStageFragment];
@@ -1635,6 +1672,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             case K_END_PASS:
                 if (cur_begin) { prev_begin = cur_begin; adj = 1; }
                 M4_END_R4();
+                if (len > 1 && o[0]) mtl4_alias_due_render = mtl4_alias_due_pass = 1;
                 break;
             case K_RENDER_PIPELINE:
                 if (len != 3 || !r4) { ok = 0; break; }
