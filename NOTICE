@@ -46,7 +46,7 @@ belong to their owners.
 ----------------------------------------------------------------------
 AMD FidelityFX SDK 1.1.4 (optical flow)
 
-tools/metal/fg-projection/settle.h (FG_FLOW_SOURCE): the block search, vector median,
+tools/metal/bridge/fg-settle-source.h (FG_FLOW_SOURCE): the block search, vector median,
 upscale, half-time field and scene-change measure are rewritten for Metal from it.
 
 Copyright (C) 2024 Advanced Micro Devices, Inc.

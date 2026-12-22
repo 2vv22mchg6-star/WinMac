@@ -7,7 +7,7 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
-#include "settle.h"
+#include "../bridge/fg-settle-source.h" // there, as every header of that folder is tracked for a rebuild
 
 // Any size the launcher can ask for: 1280x720 to 3840x2160, drawn from 45% of it on a side, in nearly its shape (sides
 // are rounded to 16 pixels). The kernels take the sizes as numbers. The probe checks one of each kind.

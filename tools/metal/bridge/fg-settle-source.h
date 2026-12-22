@@ -1,4 +1,4 @@
-// Opt-in (WINMAC_METALFX_FG_SETTLE=1; Apple family 10, the Metal 4 presenter): the synthesis step of projected.h that
+// WINMAC_METALFX_FG_SETTLE=1 (the launcher sets it; Apple family 10, the Metal 4 presenter): the synthesis step of projected.h that
 // checks each motion against both real pictures, in place of wmSynthesize, MetalFX and the guards. A shadow or a lamp's
 // light stays with the car while its pixels carry the road's motion; a wire has motion in some of its pixels only. So where
 // the two ends of a motion do not show the same thing it tries none, what the pictures themselves say (optical flow), and
