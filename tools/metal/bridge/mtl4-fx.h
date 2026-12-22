@@ -1131,7 +1131,7 @@ static BOOL present_mtl4_body_impl(
             BOOL edge = edge_pso && disp_risky && !disp_projected && disp_depth_tex && disp_motion_tex;
             id<MTLRenderPipelineState> moved = split ? fg_moved_split_pipeline : fg_moved_pipeline;
             if (!disp_depth_tex || !disp_motion_tex) moved = nil;
-            uint32_t linear = (filter == 1);
+            uint32_t linear = filter != 0; // MetalFX too: read nearest, the frames around it press their pixel steps into the scaled one
             [ienc setRenderPipelineState:moved ?: edge ? edge_pso : guard_pso];
             if (edge || moved) {
                 float params[4] = { disp_mv_sx, disp_mv_sy, (float)disp_depth_rev, edge ? 1.0f : 0.0f };

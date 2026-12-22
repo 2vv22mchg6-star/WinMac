@@ -2700,7 +2700,7 @@ static NTSTATUS present(void *p)
                                     BOOL edge = edge_pso && risky && !projected;
                                     id<MTLRenderPipelineState> moved = split ? fg_moved_split_pipeline : fg_moved_pipeline;
                                     replayGuard = !split && !iscaled && !edge && !moved;
-                                    uint32_t linear = filter == 1;
+                                    uint32_t linear = filter != 0; // (mtl4-fx.h)
                                     [ienc setRenderPipelineState:moved ?: edge ? edge_pso : guard_pso];
                                     if (edge || moved) {
                                         float params[4] = {mv_sx, mv_sy, fg_snap_depth_rev, edge};
