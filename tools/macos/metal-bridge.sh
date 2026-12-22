@@ -2693,17 +2693,18 @@ static NTSTATUS present(void *p)
                                 id<MTLRenderPipelineState> edge_pso = split ? fg_edge_split_pipeline : fg_edge_pipeline;
                                 if (guard_pso && !reset_fg && (!split || src)) {
                                     BOOL edge = edge_pso && risky && !projected;
-                                    replayGuard = !split && !iscaled && !edge;
+                                    id<MTLRenderPipelineState> moved = split ? fg_moved_split_pipeline : fg_moved_pipeline;
+                                    replayGuard = !split && !iscaled && !edge && !moved;
                                     uint32_t linear = filter == 1;
-                                    [ienc setRenderPipelineState:edge ? edge_pso : guard_pso];
-                                    if (edge) {
-                                        float params[4] = {mv_sx, mv_sy, fg_snap_depth_rev, 0};
+                                    [ienc setRenderPipelineState:moved ?: edge ? edge_pso : guard_pso];
+                                    if (edge || moved) {
+                                        float params[4] = {mv_sx, mv_sy, fg_snap_depth_rev, edge};
                                         [ienc setFragmentTexture:fg_motion_snap atIndex:3];
                                         [ienc setFragmentTexture:fg_depth_r32f atIndex:4];
                                         if (split) [ienc setFragmentTexture:src atIndex:5];
                                         [ienc setFragmentBytes:params length:sizeof(params) atIndex:1];
                                         static dispatch_once_t notice;
-                                        dispatch_once(&notice, ^{
+                                        if (edge) dispatch_once(&notice, ^{
                                             fprintf(stderr, "winmac_metal: FG motion edge guard active\n");
                                         });
                                     } else if (split) {

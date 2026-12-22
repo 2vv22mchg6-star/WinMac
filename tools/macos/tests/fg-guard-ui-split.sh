@@ -15,6 +15,8 @@ grep -q 'fg_guard_split_pipeline' "$ROOT/tools/macos/metal-bridge.sh"
 grep -q 'fg_edge_split_pipeline' "$ROOT/tools/macos/metal-bridge.sh"
 grep -q 'fg_guard_split_pipeline' "$ROOT/tools/metal/bridge/mtl4-fx.h"
 grep -q 'fg_edge_split_pipeline' "$ROOT/tools/metal/bridge/mtl4-fx.h"
+grep -q 'fg_moved_split_pipeline' "$ROOT/tools/macos/metal-bridge.sh"
+grep -q 'fg_moved_split_pipeline' "$ROOT/tools/metal/bridge/mtl4-fx.h"
 ! grep -q 'fg_guard_pipeline && !reset_fg && !split' "$ROOT/tools/macos/metal-bridge.sh"
 ! grep -q 'fg_guard_pipeline && !disp_reset_fg && !split' "$ROOT/tools/metal/bridge/mtl4-fx.h"
 
@@ -227,6 +229,62 @@ int main(void) {
             check(read_px(out_px, W, 1, 1) >= 90 && read_px(out_px, W, 1, 1) <= 94, "edge split did not clamp scene halo");
             check(read_px(out_px, W, 5, 1) == 250, "edge split altered bright HUD pixel");
             check(read_px(out_px, W, 1, 5) == 140, "edge split altered translucent dark HUD pixel");
+        }
+
+        // Test 4: fg_moved_split_fragment on a dark road moving 40 pixels a frame.
+        //  - row 8: red light that stays in place (a car's, on the road), torn in the made picture: put back
+        //  - row 24: a lamp that moved with the road, halfway in the made picture and in neither real one there: kept
+        {
+            pd.fragmentFunction = [lib newFunctionWithName:@"fg_moved_split_fragment"];
+            id<MTLRenderPipelineState> pso_moved = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+            check(pso_moved != nil, "fg_moved_split_fragment PSO failed");
+            enum { BW = 192, BH = 32 };
+            static uint8_t px[3][BW * BH * 4]; // before, made, after
+            static float mv[BW * BH * 2], dp[BW * BH];
+            for (int i = 0; i < BW * BH; ++i) { mv[2 * i] = 40; mv[2 * i + 1] = 0; dp[i] = 0.5f; }
+            for (int k = 0; k < 3; ++k) for (int y = 0; y < BH; ++y) for (int x = 0; x < BW; ++x) {
+                uint8_t *p = px[k] + (y * BW + x) * 4;
+                p[0] = p[1] = p[2] = 10; p[3] = 255; // B G R A
+                if (y < 16 && x >= 60 && x < 130 && !(k == 1 && x >= 90 && x < 100)) p[2] = 80;
+                int lamp = 120 - 20 * k; // the motion is from the picture after back to the one before
+                if (y >= 16 && x >= lamp && x < lamp + 8) { p[1] = 60; p[2] = 250; }
+            }
+            id<MTLTexture> t[3], t_mv = make_tex(dev, MTLPixelFormatRG32Float, BW, BH, MTLTextureUsageShaderRead);
+            id<MTLTexture> t_dp = make_tex(dev, MTLPixelFormatR32Float, BW, BH, MTLTextureUsageShaderRead);
+            id<MTLTexture> t_big = make_tex(dev, MTLPixelFormatBGRA8Unorm, BW, BH, MTLTextureUsageRenderTarget);
+            MTLRegion all = MTLRegionMake2D(0, 0, BW, BH);
+            for (int k = 0; k < 3; ++k) {
+                t[k] = make_tex(dev, MTLPixelFormatBGRA8Unorm, BW, BH, MTLTextureUsageShaderRead);
+                [t[k] replaceRegion:all mipmapLevel:0 withBytes:px[k] bytesPerRow:BW * 4];
+            }
+            [t_mv replaceRegion:all mipmapLevel:0 withBytes:mv bytesPerRow:BW * 8];
+            [t_dp replaceRegion:all mipmapLevel:0 withBytes:dp bytesPerRow:BW * 4];
+            uint32_t linear = 0;
+            float params[4] = { 1.0f, 1.0f, 1.0f, 0.0f };
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = t_big;
+            rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+            [enc setRenderPipelineState:pso_moved];
+            [enc setFragmentTexture:t[1] atIndex:0];
+            [enc setFragmentTexture:t[0] atIndex:1];
+            [enc setFragmentTexture:t[2] atIndex:2];
+            [enc setFragmentTexture:t_mv atIndex:3];
+            [enc setFragmentTexture:t_dp atIndex:4];
+            [enc setFragmentTexture:t[2] atIndex:5];
+            [enc setFragmentBytes:&linear length:sizeof(linear) atIndex:0];
+            [enc setFragmentBytes:params length:sizeof(params) atIndex:1];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            check(cb.status == MTLCommandBufferStatusCompleted, "moved split CB failed");
+            static uint8_t got[BW * BH * 4];
+            [t_big getBytes:got bytesPerRow:BW * 4 fromRegion:all mipmapLevel:0];
+            check(got[(8 * BW + 95) * 4 + 2] >= 70, "a tear in red light on the road was left");
+            check(got[(24 * BW + 103) * 4 + 2] >= 240, "a lamp that moved was erased");
         }
 
         printf("fg-guard-ui-split: ok\n");

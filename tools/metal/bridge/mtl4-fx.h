@@ -1123,10 +1123,12 @@ static BOOL present_mtl4_body_impl(
         id<MTLRenderPipelineState> edge_pso = split ? fg_edge_split_pipeline : fg_edge_pipeline;
         if (guard_pso && !disp_reset_fg && (!split || src)) {
             BOOL edge = edge_pso && disp_risky && !disp_projected && disp_depth_tex && disp_motion_tex;
+            id<MTLRenderPipelineState> moved = split ? fg_moved_split_pipeline : fg_moved_pipeline;
+            if (!disp_depth_tex || !disp_motion_tex) moved = nil;
             uint32_t linear = (filter == 1);
-            [ienc setRenderPipelineState:edge ? edge_pso : guard_pso];
-            if (edge) {
-                float params[4] = { disp_mv_sx, disp_mv_sy, (float)disp_depth_rev, 0.0f };
+            [ienc setRenderPipelineState:moved ?: edge ? edge_pso : guard_pso];
+            if (edge || moved) {
+                float params[4] = { disp_mv_sx, disp_mv_sy, (float)disp_depth_rev, edge ? 1.0f : 0.0f };
                 [at_f setTexture:disp_motion_tex.gpuResourceID atIndex:3];
                 [at_f setTexture:disp_depth_tex.gpuResourceID atIndex:4];
                 if (split) [at_f setTexture:src.gpuResourceID atIndex:5];
@@ -1134,7 +1136,7 @@ static BOOL present_mtl4_body_impl(
                 [disp_i_retain addObject:disp_depth_tex];
                 [disp_i_retain addObject:disp_motion_tex];
                 static dispatch_once_t m4_edge_notice;
-                dispatch_once(&m4_edge_notice, ^{
+                if (edge) dispatch_once(&m4_edge_notice, ^{
                     fprintf(stderr, "winmac_metal: FG motion edge guard active (mtl4)\n");
                 });
             } else if (split) {
