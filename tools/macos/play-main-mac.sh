@@ -212,7 +212,8 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # Shared buffer heaps of 32 MiB in place of 256. A new heap is wired when the set is committed, on the submit thread or
   # with its lock held, and the frame waits: 46 ms on average for 256 MiB, 8 for 64, 4 for 32 (Apple family 10, 24 GB
   # M5 Pro, the same 7 minutes over the map each; longest wait 57, 25 and 16 ms). Other families are not measured.
-  d WINMAC_METAL_BUF_HEAP_MB 32
+  # The 16gb set has 64: on a 16 GB M5 Air 32 cut the waits too, and ran slower (18.2 against 15.6 fps, two rounds).
+  if [ "${WINMAC_SET:-}" = 16gb ]; then d WINMAC_METAL_BUF_HEAP_MB 64; else d WINMAC_METAL_BUF_HEAP_MB 32; fi
   # Title commits of 64 MiB or more are wrapped as 32 MiB steps made resident only once used, so memory the title
   # commits and never writes is not wired (wired memory 15.9 -> 14.3 GiB, far fewer memory-pressure warnings). 0 turns it off.
   d WINMAC_METAL_LAZY_RESIDENCY 1
