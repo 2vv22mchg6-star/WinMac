@@ -113,9 +113,9 @@ static id<MTLRenderPipelineState> wire_overlay_pipeline(id<MTLFunction> first, i
     return p;
 }
 
-// K_WIRE_RESOLVE: darkens the output toward the wire colour by the coverage. The coverage was drawn with the
-// upscaler's jitter: output pixel p is at p + shift in it (read bilinearly), and at (p + shift + 0.5) * scale
-// in the scene depth, whose nearest of the 4 texels around hides the wire (reversed: k a factor, else an
+// K_WIRE_RESOLVE: darkens the output toward the wire colour by the coverage. Output pixel p is at p + shift in
+// the coverage (read bilinearly; 0 when it was drawn without the upscaler's jitter) and at (p + look + 0.5) * scale
+// in the scene depth, which has the jitter, and whose nearest of the 4 texels around hides the wire (reversed: k a factor, else an
 // absolute bias). Blending is in tone-mapped
 // (Reinhard, v / (1 + v)) space so sub-pixel edges against bright linear HDR sky stay smooth after the
 // title's tone mapping. The output is float, or RGB9E5 packed in R32Uint (MetalFX's).
@@ -123,7 +123,7 @@ static const char *WIRE_RESOLVE_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
     "struct P { uint2 size; float gain; float k; packed_float3 color; uint reversed; float2 shift; float2 scale;\n"
-    "    depth2d<float, access::read> depth; };\n"
+    "    depth2d<float, access::read> depth; float2 look; };\n"
     "static inline float covered(texture2d<half, access::read> cov, texture2d<float, access::read> wire,\n"
     "    constant P &a, uint2 p) {\n"
     "    float2 q = float2(p) + a.shift, f = fract(q);\n"
@@ -138,7 +138,7 @@ static const char *WIRE_RESOLVE_SOURCE =
     "    }\n"
     "    c = saturate(c * a.gain);\n"
     "    if (c <= 0.0f) return 0.0f;\n"
-    "    int2 base = int2(floor((q + 0.5f) * a.scale - 0.5f));\n"
+    "    int2 base = int2(floor((float2(p) + a.look + 0.5f) * a.scale - 0.5f));\n"
     "    int2 hi = int2(int(a.depth.get_width()) - 1, int(a.depth.get_height()) - 1);\n"
     "    float scene = a.reversed ? 0.0f : 1.0f;\n"
     "    for (int i = 0; i < 4; i++) {\n"
@@ -194,10 +194,10 @@ static const char *WIRE_RESOLVE_SOURCE =
     "    dst.write(uint4(pack_rgb9e5(v), 0u, 0u, 0u), p);\n"
     "}\n";
 
-struct wire_resolve_params { uint32_t size[2]; float gain, k; float color[3]; uint32_t reversed; float shift[2], scale[2]; u64 depth; };
+struct wire_resolve_params { uint32_t size[2]; float gain, k; float color[3]; uint32_t reversed; float shift[2], scale[2]; u64 depth; float look[2]; };
 
 // From K_WIRE_RESOLVE's operands `o`: coverage, wire depth and output textures, width | height << 32,
-// gain | k, red | green, blue | reversed, shift, scale (float bits), the scene depth's resource id.
+// gain | k, red | green, blue | reversed, shift, scale (float bits), the scene depth's resource id, look.
 static struct wire_resolve_params wire_resolve_args(const u64 *o)
 {
     struct wire_resolve_params wp = { .depth = o[9] };
@@ -205,6 +205,7 @@ static struct wire_resolve_params wire_resolve_args(const u64 *o)
     memcpy(&wp.gain, &o[4], 8);
     memcpy(wp.color, &o[5], 16);
     memcpy(wp.shift, &o[7], 16);
+    memcpy(wp.look, &o[10], 8);
     return wp;
 }
 

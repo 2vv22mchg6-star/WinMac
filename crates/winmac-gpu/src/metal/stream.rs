@@ -170,6 +170,8 @@ pub(crate) struct WireResolve {
     pub(crate) reversed: bool,
     /// Where an output pixel is in the coverage, in output pixels from itself.
     pub(crate) shift: [f32; 2],
+    /// Where it is in the scene depth, likewise.
+    pub(crate) look: [f32; 2],
     /// Scene depth texels per output pixel.
     pub(crate) scale: [f32; 2],
     pub(crate) depth_resource_id: u64,
@@ -822,6 +824,7 @@ impl Stream {
                 pair(r.shift[0], r.shift[1]),
                 pair(r.scale[0], r.scale[1]),
                 r.depth_resource_id,
+                pair(r.look[0], r.look[1]),
             ],
         );
     }

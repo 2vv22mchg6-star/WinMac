@@ -2440,7 +2440,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             }
             case K_WIRE_RESOLVE: {
                 // WINMAC_WIRE_OVERLAY (wire-overlay.h): darkens the upscaled output by the wire coverage.
-                if (len != 11) { ok = 0; break; }
+                if (len != 12) { ok = 0; break; }
                 id<MTLTexture> cov_tex = o[0] ? OBJ(o[0]) : nil;
                 id<MTLTexture> wire_tex = o[1] ? OBJ(o[1]) : nil;
                 id<MTLTexture> dst_tex = o[2] ? OBJ(o[2]) : nil;

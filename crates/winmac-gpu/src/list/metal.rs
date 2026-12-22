@@ -235,8 +235,8 @@ pub(crate) struct Segment {
     /// was recorded (0: no commands yet). When unchanged at submission and
     /// `!pins.had_miss`, no title address in `stream` could have moved.
     pub(crate) move_epoch: u64,
-    /// `WINMAC_WIRE_OVERLAY`: it draws wire coverage, into targets of this size.
-    pub(crate) wire_cover: Option<[u32; 2]>,
+    /// `WINMAC_WIRE_OVERLAY`: it draws wire coverage, into these targets.
+    pub(crate) wire_cover: Option<crate::metal::wire_overlay::Cover>,
     /// `WINMAC_WIRE_OVERLAY`: it ends with an upscale; the frame's wire coverage darkens its output.
     pub(crate) wire_resolve: Option<crate::metal::wire_overlay::Target>,
 }
@@ -698,8 +698,8 @@ impl Recording {
             // `WINMAC_WIRE_OVERLAY`: the pass's wires, while what their draws read is still theirs.
             if !self.pass_wires.is_empty() {
                 let wires = std::mem::take(&mut self.pass_wires);
-                if let Some(size) = crate::metal::wire_overlay::cover(&mut self.current.stream, &wires) {
-                    self.current.wire_cover = Some(size);
+                if let Some(cover) = crate::metal::wire_overlay::cover(&mut self.current.stream, &wires) {
+                    self.current.wire_cover = Some(self.current.wire_cover.map_or(cover, |first| first.joined(cover)));
                 }
             }
         }
@@ -2599,6 +2599,7 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
             && depth.as_ref().is_some_and(|d| d.usage & 1 != 0 && d.resource_id != 0)
             && target.usage & 3 == 3;
         if wire_resolve && let Some(ref d) = depth {
+            crate::metal::wire_overlay::upscaled(desc.jitter);
             r.current.wire_resolve = Some(crate::metal::wire_overlay::Target {
                 dst: target.handle,
                 depth_resource_id: d.resource_id,
