@@ -2671,7 +2671,7 @@ static NTSTATUS present(void *p)
                                 if (guard_pso && !reset_fg && (!split || src)) {
                                     BOOL edge = edge_pso && risky && !projected;
                                     replayGuard = !split && !iscaled && !edge;
-                                    uint32_t linear = filter == 1;
+                                    uint32_t linear = filter != 0; // (mtl4-fx.h)
                                     [ienc setRenderPipelineState:edge ? edge_pso : guard_pso];
                                     if (edge) {
                                         float params[4] = {mv_sx, mv_sy, fg_snap_depth_rev, 0};
