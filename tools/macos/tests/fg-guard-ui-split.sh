@@ -69,6 +69,18 @@ int main(void) {
             return 1;
         }
 
+        // The default language follows the process: native ARM64 Wine gets an older one than this test. A present shader
+        // that does not compile there is a black screen.
+        for (NSNumber *v in @[@(MTLLanguageVersion2_3), @(MTLLanguageVersion2_4), @(MTLLanguageVersion3_0), @(MTLLanguageVersion3_1), @(MTLLanguageVersion3_2)]) {
+            MTLCompileOptions *o = [MTLCompileOptions new];
+            o.languageVersion = (MTLLanguageVersion)v.unsignedIntegerValue;
+            if (![dev newLibraryWithSource:PRESENT_SOURCE options:o error:&err]) {
+                fprintf(stderr, "fg-guard-ui-split: present shaders in Metal %lu.%lu: %s\n", (unsigned long)(o.languageVersion >> 16),
+                        (unsigned long)(o.languageVersion & 0xffff), err.localizedDescription.UTF8String);
+                return 1;
+            }
+        }
+
         MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
         pd.vertexFunction = [lib newFunctionWithName:@"present_vertex"];
         pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
