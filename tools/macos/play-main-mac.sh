@@ -322,7 +322,12 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # Spacing is on by default only on Apple family 10, where it was measured with projection. On an M4 Max (family 9,
   # MetalFX interpolation, #250) it held pacing at 50 ms / 20 fps for a whole session with 34.9 ms frames otherwise;
   # other GPUs keep it off unless WINMAC_METALFX_FG_SPACING=1 is set.
-  fg_family=$("$(dirname "$0")/../../target/metal/gpu-family" 2> /dev/null) || fg_family=0
+  # tools/macos/setup-arm64.sh alone makes no target/metal, only the ARM64 bridge's folder: the same program is in there.
+  fg_family=0
+  for fg_dir in metal metal-arm64; do
+    fg_family=$("$(dirname "$0")/../../target/$fg_dir/gpu-family" 2> /dev/null) && break
+    fg_family=0
+  done
   if [ "$fg_family" = 1010 ]; then d WINMAC_METALFX_FG_SPACING 1; else d WINMAC_METALFX_FG_SPACING 0; fi
   # 64-bit image maxima and minima (the title's hair and alpha prepasses) as Metal's own texture atomics, which Apple
   # family 9 and later have, in place of locks in the shader. A thread at a held lock spins up to 4 million times: in a

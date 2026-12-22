@@ -26,4 +26,10 @@ for family in 1007 1008 ''; do test "$(launch "$family")" = unset; done
 for family in 1009 1010 1011; do test "$(launch "$family")" = 1; done
 test "$(launch 1010 WINMAC_NATIVE_ATOMICS=0)" = 0
 test "$(launch 1008 WINMAC_NATIVE_ATOMICS=1)" = 1
+# A Mac set up with setup-arm64.sh alone has the probe in the ARM64 bridge's folder only.
+mv "$dir/target/metal" "$dir/target/metal-arm64"
+test "$(launch 1010)" = 1
+test "$(launch 1008)" = unset
+rm -r "$dir/target/metal-arm64"
+test "$(launch 1010)" = unset
 echo "native-atomics-default: ok"
