@@ -9952,7 +9952,8 @@ impl<'a> Lower<'a> {
                     _ => self.s.m.i32(0),
                 });
             }
-            if wide && self.x.atomic_locks {
+            let native = self.x.mac.atomic_native && !cache.glc && matches!(op, "umax" | "umin");
+            if wide && self.x.atomic_locks && !native {
                 let compare = (code == u32::MAX).then(|| value_at(self, 1));
                 let h = self.handle(site, src, false, (kind | 0x1000 | 0x4000, 0x205))?;
                 // The umax reduction, before anything locks and

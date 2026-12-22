@@ -319,6 +319,12 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # other GPUs keep it off unless WINMAC_METALFX_FG_SPACING=1 is set.
   fg_family=$("$(dirname "$0")/../../target/metal/gpu-family" 2> /dev/null) || fg_family=0
   if [ "$fg_family" = 1010 ]; then d WINMAC_METALFX_FG_SPACING 1; else d WINMAC_METALFX_FG_SPACING 0; fi
+  # 64-bit image maxima and minima (the title's hair and alpha prepasses) as Metal's own texture atomics, which Apple
+  # family 9 and later have, in place of locks in the shader. A thread at a held lock spins up to 4 million times: in a
+  # crowd that was loading in, single GPU jobs of the hair raster took 130 to 450 ms (#366, #509, #512 look alike). The same saved
+  # work 40,000 times on Apple family 10 (M5 Pro): locks 27 times over 50 ms, 362 at most; atomics never over 7, the
+  # same picture. Family 9 not measured; families 7 and 8 keep the locks. 0 turns it off.
+  if [ "${fg_family:-0}" -ge 1009 ] 2> /dev/null; then d WINMAC_NATIVE_ATOMICS 1; fi
   # The translator's shorter 16-bit float roundings, the same bits as its default ones. Measured on Apple family 10
   # only (24 GB M5 Pro, 18 Dec 2026: hardware rays, FSR 4 Lite, 1920x1080, Balanced, frame generation off): GPU time
   # 30.4 -> 27.6 ms a frame standing still and 43.9 -> 41.2 ms looking at a crowd, no GPU error. On for every family

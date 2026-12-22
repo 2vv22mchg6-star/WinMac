@@ -387,6 +387,21 @@ pub(crate) fn uniform_strict() -> bool {
     })
 }
 
+/// Whether 64-bit image `umax` and `umin` with no old value asked for run as Metal's own texture atomics and not under
+/// locks (`winmac_shader::emit::Options::atomic_native`): `WINMAC_NATIVE_ATOMICS=1` on the native Metal backend (the
+/// launcher sets it on Apple family 9 and later, which has them). A lane at a held lock tries it 2^22 times: with the
+/// same input the title's hair raster took 0.4 ms, and now and then 60 to 360 ms.
+pub(crate) fn native_atomics() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_NATIVE_ATOMICS").ok().as_deref(), false) && crate::metal::on();
+        if on {
+            tracing::info!("WINMAC_NATIVE_ATOMICS=1: 64-bit image maxima and minima are Metal's own atomics, not locks");
+        }
+        on
+    })
+}
+
 /// Whether a first-lane read of a value that is the same in every lane of the console wave is the lane's own
 /// value outside halves too (`winmac_shader::emit::Options::uniform_first`): only with
 /// `WINMAC_UNIFORM_FIRST=1`. Fewer wave operations, and descriptor words that can be merged; it changes

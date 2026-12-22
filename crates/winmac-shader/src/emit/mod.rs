@@ -755,6 +755,11 @@ pub struct Options {
     /// stores (module notes, "Atomic locks"), for hosts that claim the
     /// 64-bit atomics and leave the texels untouched (D3DMetal).
     pub atomic_locks: bool,
+    /// With [`Options::atomic_locks`]: a 64-bit image `umax` or `umin` whose old value nothing asks for is the
+    /// host's own atomic all the same; the others (glc, `cmpswap`, `add`) stay under locks. For Metal, whose
+    /// 64-bit texture atomics are those two and give nothing back (Apple family 9 and later). The shader cache
+    /// keys on it. Mac.
+    pub atomic_native: bool,
     /// With [`Options::atomic_locks`]: every lane of a wave first tries its
     /// lock in [`ATOMIC_LOCK_ROUNDS`] rounds, and only lanes still not done
     /// take turns (module notes, "Atomic locks"). The translation differs,
@@ -1739,6 +1744,7 @@ fn emit_form_with(
             whole_wave_no_lds: options.halves_whole_wave_no_lds,
             uniform_strict: options.halves_uniform_strict,
             uniform_first: options.uniform_first,
+            atomic_native: options.atomic_native,
             halves_order: options.halves_order,
             fast_math: options.fast_math,
             fast_first: options.halves_fast_first,

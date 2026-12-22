@@ -619,6 +619,15 @@ pub(crate) fn translation_build(options: winmac_shader::emit::Options) -> &'stat
     } else {
         key
     };
+    // And 64-bit image maxima and minima as the host's own atomics (`WINMAC_NATIVE_ATOMICS=1`); off, nothing.
+    let key = if options.atomic_native {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"native atomics");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And first-lane reads of values the same in every lane taken as the lane's own
     // (`WINMAC_UNIFORM_FIRST=1`); off, nothing.
     let key = if options.uniform_first {
@@ -838,6 +847,7 @@ pub(crate) fn runtime_options() -> winmac_shader::emit::Options {
         thread_counts: false,
         halves_uniform_strict: crate::mac_switches::uniform_strict(),
         uniform_first: crate::mac_switches::uniform_first(),
+        atomic_native: atomic_locks() && crate::mac_switches::native_atomics(),
         halves_order: false,
         shader_clean: crate::mac_switches::shader_clean(),
         fast_math: crate::mac_switches::fast_math(),
