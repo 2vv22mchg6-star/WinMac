@@ -1461,7 +1461,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                     || kk == K_RT_POSITIONS || kk == K_SYNC_DEPTH || kk == K_AMBIENT
                                     || kk == K_TEMPORAL_UPSCALE || kk == K_SPATIAL_UPSCALE
                                     || kk == K_EXPAND_RECTS_INDIRECT || kk == K_DRAIN || kk == K_RESOLVE
-                                    || kk == K_CLEAR_RECT || kk == K_WIRE_RESOLVE) {
+                                    || kk == K_CLEAR_RECT || kk == K_WIRE_RESOLVE || kk == K_RAIN_RESOLVE) {
                                     break;
                                 }
                                 if (kk == K_BARRIER) {
@@ -2493,6 +2493,33 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                 ce4_stages_dirty |= MTLStageDispatch;
                 compute_dirty = 1;
+                break;
+            }
+            case K_RAIN_RESOLVE: {
+                // WINMAC_RAIN_LAYER (wire-overlay.h): the layer of the raindrops over the upscaled output.
+                if (len != 9) { ok = 0; break; }
+                id<MTLTexture> layer_tex = o[0] ? OBJ(o[0]) : nil;
+                id<MTLTexture> dst_tex = o[1] ? OBJ(o[1]) : nil;
+                id<MTLComputePipelineState> rp_pipe = dst_tex ? over_pipeline(1, dst_tex.pixelFormat == MTLPixelFormatR32Uint) : nil;
+                if (!layer_tex || !rp_pipe) break;
+                struct rain_resolve_params rp = rain_resolve_args(o);
+                M4_PREP_DISPATCH();
+                if (!ok) break;
+                if (compute_dirty) {
+                    [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                 visibilityOptions:MTL4VisibilityOptionDevice];
+                }
+                [ce4 setComputePipelineState:rp_pipe];
+                M4_RESET_C();
+                [at_c setTexture:layer_tex.gpuResourceID atIndex:0];
+                [at_c setTexture:dst_tex.gpuResourceID atIndex:1];
+                [at_c setAddress:M4_TLAB(&rp, sizeof(rp)) atIndex:0];
+                [ce4 dispatchThreadgroups:MTLSizeMake((rp.size[0] + 7) / 8, (rp.size[1] + 7) / 8, 1)
+                    threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                             visibilityOptions:MTL4VisibilityOptionDevice];
+                ce4_stages_dirty |= MTLStageDispatch;
+                compute_dirty = 0;
                 break;
             }
             case K_WIRE_RESOLVE: {

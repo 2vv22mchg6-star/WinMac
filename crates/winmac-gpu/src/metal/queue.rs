@@ -274,6 +274,7 @@ pub(crate) fn present(
     pq: bool,
     overlay: Option<Arc<super::texture::MetalTexture>>,
 ) {
+    super::rain_layer::presented();
     // `WINMAC_WIRE_OVERLAY`: coverage no upscale used this frame goes, unless work held behind a wait may
     // still bring its upscale.
     if super::wire_overlay::on()
