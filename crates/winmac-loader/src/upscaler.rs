@@ -308,6 +308,13 @@ pub fn series_x_ffx_default_scale(mode_spec: Option<&str>, output: Option<(u32, 
     whole_tiles(output.unwrap_or(DEFAULT_SERIES_X_OUTPUT), if capped { clamped } else { scale }, clamped, dims)
 }
 
+/// Whether a render height fills whole rows of 64-pixel blocks. The two sizes at 2304x1440 known to go wrong do:
+/// 1536x960 (Quality: skin next to hair black for a frame, 2 to 8% of frames) and 1332x832 (coloured blobs on water);
+/// 1344x840, 1328x830, 1280x800 and 1728x972 do not and were fine (Apple family 10, M5 Pro). Why is not known.
+fn whole_blocks(height: u32) -> bool {
+    height % 64 == 0
+}
+
 /// The Series X profile's own choice of render size (a mode or a percentage), moved to the nearest width that is
 /// a multiple of 16 with an even height: the title's 16-pixel grid, which the Series S path already rounds to
 /// (`scaled_side`, `apps/winmac`). At 2304x1440 Balanced the size was 1332x832, and the water's reflection passes
@@ -315,8 +322,10 @@ pub fn series_x_ffx_default_scale(mode_spec: Option<&str>, output: Option<(u32, 
 /// the same scene at 1280x800, 1328x830 and 1344x840 had none. Other families are not measured. A size that is
 /// already so, and one past [`MAX_SERIES_X_FFX_RENDER`], is left alone; an explicit `WINMAC_RENDER_SCALE` or
 /// `WINMAC_RENDER_SIZE` does not pass through here.
+///
+/// A height that is a multiple of 64 is passed over as well ([`whole_blocks`]).
 fn whole_tiles(output: (u32, u32), asked: f32, scale: f32, dims: (u32, u32)) -> (f32, (u32, u32)) {
-    if output.0 == 0 || (dims.0 % 16 == 0 && dims.1 % 2 == 0) {
+    if output.0 == 0 || (dims.0 % 16 == 0 && dims.1 % 2 == 0 && !whole_blocks(dims.1)) {
         return (scale, dims);
     }
     let target = output.0 as f32 * asked;
@@ -327,7 +336,7 @@ fn whole_tiles(output: (u32, u32), asked: f32, scale: f32, dims: (u32, u32)) -> 
         let mut s = w as f32 / output.0 as f32;
         for _ in 0..4 {
             let (cw, ch) = render_size(output, s);
-            if cw == w && ch % 2 == 0 && ch <= MAX_SERIES_X_FFX_RENDER.1 && (MIN_SCALE..=1.0).contains(&s) {
+            if cw == w && ch % 2 == 0 && !whole_blocks(ch) && ch <= MAX_SERIES_X_FFX_RENDER.1 && (MIN_SCALE..=1.0).contains(&s) {
                 return (s, (cw, ch));
             }
             s = s.next_up();
@@ -643,6 +652,10 @@ mod tests {
             dims
         };
         assert_eq!(at("balanced", (2304, 1440)), (1344, 840));
+        // Not 1536x960: 960 is fifteen rows of 64.
+        assert_eq!(at("quality", (2304, 1440)), (1552, 970));
+        assert_eq!(at("quality", (2560, 1440)), (1728, 972));
+        assert_eq!(at("quality", (1920, 1080)), (1280, 720));
         assert_eq!(at("balanced", (2560, 1440)), (1472, 828));
         assert_eq!(at("balanced", (1728, 1080)), (1008, 630));
         assert_eq!(at("balanced", (1920, 1080)), (1120, 630));
@@ -650,6 +663,7 @@ mod tests {
             for mode in ["quality", "balanced", "performance", "50%", "55%", "62%", "71%", "88%", "99%"] {
                 let (w, h) = at(mode, out);
                 assert_eq!((w % 16, h % 2), (0, 0), "{mode} at {out:?} gave {w}x{h}");
+                assert_ne!(h % 64, 0, "{mode} at {out:?} gave {w}x{h}");
                 assert!(w <= 2560 && h <= 1440);
             }
         }
