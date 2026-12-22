@@ -8,14 +8,14 @@
 #include <stdint.h>
 #include <stdio.h>
 
-// Any size the launcher can ask for: 1280x720 to 3840x2160, drawn from 45% of it on a side, in nearly its shape (sides
+// Any size the launcher can ask for: 1280x720 to 3840x2160, drawn from 43% of it on a side, in nearly its shape (sides
 // are rounded to 16 pixels). The kernels take the sizes as numbers. The probe checks one of each kind.
 static BOOL fg_project_size(NSUInteger w, NSUInteger h, NSUInteger outW, NSUInteger outH)
 {
     // 10-bit motionRank leaves 22 bits for the source pixel index (up to 4,194,304 px).
     if (!w || !h || w > (1u << 22) / h) return NO;
     if (outW < 1280 || outH < 720 || outW > 3840 || outH > 2160 || w > outW || h > outH) return NO;
-    if (w * 20 < outW * 9 || h * 20 < outH * 9) return NO;
+    if (w * 100 < outW * 43 || h * 100 < outH * 43) return NO;
     double shape = (double)(w * outH) / (double)(h * outW);
     return shape > 0.97 && shape < 1.03;
 }

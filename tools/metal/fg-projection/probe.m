@@ -35,12 +35,10 @@ enum { W = 2304, H = 1440, IW = 1552, IH = 970 };
 enum { W = 2304, H = 1440, IW = 1344, IH = 840 };
 #elif defined(TALL)
 enum { W = 1728, H = 1080, IW = 1008, IH = 624 };
-#elif defined(TALL_QUAL)
-enum { W = 1728, H = 1080, IW = 1152, IH = 720 };
 #elif defined(TALL_44)
-enum { W = 2304, H = 1440, IW = 1008, IH = 640 };
+enum { W = 2304, H = 1440, IW = 1008, IH = 624 };
 #elif defined(TALL_58)
-enum { W = 2304, H = 1440, IW = 1344, IH = 832 };
+enum { W = 2304, H = 1440, IW = 1344, IH = 848 };
 #elif defined(TALL_SX_44)
 enum { W = 2304, H = 1440, IW = 1008, IH = 630 };
 #elif defined(TALL_50)

@@ -408,10 +408,11 @@ impl Lower<'_> {
     /// read from the exponent bits, which no float optimisation folds.
     fn ray_valid(&mut self, ray: &[V], t_min: V) -> V {
         let (c, strict) = (self.cur, self.x.mac.ray_strict);
-        let ok = self.s.m.cmp(c, pred::OLE, t_min, ray[0]);
-        parts_valid(&mut self.s.m, c, strict, ok, &ray[1..7])
-        let c = self.cur;
         let mut ok = self.s.m.cmp(c, pred::OLE, t_min, ray[0]);
+        // The strict test reads the exponent bits itself and finds NaNs too.
+        if strict || !self.x.mac.nan_bits {
+            return parts_valid(&mut self.s.m, c, strict, ok, &ray[1..7]);
+        }
         for &x in &ray[1..7] {
             let nan = self.is_nan(x);
             let yes = self.s.m.bool(true);
