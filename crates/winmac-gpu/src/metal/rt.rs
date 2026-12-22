@@ -258,18 +258,14 @@ impl Drop for Range {
     }
 }
 
-/// The pool's size asked for: `WINMAC_METAL_RT_POSITIONS_MB` (1 to 4095: an offset is a dword),
-/// under `WINMAC_METAL_RT=1`; a test's ([`positions_for_test`]).
+/// The pool's size asked for ([`crate::mac_switches::rt_positions_mb`]); a test's ([`positions_for_test`]).
 static POOL_MB: AtomicU64 = AtomicU64::new(u64::MAX);
 static POOL: OnceLock<Option<Pool>> = OnceLock::new();
 
 fn pool_mb() -> u64 {
     let mut mb = POOL_MB.load(Ordering::Relaxed);
     if mb == u64::MAX {
-        mb = std::env::var("WINMAC_METAL_RT_POSITIONS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|mb| (1..=4095).contains(mb)).unwrap_or(0);
-        if !crate::mac_switches::metal_rt() {
-            mb = 0;
-        }
+        mb = crate::mac_switches::rt_positions_mb();
         POOL_MB.store(mb, Ordering::Relaxed);
     }
     mb

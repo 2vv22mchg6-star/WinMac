@@ -893,6 +893,25 @@ pub(crate) fn metal_rt() -> bool {
     })
 }
 
+/// mac, `WINMAC_METAL_RT_POSITIONS_MB` (1 to 4095: an offset is a dword): the size asked for the pool of the
+/// triangles' positions, with [`metal_rt`] on; 0 for no pool. One rule for the game, which makes the pool
+/// (`crate::metal::rt`), and for the native shader preparation, which has none but must name its cache entries as the
+/// game does (`crate::shader_cache`).
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn rt_positions_mb() -> u64 {
+    let asked = std::env::var("WINMAC_METAL_RT_POSITIONS_MB").ok();
+    rt_positions_rule(metal_rt(), asked.as_deref())
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn rt_positions_rule(structures: bool, asked: Option<&str>) -> u64 {
+    asked
+        .filter(|_| structures)
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|mb| (1..=4095).contains(mb))
+        .unwrap_or(0)
+}
+
 /// [`metal_rt`]'s rule: `WINMAC_METAL_RT` is `1` and `WINMAC_BVH_BUILDER` is `1` or `keep`.
 /// Or it is `only`, whatever the builder's switch says.
 fn metal_rt_setting(asked: Option<&str>, builder: Option<&str>) -> bool {
@@ -2237,6 +2256,17 @@ pub(crate) mod tests {
         heap_sync_threads, key, overlapping_rule, quick, setting, spans_rule, texture_workers,
         uav_size, whole_wave_lds, writers,
     };
+
+    #[test]
+    fn a_positions_pool_needs_structures_and_a_size_a_dword_can_address() {
+        for (asked, mb) in [(Some("512"), 512), (Some(" 1 "), 1), (Some("4095"), 4095)] {
+            assert_eq!(super::rt_positions_rule(true, asked), mb, "{asked:?}");
+            assert_eq!(super::rt_positions_rule(false, asked), 0, "{asked:?} without structures");
+        }
+        for none in [None, Some(""), Some("0"), Some("4096"), Some("-1"), Some("on")] {
+            assert_eq!(super::rt_positions_rule(true, none), 0, "{none:?}");
+        }
+    }
 
     #[test]
     fn alias_physical_counts_only_when_set() {
