@@ -92,6 +92,8 @@ pub(crate) enum Kind {
     ClearRect = 44,
     /// `WINMAC_WIRE_OVERLAY`: darkens an upscaled output by a wire coverage target ([`Stream::wire_resolve`]).
     WireResolve = 45,
+    /// `WINMAC_RAIN_LAYER`: puts the layer of the raindrops over an upscaled output ([`Stream::rain_resolve`]).
+    RainResolve = 48,
 }
 
 /// The pass of [`Stream::rt_decode`].
@@ -154,6 +156,24 @@ impl Attachment {
     fn actions(&self) -> u64 {
         u64::from(self.load) | u64::from(self.store) << 8
     }
+}
+
+/// [`Stream::rain_resolve`]: `dst` (an upscaler's output, float or RGB9E5 packed in R32Uint, of `size`) times the alpha
+/// of `layer` (what lets the picture through) plus its colour. An output pixel is at `(p + 0.5) * scale + jitter` in it.
+pub(crate) struct RainResolve {
+    pub(crate) layer: Handle,
+    pub(crate) dst: Handle,
+    pub(crate) size: [u32; 2],
+    /// The upscaler's jitter (pixels of the layer).
+    pub(crate) jitter: [f32; 2],
+    /// The layer's size over the output's.
+    pub(crate) scale: [f32; 2],
+    /// The near plane and where the layer grows faint, in metres (0: nowhere), by the scene depth.
+    pub(crate) near: f32,
+    pub(crate) edge: f32,
+    pub(crate) depth_resource_id: u64,
+    /// How much of what the layer makes brighter, and of what it makes darker, counts (1: all).
+    pub(crate) look: [f32; 2],
 }
 
 /// [`Stream::wire_resolve`]: what darkens `dst` (an upscaler's output, float or RGB9E5 packed in R32Uint, of
@@ -824,6 +844,12 @@ impl Stream {
                 r.depth_resource_id,
             ],
         );
+    }
+
+    /// `WINMAC_RAIN_LAYER`: puts the layer of the raindrops over an upscaler's output ([`RainResolve`]). Outside a render pass.
+    pub(crate) fn rain_resolve(&mut self, r: &RainResolve) {
+        let size = u64::from(r.size[0]) | u64::from(r.size[1]) << 32;
+        self.push(Kind::RainResolve, &[r.layer, r.dst, size, pair(r.jitter[0], r.jitter[1]), pair(r.scale[0], r.scale[1]), pair(r.near, r.edge), r.depth_resource_id, pair(r.look[0], r.look[1])]);
     }
 
     /// `other`'s commands after this stream's, with its argument bytes and title-address fixups.

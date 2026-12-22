@@ -519,6 +519,119 @@ fn a_dual_source_blend_reads_the_pixel_programs_second_target() {
 }
 
 #[cfg(winmac_dxc_metal)]
+const DRAW_DROP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-drop.dxil"));
+
+/// draw-test.hlsl's drop in a pipeline with these targets; `None`: no converter here.
+#[cfg(winmac_dxc_metal)]
+fn drop_pipeline(m: &Metal, name: &str, targets: &RenderTargets) -> Option<u64> {
+    use winmac_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vertex = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let pixel = with_root_signature(DRAW_DROP, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    match m.render_pipeline(crate::metal::Program::Vertex(&vertex), Some(&pixel), targets, &[]) {
+        Ok(p) => Some(p.handle),
+        Err(e) if e.contains("WINMAC_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            None
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    }
+}
+
+/// `WINMAC_RAIN_LAYER`: drops drawn with their own programs into the layer, over a picture twice its size: `picture * let
+/// through + light`, the second of two drops over the first, nothing of one that is not at the depth the title drew for
+/// it, and the jitter taken out; into a float picture and one of RGB9E5 packed in R32Uint alike.
+#[cfg(winmac_dxc_metal)]
+#[test]
+fn the_rain_layer_goes_over_the_upscaled_picture() {
+    let name = "the_rain_layer_goes_over_the_upscaled_picture";
+    let Some(m) = bridge(name) else { return };
+    use crate::metal::rain_layer;
+    let mut titles = RenderTargets { samples: 1, topology: 3, depth: format::mtl::DEPTH32_FLOAT, ..Default::default() };
+    titles.colors[0] = 115;
+    titles.blend[0] = 0x7888_43c3; // as the title draws them
+    let targets = rain_layer::targets(&titles).expect("the title's own blending");
+    assert!(rain_layer::targets(&RenderTargets { blend: [blend_word(true, [1, 5, 0], [1, 5, 0], 15), 0, 0, 0, 0, 0, 0, 0], ..titles }).is_none());
+    let Some(pipeline) = drop_pipeline(m, name, &targets) else { return };
+    let equal = m.depth_state(crate::metal::DepthArgs { compare: 2, ..Default::default() }).expect("depth state");
+    let make = |format, size, usage, storage| {
+        m.texture(TextureArgs { kind: 2, format, width: size, height: size, usage, storage, ..Default::default() }).expect("texture").handle
+    };
+    let at = m
+        .texture(TextureArgs { kind: 2, format: format::mtl::DEPTH32_FLOAT, width: 64, height: 64, usage: 1 | 4, storage: 2, ..Default::default() })
+        .expect("depth");
+    let (depth, seen, layer) = (at.handle, at.resource_id, make(rain_layer::FORMAT, 64, 1 | 4, 2));
+    // Three float pictures (R32G32B32A32) and one packed, each 0.5 all over.
+    let float = || make(125, 128, 1 | 2, 0);
+    let pictures = [float(), float(), make(53, 128, 1 | 2, 0), float()];
+    let half: Vec<u8> = [0.5f32, 0.5, 0.5, 1.0].iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<_>>().repeat(128 * 128);
+    let packed: Vec<u8> = (256u32 | 256 << 9 | 256 << 18 | 15 << 27).to_le_bytes().repeat(128 * 128);
+    for (t, mut bytes, row) in [(pictures[0], half.clone(), 2048), (pictures[1], half.clone(), 2048), (pictures[2], packed, 512), (pictures[3], half, 2048)] {
+        m.texture_region(t, true, (128, 128), bytes.as_mut_ptr(), row);
+    }
+    let light = [0.25f32, 0.5, 0.75];
+    let arguments: Vec<u8> = light.iter().chain(&[0.0]).flat_map(|c| c.to_le_bytes()).collect();
+    let mut s = Stream::default();
+    let on = |texture| stream::Attachment { texture, load: 1, ..Default::default() };
+    s.pass(&[(on(layer), [0.0, 0.0, 0.0, 1.0])], Some((on(depth), 0.5)), None, (64, 64), 1, 1);
+    s.render_pipeline(pipeline, equal);
+    s.raster(0, 0, 0, [0.0; 3], 0);
+    s.args(stream::RenderStage::Fragment, (0, 0), &arguments);
+    // One drop in every pixel, a second in the lower half; then one everywhere that is behind something.
+    for (from, z) in [(0, 0.5), (32, 0.5), (0, 0.25)] {
+        s.viewports(&[[0.0, 0.0, 64.0, 64.0, z, 1.0]]);
+        s.scissors(&[[0, from, 64, 64 - from]]);
+        s.draw(3, 0, 3, 1, 0);
+    }
+    s.end_pass();
+    // The second picture was upscaled with a jitter of one of the drops' stripes. In the fourth the drops, at a depth of 0.5,
+    // are 15 m away, and grow faint toward 20.
+    for (t, jitter, edge) in [(pictures[0], [0.0; 2], 0.0), (pictures[1], [16.0, 0.0], 0.0), (pictures[2], [0.0; 2], 0.0), (pictures[3], [0.0; 2], 20.0)] {
+        let u = rain_layer::Upscale { input: [64, 64], output: [128, 128], jitter, depth_resource_id: seen, near: 7.5 };
+        rain_layer::resolve(&mut s, layer, t, &u, edge, [1.0; 2]);
+    }
+    let serial = m.submit(&mut s).unwrap_or_else(|bad| panic!("the stream stopped at word {bad}"));
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+    let through = [0.95f32, 0.98, 1.0, 0.2];
+    let read = |t, bytes: usize| {
+        let mut b = vec![0u8; 128 * 128 * bytes];
+        m.texture_region(t, false, (128, 128), b.as_mut_ptr(), 128 * bytes);
+        b
+    };
+    let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    for (i, t) in pictures.into_iter().enumerate() {
+        let b = read(t, if i == 2 { 4 } else { 16 });
+        for (y, two) in [(32usize, false), (96, true)] {
+            for stripe in 0..4 - usize::from(i == 1) {
+                let a = through[stripe + usize::from(i == 1)];
+                let at = y * 128 + stripe * 32 + 16;
+                let x = ((15.0f32 - 10.0) / 9.4).clamp(0.0, 1.0);
+                let w = if i == 3 { 1.0 - x * x * (3.0 - 2.0 * x) } else { 1.0 };
+                for (k, l) in light.into_iter().enumerate() {
+                    let want = if two { 0.5 * a * a + l * (1.0 + a) } else { 0.5 * a + l };
+                    let want = 0.5 + (want - 0.5) * w;
+                    let got = if i == 2 {
+                        let v = word(&b, at * 4);
+                        (v >> (9 * k) & 511) as f32 * ((v >> 27) as f32 - 24.0).exp2()
+                    } else {
+                        f32::from_bits(word(&b, at * 16 + 4 * k))
+                    };
+                    assert!((got - want).abs() < 0.004, "picture {i}, row {y}, stripe {stripe}, part {k}: {got}, not {want}");
+                }
+            }
+        }
+    }
+    for h in [layer, depth, pipeline, equal].into_iter().chain(pictures) {
+        m.release(h);
+    }
+}
+
+#[cfg(winmac_dxc_metal)]
 const DRAW_INPUT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-draw-input.dxil"));
 
 /// An input layout through Metal's vertex fetch: vs_input reads POSITION

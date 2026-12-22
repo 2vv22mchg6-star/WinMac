@@ -25,6 +25,19 @@ pub(crate) fn early_depth(wine: bool) -> bool {
     })
 }
 
+/// `WINMAC_RAIN_LAYER=1` (off unless set): falling rain is drawn into a layer of its own and goes over the picture after
+/// the upscale (`crate::metal::rain_layer`). Part of the translation of two pixel programs (`crate::shader_cache`).
+pub(crate) fn rain_layer() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_RAIN_LAYER").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_RAIN_LAYER=1: rain goes over the picture after the upscale");
+        }
+        on
+    })
+}
+
 /// Which lanes stay out of the lock loop of a 64-bit image atomic
 /// (`winmac_shader::emit::Options::atomic_lock_helpers` and
 /// `atomic_lock_keys`; they act only where atomic locks are on): by default

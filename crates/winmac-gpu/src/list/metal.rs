@@ -411,6 +411,9 @@ pub(crate) struct Recording {
     stage_args: Vec<(RenderStage, Vec<u8>, ArgFixes)>,
     /// `WINMAC_WIRE_OVERLAY`: the open pass's wire draws, drawn again when it ends.
     pass_wires: Vec<crate::metal::wire_overlay::Capture>,
+    /// `WINMAC_RAIN_LAYER`: the open pass's raindrops, and its size, depth and stencil, as they stand after it.
+    pass_rain: Vec<crate::metal::wire_overlay::Capture>,
+    pass_shape: crate::metal::rain_layer::Shape,
     colors: Vec<Option<RtvRecord>>,
     depth: Option<RtvRecord>,
     viewports: Vec<[f32; 6]>,
@@ -469,6 +472,8 @@ impl Default for Recording {
             arg_places: Vec::new(),
             stage_args: Vec::new(),
             pass_wires: Vec::new(),
+            pass_rain: Vec::new(),
+            pass_shape: Default::default(),
             colors: Vec::new(),
             depth: None,
             viewports: Vec::new(),
@@ -695,6 +700,10 @@ impl Recording {
         if self.pass.take().is_some() {
             self.current.stream.end_pass();
             self.reset_pass_state();
+            if !self.pass_rain.is_empty() {
+                let drops = std::mem::take(&mut self.pass_rain);
+                crate::metal::rain_layer::draw(&mut self.current.stream, &drops, self.pass_shape);
+            }
             // `WINMAC_WIRE_OVERLAY`: the pass's wires, while what their draws read is still theirs.
             if !self.pass_wires.is_empty() {
                 let wires = std::mem::take(&mut self.pass_wires);
@@ -1592,6 +1601,12 @@ impl Recording {
         );
         self.pass = Some(key);
         self.pass_wires.clear();
+        self.pass_rain.clear();
+        self.pass_shape = crate::metal::rain_layer::Shape {
+            size: [size.0, size.1],
+            depth: depth.as_ref().map(|&(d, ..)| Attachment { load: 0, ..d }),
+            stencil: depth.as_ref().and_then(|&(_, _, s)| s).map(|(s, _)| Attachment { load: 0, ..s }),
+        };
         self.reset_pass_state();
         true
     }
@@ -1605,19 +1620,26 @@ impl Recording {
     /// `emit` records), to be drawn again when the pass ends. The draw itself stays in the
     /// G-buffer. Call right after `bind_draw`.
     fn capture_wire(&mut self, p: &'static crate::pipeline::metal::MetalPipeline, emit: &dyn Fn(&mut crate::metal::Stream)) {
-        if !p.raster.scene_wire || !crate::metal::wire_overlay::on() || !p.has_wire_overlay() || self.pass_wires.len() >= crate::metal::wire_overlay::MOST {
+        self.keep_draw(p, emit, false);
+    }
+
+    /// [`Recording::capture_wire`], or with `layer` a draw of raindrops for `WINMAC_RAIN_LAYER`, which is not in the scene then.
+    fn keep_draw(&mut self, p: &'static crate::pipeline::metal::MetalPipeline, emit: &dyn Fn(&mut crate::metal::Stream), layer: bool) {
+        // `WINMAC_RAIN_LAYER`: drawn with the title's own pixel program, so with its arguments too.
+        if !layer && (!p.raster.scene_wire || !crate::metal::wire_overlay::on() || !p.has_wire_overlay() || self.pass_wires.len() >= crate::metal::wire_overlay::MOST) {
             return;
         }
         let heaps = self.heap_handles();
         let mut s = crate::metal::Stream::default();
         for (stage, args, fixes) in &self.stage_args[..p.stages.len()] {
-            if *stage != RenderStage::Fragment {
+            if layer || *stage != RenderStage::Fragment {
                 s.args(*stage, heaps, args);
                 s.fix_bytes(fixes);
             }
         }
         emit(&mut s);
-        self.pass_wires.push(crate::metal::wire_overlay::Capture { pipeline: p, viewports: self.viewports.clone(), stream: s });
+        let kept = crate::metal::wire_overlay::Capture { pipeline: p, viewports: self.viewports.clone(), stream: s };
+        if layer { self.pass_rain.push(kept) } else { self.pass_wires.push(kept) }
     }
 
     /// Records the draw's state and arguments; when `expand` is `Some((rects, first))`,
@@ -2593,6 +2615,18 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
             desc.flags,
         );
         r.current.stream.barrier();
+        // `WINMAC_RAIN_LAYER`: the frame's raindrops over the output.
+        if target.usage & 3 == 3 {
+            let seen = depth.as_ref().filter(|d| desc.flags & 0x8 != 0 && d.usage & 1 != 0);
+            let upscale = crate::metal::rain_layer::Upscale {
+                input: desc.input_size,
+                output: desc.output_size,
+                jitter: desc.jitter,
+                depth_resource_id: seen.map_or(0, |d| d.resource_id),
+                near: desc.near_plane,
+            };
+            crate::metal::rain_layer::over(&mut r.current.stream, target.handle, &upscale);
+        }
         // `WINMAC_WIRE_OVERLAY`: the frame's wire coverage goes over the output right after this upscale,
         // in submission order (`metal::queue`), so before any pass recorded after it in this list.
         let wire_resolve = crate::metal::wire_overlay::on()
@@ -3927,9 +3961,23 @@ impl Recording {
                 }
             }
         };
-        emit(&mut self.current.stream);
+        // `WINMAC_RAIN_LAYER`: raindrops go into their layer when the pass ends, not into the scene.
+        let layer = geometry.is_none() && crate::metal::rain_layer::takes(self.pass_shape.size) && p.rain_layer();
+        if !layer {
+            emit(&mut self.current.stream);
+        }
+        if !layer && crate::metal::rain_layer::repeated(p.stages.iter().map(|(s, _)| s.hash.as_str())) {
+            let again = crate::metal::rain_layer::repeats();
+            for &(x, y) in again {
+                self.current.stream.viewports(&crate::metal::rain_layer::moved(&self.viewports, x, y));
+                emit(&mut self.current.stream);
+            }
+            if !again.is_empty() {
+                self.current.stream.viewports(&self.viewports);
+            }
+        }
         if geometry.is_none() {
-            self.capture_wire(p, &emit);
+            self.keep_draw(p, &emit, layer);
         }
         true
     }

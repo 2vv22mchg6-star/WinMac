@@ -91,6 +91,9 @@ pub(crate) struct MetalPipeline {
     #[cfg_attr(not(windows), allow(dead_code))]
     overlay_src: std::sync::Mutex<Option<Box<OverlaySrc>>>,
     overlay: std::sync::OnceLock<Option<Handle>>,
+    /// `WINMAC_RAIN_LAYER` ([`MetalPipeline::drops`]).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    drops: std::sync::OnceLock<Option<Handle>>,
 }
 
 /// A wire pipeline's first program (a container with its root signature), made again with the bridge's
@@ -437,6 +440,35 @@ impl MetalPipeline {
         h
     }
 
+    /// `WINMAC_RAIN_LAYER`: it draws the refraction or the colour of raindrops, and has a pipeline into the layer.
+    #[cfg(windows)]
+    pub(crate) fn rain_layer(&self) -> bool {
+        !self.compute && self.stages.iter().any(|(s, _)| crate::metal::rain_layer::drops(&s.hash)) && self.drops().is_some()
+    }
+
+    /// The pipeline `WINMAC_RAIN_LAYER` draws this one's drops with: its two programs into the layer, with its depth.
+    #[cfg(windows)]
+    pub(crate) fn drops(&self) -> Option<Handle> {
+        *self.drops.get_or_init(|| {
+            let src = self.variant_src.as_ref().filter(|s| s.geometry.is_none() && !s.mesh && s.inputs.is_empty() && s.containers.len() > 1)?;
+            let started = std::time::Instant::now();
+            let Some(targets) = crate::metal::rain_layer::targets(&src.targets) else {
+                tracing::warn!(blend = format_args!("{:#x}", src.targets.blend[0]), "WINMAC_RAIN_LAYER: drops that blend another way stay in the scene");
+                return None;
+            };
+            match crate::metal::metal()?.render_pipeline(Program::Vertex(&src.containers[0]), Some(&src.containers[1]), &targets, &[]) {
+                Ok(p) => {
+                    tracing::info!(ms = started.elapsed().as_millis() as u64, "WINMAC_RAIN_LAYER: the drops' pipeline into the layer made");
+                    Some(p.handle)
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "WINMAC_RAIN_LAYER: the drops' pipeline into the layer refused");
+                    None
+                }
+            }
+        })
+    }
+
     /// Whether this pipeline's draws are kept for `WINMAC_WIRE_OVERLAY` (it has, or may still get, an overlay
     /// variant).
     #[cfg(windows)]
@@ -643,6 +675,7 @@ impl MetalPipeline {
                     barrier_after,
                     overlay_src: Default::default(),
                     overlay: Default::default(),
+                    drops: Default::default(),
                 }))
                 }
                 Err(_) if crate::metal::not_cached() => None,
@@ -754,7 +787,7 @@ impl MetalPipeline {
         let raster = Raster { scene_wire: raster.scene_wire && !writes, ..raster };
         let overlay_src = (raster.scene_wire && wire_overlay_on() && geometry.is_none() && inputs.is_empty() && !prebuild)
             .then(|| Box::new(OverlaySrc { first: containers[0].clone(), mesh: is_mesh, topology: targets.topology }));
-        Some(count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
+        let made = count_made(if geometry.is_some() { 3 } else if is_mesh { 2 } else { 1 }, MetalPipeline {
             compute: false,
             mesh: is_mesh,
             handle: pipeline.handle,
@@ -779,7 +812,14 @@ impl MetalPipeline {
             barrier_after: false,
             overlay_src: std::sync::Mutex::new(overlay_src),
             overlay: Default::default(),
-        }))
+            drops: Default::default(),
+        });
+        // `WINMAC_RAIN_LAYER`: the drops' pipeline into the layer with the title's own, not at the first rain.
+        #[cfg(windows)]
+        if crate::metal::rain_layer::on() {
+            made.rain_layer();
+        }
+        Some(made)
     }
 }
 
