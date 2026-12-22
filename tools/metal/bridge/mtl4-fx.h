@@ -867,8 +867,11 @@ static BOOL present_mtl4_body_impl(
                                 fg4.prevColorTexture = prev_c;
                                 fg4.depthTexture = fg_depth_r32f;
                                 fg4.motionTexture = fg_motion_snap;
-                                fg4.uiTexture = split ? src : nil;
-                                fg4.uiTextureComposited = split;
+                                // The cache keys on UI format. Unsplit entries never bind UI.
+                                if (split) {
+                                    fg4.uiTexture = src;
+                                    fg4.uiTextureComposited = YES;
+                                }
                                 fg4.outputTexture = out_c;
                                 fg4.motionVectorScaleX = mv_sx;
                                 fg4.motionVectorScaleY = mv_sy;
@@ -886,7 +889,8 @@ static BOOL present_mtl4_body_impl(
                                 [fg4 encodeToCommandBuffer:cb_fg4];
                                 fg4.colorTexture = nil; fg4.prevColorTexture = nil;
                                 fg4.depthTexture = nil; fg4.motionTexture = nil;
-                                fg4.uiTexture = nil; fg4.outputTexture = nil;
+                                if (split) fg4.uiTexture = nil;
+                                fg4.outputTexture = nil;
                                 mtl4_need_queue_bar = 1;
                                 mtl4_rfence_armed = 0;
                                 mtl4_last_was_render = 0;
