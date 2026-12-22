@@ -376,6 +376,20 @@ static int ct_on(void)
 
 static FGSpacing spacing;
 static int spacing_slow; // presenting thread, under submit_lock
+static SpacingGate spacing_state; // with it
+// The GPU's time a frame, smoothed, from the counter the layer empties every few seconds.
+static double spacing_gpu(void)
+{
+    static u64 last;
+    static double smooth;
+    u64 now = gpu_word ? atomic_load_explicit(gpu_word, memory_order_relaxed) : 0;
+    if (now > last && now - last < 250000000ull) {
+        double s = (double)(now - last) * 1e-9;
+        smooth = smooth > 0 ? 0.9 * smooth + 0.1 * s : s;
+    }
+    last = now;
+    return smooth;
+}
 static os_unfair_lock spacing_lock = OS_UNFAIR_LOCK_INIT;
 static BOOL spacing_enabled(void)
 {
@@ -782,6 +796,7 @@ static CGFloat window_scale(void)
 }
 
 static CGSize hud_window_points;
+static _Atomic u64 picture_size; // the game's picture as last presented, width << 32 | height
 #if defined(__aarch64__)
 static void sync_arm64_metal_view(void *mv_ptr);
 #endif
@@ -806,6 +821,15 @@ static CGSize fit_layer_main(void)
     static int forced_w = -1, forced_h;
     if (forced_w < 0) { forced_w = 0; const char *e = getenv("WINMAC_METAL_DRAWABLE"); int w, h; if (e && sscanf(e, "%dx%d", &w, &h) == 2 && w > 0 && h > 0) { forced_w = w; forced_h = h; } }
     if (forced_w > 0) pixels = CGSizeMake(forced_w, forced_h);
+    // WINMAC_METAL_DRAWABLE=game: no more pixels than the game's own picture, in the window's shape. A full-screen window
+    // on a 4K display otherwise has 3840x2160 drawables for a 1920x1080 picture (#453).
+    static int game = -1;
+    if (game < 0) { const char *e = getenv("WINMAC_METAL_DRAWABLE"); game = e && !strcmp(e, "game"); }
+    u64 shown = game ? atomic_load_explicit(&picture_size, memory_order_relaxed) : 0;
+    if (shown && pixels.width >= 1 && pixels.height >= 1) {
+        double k = fmax((double)(shown >> 32) / pixels.width, (double)(uint32_t)shown / pixels.height);
+        if (k < 1) pixels = CGSizeMake(round(pixels.width * k), round(pixels.height * k));
+    }
     if (pixels.width >= 1 && pixels.height >= 1 && !CGSizeEqualToSize(pixels, layer.drawableSize))
         layer.drawableSize = pixels;
     return layer.drawableSize;
@@ -2369,6 +2393,7 @@ static NTSTATUS present(void *p)
         id<MTLTexture> target = drawable.texture;
         BOOL fit = picture_fit_enabled();
         id<MTLTexture> picture = a->texture ? OBJ(a->texture) : nil;
+        if (picture) atomic_store_explicit(&picture_size, (u64)picture.width << 32 | picture.height, memory_order_relaxed);
         NSUInteger picture_w = picture.width, picture_h = picture.height;
         MTLViewport viewport = picture_viewport(target.width, target.height, fit, picture_w, picture_h);
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -2731,7 +2756,8 @@ static NTSTATUS present(void *p)
                                 }];
                                 if (!bail_hold && spacing_enabled()) {
                                     int was_slow = spacing_slow;
-                                    spacing_slow = spacing_active(was_slow && !reset_fg, fg_ema_dt);
+                                    if (reset_fg) spacing_state = (SpacingGate){0};
+                                    spacing_slow = spacing_gate(&spacing_state, fg_ema_dt, spacing_gpu());
                                     if (spacing_slow)
                                         half_dt = spacing_pair(drawable_interp, drawable, a->frame, fg_ema_dt,
                                                                reset_fg || !was_slow);
@@ -2892,6 +2918,7 @@ static NTSTATUS present(void *p)
         // With a frame made in between, the real one follows it by half a frame's time.
         if (!fg_paced_real && spacing_slow) {
             spacing_slow = 0;
+            spacing_state = (SpacingGate){0};
             os_unfair_lock_lock(&spacing_lock);
             spacing_delay(&spacing, 0, 1);
             os_unfair_lock_unlock(&spacing_lock);
