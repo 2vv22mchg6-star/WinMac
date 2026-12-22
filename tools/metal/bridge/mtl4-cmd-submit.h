@@ -3344,6 +3344,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             if (cb_open) [cb4 endCommandBuffer];
             if (mid_committed) {
                 u64 err_serial = ++last_serial;
+                atomic_store_explicit(&mtl4_last_serial_pub, err_serial, memory_order_release);
                 if (scratch_used_slot >= 0) m4_scratch_serial[scratch_used_slot] = err_serial;
                 if (rt_used_slot >= 0) m4_rt_serial[rt_used_slot] = err_serial;
                 if (event) [q4 signalEvent:event value:err_serial];
