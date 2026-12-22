@@ -223,6 +223,7 @@ static id<MTLTexture> mtl4_fx4_prepare(
     NSMutableArray **cb_retain) API_AVAILABLE(macos(26.0))
 {
     if (fx4_failed || !mtl4_fx_is_ready || !mtl4_fx_compiler || plane.width > width || plane.height > height) return nil;
+    if (plane.width == width && plane.height == height) return nil; // Nothing to scale: nearest is exact.
     if (fx4_scaler && fx4_iw == plane.width && fx4_ih == plane.height && fx4_ow == width && fx4_oh == height
         && fx4_ifmt == plane.pixelFormat && fx4_ofmt == format)
         return fx4_out;

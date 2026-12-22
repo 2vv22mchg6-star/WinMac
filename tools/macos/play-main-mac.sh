@@ -415,6 +415,12 @@ if [ "${WINMAC_GPU:-}" = metal ]; then
   # The window is drawn at the display's own pixels (two a point on a Retina display) instead of macOS doubling a
   # drawable of one pixel a point. Black screens with it were reported on one Mac: 0 turns it off.
   d WINMAC_METAL_RETINA 1
+  # How the finished picture is scaled to those pixels. Nearest doubles some columns and rows and not others at 1.58 or 1.75
+  # times, so every edge and the HUD's text come out uneven. MetalFX spatial where it was measured (Apple family 10, 20 Dec
+  # 2026, 16-core M5 Pro, 1728x1080 to 2915x1822: 0.5 to 0.6 ms a frame, 0.5 to 1.1 ms with frame generation, which scales
+  # twice as many pictures); linear elsewhere, one read a pixel as nearest has. A picture as large as its place on the
+  # screen is drawn as it is. nearest gives the old picture.
+  if [ "$fg_family" = 1010 ]; then d WINMAC_METAL_PRESENT_FILTER metalfx; else d WINMAC_METAL_PRESENT_FILTER linear; fi
   # Left off: WINMAC_WATCH_TAKE_MANY, WINMAC_WATCH_BATCHES, WINMAC_METAL_UNMAP_BATCH and WINMAC_METAL_PUMP_WRAP_CACHE
   # (no frame rate gained, three times the write faults) and WINMAC_WATCH_READ_AHEAD (it opened no block ahead).
   # A copy that names a mip level WINMAC_METAL_TEX_MIP_DROP left out goes on with the texture made again whole, where the
