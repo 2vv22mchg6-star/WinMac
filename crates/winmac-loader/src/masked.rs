@@ -55,7 +55,7 @@ fn decode(code: &[u8], at: usize) -> Option<(MaskedKind, bool)> {
         return None;
     }
     let w = b2 & 0x80 != 0;
-    // VEX.vvvv is inverted in the encoding: 1111 is stored as 0000.
+    // VEX.vvvv as encoded: an unused one is stored as 1111.
     let no_vvvv = b2 & 0x78 == 0x78;
     let kind = match (b1 & 0x1f, opcode) {
         (2, 0x8e) if w => MaskedKind::Vpmaskmovq,
@@ -202,7 +202,7 @@ mod tests {
 
     #[test]
     fn unmasked_forms_need_vvvv_1111() {
-        // vextracti128 [rcx], ymm7, 1 (vvvv 1111 stored as 0000: 7d).
+        // vextracti128 [rcx], ymm7, 1 (vvvv 1111: 7d).
         assert_eq!(decode(&[0xc4, 0xe3, 0x7d, 0x39, 0x39, 0x01], 0), Some((MaskedKind::Vextracti128, true)));
         assert_eq!(decode(&[0xc4, 0xe3, 0x7d, 0x19, 0x39, 0x01], 0), Some((MaskedKind::Vextractf128, true)));
         assert_eq!(decode(&[0xc4, 0xe3, 0x7d, 0x1d, 0x39, 0x00], 0), Some((MaskedKind::Vcvtps2ph, true)));

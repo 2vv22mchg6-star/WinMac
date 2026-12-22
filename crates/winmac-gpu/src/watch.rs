@@ -3153,13 +3153,19 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     }
 }
 
-/// Takes the locks a change of the protection of block `page` is made
-/// under: its stripe's ([`striped`]) and the guard lock, or the guard lock
-/// alone without the stripes. The caller holds no watch lock.
-fn locked_for_protection<R>(page: usize, f: impl FnOnce(&mut Held) -> R) -> R {
+/// Runs `f` under the locks the protection of the blocks of `page`'s stripe
+/// changes under, with a bit for each of its 64 blocks the guards hold. With
+/// the stripes ([`striped`]) that is the stripe's lock, and the guard lock is
+/// held for the look at the tables alone: `f` calls Wine. Without them it is
+/// the guard lock, held across `f`. The caller holds no watch lock.
+fn with_held_blocks<R>(page: usize, f: impl FnOnce(u64) -> R) -> R {
     let _stripe = stripes().then(|| striped::page_lock(striped::page_stripe(page)));
-    let mut g = guards();
-    f(&mut g)
+    let first = page & !63;
+    let mut held = 0u64;
+    let g = guards();
+    g.protected.for_each(first, first + 64, |p| held |= 1 << (p % 64));
+    let _guard = (!stripes()).then_some(g);
+    f(held)
 }
 
 /// mac: runs `f` with the committed memory of `[at, at + len)` writable,
@@ -3169,7 +3175,7 @@ fn locked_for_protection<R>(page: usize, f: impl FnOnce(&mut Held) -> R) -> R {
 ///
 /// Blocks the guards made read-only are opened, and decided on afterwards,
 /// under the locks their protection changes under
-/// ([`locked_for_protection`]): one the guards still hold is read-only
+/// ([`with_held_blocks`]): one the guards still hold is read-only
 /// again; one they let go of meanwhile (a fault opened it, its last tracker
 /// went) stays writable. Put back as they were found, outside these locks,
 /// the second kind stayed read-only with no guard of the tables on it, and
@@ -3216,11 +3222,9 @@ pub(crate) fn writable_while<R>(at: usize, len: usize, f: impl FnOnce() -> R) ->
     let mut part = at / PART * PART;
     while part < end {
         let (from, to) = (at.max(part), end.min(part + PART));
-        locked_for_protection(from / PAGE, |g| {
+        with_held_blocks(from / PAGE, |held_now| {
             for (a, b, old) in not_writable(from, to) {
-                let held = (a / PAGE..b.div_ceil(PAGE))
-                    .filter(|p| g.protected.contains(p))
-                    .fold(0u64, |m, p| m | (1 << (p % 64)));
+                let held = (a / PAGE..b.div_ceil(PAGE)).fold(0u64, |m, p| m | (held_now & (1 << (p % 64))));
                 let mut was = 0;
                 // SAFETY: committed memory of the process, given its protection back below.
                 if unsafe { VirtualProtect(a as *const _, b - a, PAGE_READWRITE, &mut was) } != 0 {
@@ -3232,15 +3236,16 @@ pub(crate) fn writable_while<R>(at: usize, len: usize, f: impl FnOnce() -> R) ->
     }
     let made = f();
     for (a, b, old, held) in opened {
-        locked_for_protection(a / PAGE, |g| {
+        with_held_blocks(a / PAGE, |held_now| {
+            let seq = OPENED_SEQ.load(Ordering::Acquire);
             // Runs of `[a, b)` given `old` back: all but the blocks the
             // guards held and have let go of since.
+            let gone = held & !held_now;
             let mut run = None;
             let mut here = a;
             while here < b {
                 let p = here / PAGE;
-                let next = ((p + 1) * PAGE).min(b);
-                let stays_open = held & (1 << (p % 64)) != 0 && !g.protected.contains(&p);
+                let stays_open = gone & (1 << (p % 64)) != 0;
                 match (stays_open, run) {
                     (false, None) => run = Some(here),
                     (true, Some(from)) => {
@@ -3251,12 +3256,23 @@ pub(crate) fn writable_while<R>(at: usize, len: usize, f: impl FnOnce() -> R) ->
                     }
                     _ => {}
                 }
-                here = next;
+                here = ((p + 1) * PAGE).min(b);
             }
             if let Some(from) = run {
                 let mut was = 0;
                 // SAFETY: as above.
                 unsafe { VirtualProtect(from as *const _, b - from, old, &mut was) };
+            }
+            // A fault under a lock opened a block meanwhile without its
+            // stripe ([`open_under_lock`]; only with the stripes, for
+            // without them this holds the one lock): it is leaving the
+            // guard set, and may not stay read-only.
+            if stripes() && OPENED_SEQ.load(Ordering::Acquire) != seq {
+                for p in (a / PAGE..b.div_ceil(PAGE)).filter(|p| (held & held_now) & (1 << (p % 64)) != 0) {
+                    if !guards().protected.contains(&p) {
+                        striped::protect_rw_raw(p, p + 1);
+                    }
+                }
             }
         });
         // A CPU write that landed while it was open did not fault into the guards.
@@ -4886,6 +4902,32 @@ pub(crate) mod tests {
         drop(u);
         // SAFETY: as above.
         assert_ne!(unsafe { VirtualProtect((p + 2 * PAGE) as *const _, PAGE, PAGE_READWRITE, &mut old) }, 0);
+        free(p);
+    }
+
+    /// `WINMAC_WATCH_SUBPAGES`: of a block with a 4 KiB page left open, a wrap
+    /// guards the others again and leaves that one as it was; the guards
+    /// still take the next write to the tracked bytes.
+    #[test]
+    fn a_wrap_keeps_a_page_left_open() {
+        install();
+        SUBPAGES.with(|s| s.set(Some(true)));
+        let p = pool(1);
+        let first = p / PAGE;
+        let t = track(p + 0x8000, 0x1000, true).expect("tracked");
+        t.take(p + 0x8000, p + 0x9000);
+        // SAFETY: committed pages of ours; the handler gives write access back.
+        unsafe { ((p + 0x1000) as *mut u8).write_volatile(1) };
+        assert_eq!(open_subs(p), 1 << 1);
+        writable_while(p, PAGE, || assert!(writable(p) && writable(p + 0x1000) && writable(p + 0x8000)));
+        assert!(writable(p + 0x1000), "the page left open stays so");
+        assert!(read_only(p) && read_only(p + 0x2000) && read_only(p + 0x8000), "the others are guarded again");
+        t.take(p + 0x8000, p + 0x9000);
+        // SAFETY: as above.
+        unsafe { ((p + 0x8010) as *mut u8).write_volatile(4) };
+        assert!(t.changed(first) && writable(p + 0x8000), "a write to the tracked bytes is seen");
+        drop(t);
+        SUBPAGES.with(|s| s.set(None));
         free(p);
     }
 
