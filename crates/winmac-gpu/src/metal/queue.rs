@@ -274,8 +274,6 @@ pub(crate) fn present(
     pq: bool,
     overlay: Option<Arc<super::texture::MetalTexture>>,
 ) {
-    // mac: the auto-exposure's step (`WINMAC_EXPOSURE_REALTIME`).
-    crate::exposure_rate::presented();
     // `WINMAC_WIRE_OVERLAY`: coverage no upscale used this frame goes, unless work held behind a wait may
     // still bring its upscale.
     if super::wire_overlay::on()
