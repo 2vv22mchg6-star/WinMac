@@ -410,6 +410,15 @@ impl Lower<'_> {
         let (c, strict) = (self.cur, self.x.mac.ray_strict);
         let ok = self.s.m.cmp(c, pred::OLE, t_min, ray[0]);
         parts_valid(&mut self.s.m, c, strict, ok, &ray[1..7])
+        let c = self.cur;
+        let mut ok = self.s.m.cmp(c, pred::OLE, t_min, ray[0]);
+        for &x in &ray[1..7] {
+            let nan = self.is_nan(x);
+            let yes = self.s.m.bool(true);
+            let ordered = self.s.m.bin(c, Bin::Xor, nan, yes);
+            ok = self.s.m.bin(c, Bin::And, ok, ordered);
+        }
+        ok
     }
 
     /// The tracing instruction of a walk whose candidate code stays

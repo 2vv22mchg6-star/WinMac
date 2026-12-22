@@ -429,6 +429,21 @@ pub(crate) fn ray_strict() -> bool {
     })
 }
 
+/// Whether NaN tests are made on a float's bits (`winmac_shader::emit::Options::nan_bits`): only with
+/// `WINMAC_NAN_BITS=1`. The Metal bridge reads the same variable and then leaves the shader converter's
+/// compatibility flag 0x200 out, so the converter optimises on the assumption of no NaNs or infinities while
+/// the translation's NaN tests stay. It changes translations.
+pub(crate) fn nan_bits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(std::env::var("WINMAC_NAN_BITS").ok().as_deref(), false);
+        if on {
+            tracing::info!("WINMAC_NAN_BITS=1: NaN tests on the bits; the shader converter's NaN/Inf optimisation on");
+        }
+        on
+    })
+}
+
 /// Whether a first-lane read of a value that is the same in every lane of the console wave is the lane's own
 /// value outside halves too (`winmac_shader::emit::Options::uniform_first`): only with
 /// `WINMAC_UNIFORM_FIRST=1`. Fewer wave operations, and descriptor words that can be merged; it changes

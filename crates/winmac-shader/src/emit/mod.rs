@@ -1022,6 +1022,16 @@ pub struct Options {
     /// Pro such rays went with 200-680 ms frames in crowds. Off: only NaNs and
     /// t min above t max are misses, as before. The shader cache keys on it. Mac.
     pub ray_strict: bool,
+    /// NaN tests on a 32-bit float's bits (`Lower::is_nan`): the compares
+    /// `v_cmp_o`/`v_cmp_u` and the unordered ones (`nge`, `nlg`, `ngt`, `nle`,
+    /// `neq`, `nlt`), and the translator's own NaN checks (median of three,
+    /// sine and cosine, float-to-int conversions, the ray check). A float
+    /// compare of a value with itself may be folded by a compiler that
+    /// assumes no NaNs; the bits may not. With it the Metal shader converter
+    /// can run with its NaN/Inf optimisation on (compatibility flag 0x200
+    /// left out, the bridge's `WINMAC_NAN_BITS`). Off: float compares, as
+    /// before. The shader cache keys on it. Mac.
+    pub nan_bits: bool,
     /// A wave64 compute program of more than 32 threads, on a host of
     /// 32-lane waves, that loads a UAV (or runs an atomic on one) after a
     /// UAV store with no group barrier between, which the console wave's
@@ -1761,6 +1771,7 @@ fn emit_form_with(
             uniform_first: options.uniform_first,
             atomic_native: options.atomic_native,
             ray_strict: options.ray_strict,
+            nan_bits: options.nan_bits,
             halves_order: options.halves_order,
             fast_math: options.fast_math,
             fast_first: options.halves_fast_first,

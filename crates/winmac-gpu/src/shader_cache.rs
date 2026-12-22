@@ -647,6 +647,15 @@ pub(crate) fn translation_build(options: winmac_shader::emit::Options) -> &'stat
     } else {
         key
     };
+    // And NaN tests on the bits (`WINMAC_NAN_BITS=1`); off, nothing.
+    let key = if options.nan_bits {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"nan bits");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     // And first-lane reads of values the same in every lane taken as the lane's own
     // (`WINMAC_UNIFORM_FIRST=1`); off, nothing.
     let key = if options.uniform_first {
@@ -868,6 +877,7 @@ pub(crate) fn runtime_options() -> winmac_shader::emit::Options {
         uniform_first: crate::mac_switches::uniform_first(),
         atomic_native: atomic_locks() && crate::mac_switches::native_atomics(),
         ray_strict: crate::mac_switches::ray_strict(),
+        nan_bits: crate::mac_switches::nan_bits(),
         halves_order: false,
         shader_clean: crate::mac_switches::shader_clean(),
         fast_math: crate::mac_switches::fast_math(),
