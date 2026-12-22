@@ -87,15 +87,15 @@ fi
 
 # An installed Wine has D3DMetal's DLLs copied over Wine's own, and make
 # install would put Wine's back. Rebuild the server, the ntdll, HID bus and
-# CoreAudio Unix libraries, ntdll.dll and the mmdevapi DLL, which D3DMetal
-# does not replace. Patches must still touch only the server, ntdll (its Unix
-# library and sync.c of its DLL), the CoreAudio driver and mmdevapi's spatial
-# audio; the HID bus rebuild adds SDL2 support.
+# CoreAudio Unix libraries, ntdll.dll and the mmdevapi and setupapi DLLs, which
+# D3DMetal does not replace. Patches must still touch only the server, ntdll (its Unix
+# library and sync.c of its DLL), setupapi, the CoreAudio driver and mmdevapi's
+# spatial audio; the HID bus rebuild adds SDL2 support.
 installed=0
 if [[ -x $PREFIX/bin/wine ]]; then
   installed=1
   outside=($(grep -h '^+++ ' "${PATCHES[@]}" /dev/null | awk '{sub(/^b\//, "", $2); print $2}' |
-    grep -v -e '^server/' -e '^dlls/ntdll/unix/' -e '^dlls/ntdll/sync\.c$' -e '^dlls/winebus.sys/unixlib.h$' -e '^dlls/winecoreaudio\.drv/coreaudio\.c$' -e '^dlls/mmdevapi/spatialaudio\.c$' || true))
+    grep -v -e '^server/' -e '^dlls/ntdll/unix/' -e '^dlls/ntdll/sync\.c$' -e '^dlls/winebus.sys/unixlib.h$' -e '^dlls/winecoreaudio\.drv/coreaudio\.c$' -e '^dlls/mmdevapi/spatialaudio\.c$' -e '^dlls/setupapi/' || true))
   (( ${#outside} == 0 )) || { echo "the patches change ${outside[*]}: remove $PREFIX and build Wine again" >&2; exit 1; }
 fi
 
@@ -159,10 +159,11 @@ if [[ ! -f Makefile ]] || ! grep -q '^#define SONAME_LIBSDL2 ' include/config.h 
   grep -q '^#define SONAME_LIBSDL2 ' include/config.h || { echo "configure did not find SDL2 in $DEPS, see $OBJ/configure.log" >&2; exit 1; }
 fi
 if (( installed )); then
-  echo "rebuilding the server, ntdll, HID bus, CoreAudio and mmdevapi of the installed CrossOver Wine"
+  echo "rebuilding the server, ntdll, HID bus, CoreAudio, mmdevapi and setupapi of the installed CrossOver Wine"
   x86 make -j"$(sysctl -n hw.ncpu)" server/wineserver dlls/ntdll/ntdll.so dlls/ntdll/x86_64-windows/ntdll.dll \
     dlls/winebus.sys/winebus.so dlls/winecoreaudio.drv/winecoreaudio.so \
-    dlls/mmdevapi/x86_64-windows/mmdevapi.dll > make.log 2>&1 || {
+    dlls/mmdevapi/x86_64-windows/mmdevapi.dll \
+    dlls/setupapi/x86_64-windows/setupapi.dll > make.log 2>&1 || {
       grep -E 'error:|\*\*\*' make.log | grep -v Wno-error | head -5
       exit 1
     }
@@ -172,6 +173,7 @@ if (( installed )); then
   install -m 755 dlls/winebus.sys/winebus.so "$PREFIX/lib/wine/x86_64-unix/winebus.so"
   install -m 755 dlls/winecoreaudio.drv/winecoreaudio.so "$PREFIX/lib/wine/x86_64-unix/winecoreaudio.so"
   install -m 644 dlls/mmdevapi/x86_64-windows/mmdevapi.dll "$PREFIX/lib/wine/x86_64-windows/mmdevapi.dll"
+  install -m 644 dlls/setupapi/x86_64-windows/setupapi.dll "$PREFIX/lib/wine/x86_64-windows/setupapi.dll"
   # A prefix made before this build holds a copy of the DLL, which Wine loads
   # in place of the installed one.
   [[ -f $ALIAS/target/wineprefix-play/drive_c/windows/system32/mmdevapi.dll ]] &&
