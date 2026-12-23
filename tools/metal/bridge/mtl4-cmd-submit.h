@@ -2096,10 +2096,37 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     groups.height = (groups.height + 3) / 4;
                     threads = MTLSizeMake(32, 32, 1);
                 }
+                // `WINMAC_METAL_AMBIENT_SMOOTH`: the shade first, into a texture of its own; ambient_raise reads it smoothed.
+                id<MTLTexture> opened = nil;
+                if (o[0] == 4 && ambient_open && o[1] && o[2]) {
+                    __unsafe_unretained id<MTLTexture> lit = OBJ(o[1]);
+                    if (!cb_retain) cb_retain = [NSMutableArray new];
+                    opened = mfx_ensure_private_tex(&ambient_open_tex, &ambient_open_w, &ambient_open_h, &ambient_open_fmt, &ambient_open_usage,
+                        lit.width, lit.height, MTLPixelFormatR8Unorm, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
+                    if (opened) { // its groups are the plain ones: the limits of the larger were asked of the other pipelines
+                        ap = use_depth ? smooth_cached_raise : smooth_raise;
+                        threads = tgs[4]; groups = MTLSizeMake((NSUInteger)o[4], (NSUInteger)o[5], 1);
+                    }
+                }
                 M4_GT_OWN(GT_AMBIENT + o[0]);
                 M4_PREP_DISPATCH();
                 if (!ok) break;
                 M4_GT_OWNED(GT_AMBIENT + o[0]);
+                if (opened) {
+                    if (compute_dirty) {
+                        [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                     visibilityOptions:MTL4VisibilityOptionDevice];
+                    }
+                    [ce4 setComputePipelineState:ambient_open];
+                    M4_RESET_C();
+                    [at_c setAddress:ambient_cells.gpuAddress atIndex:0];
+                    [at_c setAddress:M4_TLAB((const void *)(uintptr_t)o[7], o[8]) atIndex:2];
+                    [at_c setTexture:((id<MTLTexture>)OBJ(o[1])).gpuResourceID atIndex:0];
+                    [at_c setTexture:((id<MTLTexture>)OBJ(o[2])).gpuResourceID atIndex:1];
+                    [at_c setTexture:opened.gpuResourceID atIndex:3];
+                    [ce4 dispatchThreadgroups:MTLSizeMake((opened.width + 7) / 8, (opened.height + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                    compute_dirty = 1;
+                }
                 if (compute_dirty) {
                     [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
                                  visibilityOptions:MTL4VisibilityOptionDevice];
@@ -2117,6 +2144,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (o[1]) [at_c setTexture:((id<MTLTexture>)OBJ(o[1])).gpuResourceID atIndex:0];
                 if (o[2]) [at_c setTexture:((id<MTLTexture>)OBJ(o[2])).gpuResourceID atIndex:1];
                 if (o[3]) [at_c setTexture:((id<MTLTexture>)OBJ(o[3])).gpuResourceID atIndex:2];
+                if (opened) [at_c setTexture:opened.gpuResourceID atIndex:3];
                 [ce4 dispatchThreadgroups:groups threadsPerThreadgroup:threads];
                 [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
                              visibilityOptions:MTL4VisibilityOptionDevice];
