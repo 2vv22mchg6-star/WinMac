@@ -22,6 +22,10 @@ static NSUInteger fg_flow_div(void)
     return div;
 }
 
+// How many sizes it is looked for in, each half the one before. The coarsest reaches 8 of its pixels to every side: six in half
+// size pictures 512 output pixels. In the quarter size ones three do: 128. What the flow speaks for stands nearly still.
+static int fg_flow_levels(void) { return fg_flow_div() == 4 ? 3 : FG_FLOW_LEVELS; }
+
 static void fg_flow_release(void)
 {
     for (int i = 0; i < 2; i++) {
@@ -86,13 +90,13 @@ static BOOL fg_flow_init(NSUInteger outW, NSUInteger outH, NSUInteger cells)
     BOOL ok = YES;
     for (int i = 0; i < 2; i++) {
         MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:w height:h mipmapped:YES];
-        d.mipmapLevelCount = FG_FLOW_LEVELS;
+        d.mipmapLevelCount = (NSUInteger)fg_flow_levels();
         d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView;
         d.storageMode = MTLStorageModePrivate;
         fg_flow_pic[i] = [device newTextureWithDescriptor:d];
         ok = ok && fg_flow_pic[i];
         if (fg_flow_pic[i]) make_resident(fg_flow_pic[i]);
-        for (int k = 0; ok && k < FG_FLOW_LEVELS; k++) {
+        for (int k = 0; ok && k < fg_flow_levels(); k++) {
             fg_flow_level[i][k] = [fg_flow_pic[i] newTextureViewWithPixelFormat:MTLPixelFormatR8Unorm textureType:MTLTextureType2D
                                                                          levels:NSMakeRange(k, 1) slices:NSMakeRange(0, 1)];
             MTLTextureDescriptor *v = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Sint
@@ -150,8 +154,9 @@ static void fg_flow_encode(id<MTL4ComputeCommandEncoder> ce, id<MTL4ArgumentTabl
     [ce fillBuffer:fg_flow_field range:NSMakeRange(0, fg_flow_field.length) value:0];
     [ce fillBuffer:fg_flow_bins range:NSMakeRange(0, fg_flow_bins.length) value:0];
     FLOW_THEN(MTLStageBlit, MTLStageDispatch);
-    for (int k = FG_FLOW_LEVELS - 1; k >= 0; k--) {
-        int which = k == FG_FLOW_LEVELS - 1 ? 0 : k ? 1 : 2, side = 8 + 2 * (k ? FG_FLOW_WIDE : FG_FLOW_FINE);
+    const int coarsest = fg_flow_levels() - 1;
+    for (int k = coarsest; k >= 0; k--) {
+        int which = k == coarsest ? 0 : k ? 1 : 2, side = 8 + 2 * (k ? FG_FLOW_WIDE : FG_FLOW_FINE);
         [ce setComputePipelineState:fg_flow_search[which]];
         [at setTexture:fg_flow_level[0][k].gpuResourceID atIndex:0];
         [at setTexture:fg_flow_level[1][k].gpuResourceID atIndex:1];

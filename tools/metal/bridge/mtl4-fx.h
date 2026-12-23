@@ -524,6 +524,9 @@ static int fg_pass_capture_mtl4(
 
 #include "fg-settle.h"
 
+// Whether anybody asks how fast the picture moves: the settle step takes fast motion too (`risky` below).
+static BOOL fg_risk_wanted(void) { return !(fg_settle_mode() == 1 && fg_settle_now()); }
+
 static BOOL fg_project_encode_mtl4(
     id<MTL4CommandBuffer> cb_fg4, id<MTL4ArgumentTable> at_c, id<MTLBuffer> ubuf, size_t *uused,
     id<MTLTexture> current, id<MTLTexture> previous, id<MTLTexture> ui, id<MTLTexture> dst,
@@ -644,7 +647,7 @@ static BOOL fg_project_encode_mtl4(
         if (settle) {
             for (int i = 0; i < 2; i++) {
                 [fg_retain addObject:fg_flow_pic[i]];
-                for (int k = 0; k < FG_FLOW_LEVELS; k++) { [fg_retain addObject:fg_flow_level[i][k]]; [fg_retain addObject:fg_flow_vec[i][k]]; }
+                for (int k = 0; k < fg_flow_levels(); k++) { [fg_retain addObject:fg_flow_level[i][k]]; [fg_retain addObject:fg_flow_vec[i][k]]; }
             }
             [fg_retain addObject:fg_flow_field];
             [fg_retain addObject:fg_flow_scene];
@@ -1441,6 +1444,7 @@ static BOOL present_mtl4_body(
 #else
 
 static int mtl4_fx_enabled(void) { return 0; }
+static BOOL fg_risk_wanted(void) { return YES; }
 static void mtl4_fx_init(void) {}
 static void mtl4_fg_project_release(void) {}
 static BOOL present_mtl4_body(
