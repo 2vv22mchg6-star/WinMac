@@ -1449,23 +1449,34 @@ impl Recording {
         })
     }
 
+    fn targetless(&self) -> bool {
+        self.colors.iter().all(|c| c.is_none()) && self.depth.is_none()
+    }
+
+    /// The size of a pass with no target: as large as the draw's viewport. (0, 0): not known.
+    fn no_target_size(&self) -> (u32, u32) {
+        self.viewports
+            .first()
+            .map(|v| ((v[0] + v[2]).ceil().clamp(0.0, 16384.0) as u32, (v[1] + v[3]).ceil().clamp(0.0, 16384.0) as u32))
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .or_else(|| {
+                self.scissors
+                    .first()
+                    .map(|s| ((s[0] + s[2]).min(16384), (s[1] + s[3]).min(16384)))
+                    .filter(|&(w, h)| w > 0 && h > 0)
+            })
+            .unwrap_or((0, 0))
+    }
+
+    /// How many layers a pass with no target of `size` has: a grid (a pixel for 32x32 of the picture) those its geometry
+    /// program writes ([`crate::pipeline::metal::grid_layers`]).
+    fn no_target_layers(size: (u32, u32)) -> u32 {
+        if size.0 <= 256 && size.1 <= 256 { crate::pipeline::metal::grid_layers() } else { 1 }
+    }
+
     /// Opens the render pass the targets need, unless it is open.
     fn pass(&mut self) -> bool {
-        let mut no_target_size = (0, 0);
-        if self.colors.iter().all(|c| c.is_none()) && self.depth.is_none() {
-            no_target_size = self
-                .viewports
-                .first()
-                .map(|v| ((v[0] + v[2]).ceil().clamp(0.0, 16384.0) as u32, (v[1] + v[3]).ceil().clamp(0.0, 16384.0) as u32))
-                .filter(|&(w, h)| w > 0 && h > 0)
-                .or_else(|| {
-                    self.scissors
-                        .first()
-                        .map(|s| ((s[0] + s[2]).min(16384), (s[1] + s[3]).min(16384)))
-                        .filter(|&(w, h)| w > 0 && h > 0)
-                })
-                .unwrap_or((0, 0));
-        }
+        let no_target_size = if self.targetless() { self.no_target_size() } else { (0, 0) };
         let key = PassKey {
             colors: std::array::from_fn(|i| self.colors.get(i).copied().flatten().map(|r| r.key())),
             depth: self.depth.map(|r| r.key()),
@@ -1629,7 +1640,7 @@ impl Recording {
             }
             size = no_target_size;
             colors.clear();
-            layers = 1;
+            layers = Self::no_target_layers(size);
         }
         self.current.stream.pass(
             &colors,
@@ -1695,9 +1706,7 @@ impl Recording {
             stages.resize_with(n_stages, || (RenderStage::Vertex, Vec::new(), Vec::new()));
         }
         let mut ok_stages = true;
-        // `WINMAC_CONSERVATIVE_GRID`: a draw that is no triangle list goes without the geometry program, as
-        // [`Recording::geometry_draw`] says.
-        let plain = p.grid_plain.filter(|_| primitive(self.topology) != Some(3));
+        let plain = self.grid_plain(p);
         for i in 0..n_stages {
             let stage = match p.stages[i].1 {
                 Visibility::Pixel => RenderStage::Fragment,
@@ -2355,12 +2364,27 @@ extern "system" fn targets(this: This, count: u32, handles: *const u64, one_rang
 }
 
 impl Recording {
+    /// `WINMAC_CONSERVATIVE_GRID`: the pipeline without the geometry program, for a draw that goes without it: one that is
+    /// no triangle list, and one in a pass that has not the layers the program writes.
+    fn grid_plain(&self, p: &crate::pipeline::metal::MetalPipeline) -> Option<Handle> {
+        p.grid_plain.filter(|_| {
+            let layers = crate::pipeline::metal::grid_layers();
+            let layered = layers == 1 || self.targetless() && Self::no_target_layers(self.no_target_size()) == layers;
+            if !layered {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::warn!(targets = !self.targetless(), size = ?self.no_target_size(), "WINMAC_CONSERVATIVE_GRID: a grid in a pass without layers; drawn as before"));
+            }
+            primitive(self.topology) != Some(3) || !layered
+        })
+    }
+
     /// Whether the draw goes through the pipeline's geometry program (its
     /// sizes), the input being triangles: a rectangle list, or a triangle
     /// list for a pipeline that has one. `None` for other draws; a
     /// rectangle list without a geometry program is dropped (counted).
     fn geometry_draw(&self) -> Result<Option<crate::metal::stream::GeometrySizes>, ()> {
-        let sizes = crate::pipeline::metal_pipeline(self.pipeline as This).and_then(|p| p.geometry);
+        let p = crate::pipeline::metal_pipeline(self.pipeline as This);
+        let sizes = p.filter(|p| self.grid_plain(p).is_none()).and_then(|p| p.geometry);
         match (self.topology, sizes) {
             (RECTANGLE_LIST, None) => Err(()),
             (RECTANGLE_LIST, Some(s)) => Ok(Some(s)),
