@@ -505,6 +505,7 @@ If memory is tight or textures turn to coloured noise:
 | `WINMAC_DARK_EDGES` | `1` | `0` leaves out the screen gradient behind the dark screen edges (at night the top of the picture is multiplied by 0.1 and the bottom by 0.3), in the composite and in the local-exposure grid's copy of it together. 7 programs |
 | `WINMAC_VIGNETTE` | `1` | `0` leaves out the composite's vignette, the darker corners. 13 programs |
 | `WINMAC_HEAT_HAZE` | `1` | `0` takes the early composite's and the in-scattering programs' own no-heat-haze path: no shimmer, with the sky and haze kept. 6 programs |
+| `WINMAC_GLASS_SMOOTH` | `1` | How many times as much the neighbouring rays count, up to `50`, where the title makes its reflections on glass full size. It traces them at half size each way, takes nearly only the nearest ray and keeps the result for about half a second, so on glass that moves the noise of one frame stays as small blocks. In a model of the title's formula `5` halves that grain and takes about a fifth of the finest detail of a reflection at rest. No extra pass. 1 program |
 
 **Water and fog.** `WINMAC_WATER_FIX` and `WINMAC_FOG_FIX` come from earlier GPL-3.0-or-later projects (see [NOTICE](../NOTICE)), ported in `crates/winmac-shader/src/emit/water.rs`: stretches of a program's console code are replaced before translation, and only in the program whose code has the length and hash looked for; the resolve's fallback loads get the ray-ID test the program makes everywhere else. The first start after a change of either switch translates those programs again.
 
