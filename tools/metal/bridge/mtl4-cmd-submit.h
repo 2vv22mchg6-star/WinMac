@@ -2097,15 +2097,19 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     threads = MTLSizeMake(32, 32, 1);
                 }
                 // `WINMAC_METAL_AMBIENT_SMOOTH`: the shade first, into a texture of its own; ambient_raise reads it smoothed.
-                id<MTLTexture> opened = nil;
+                id<MTLTexture> opened = nil, small = nil;
                 if (o[0] == 4 && ambient_open && o[1] && o[2]) {
                     __unsafe_unretained id<MTLTexture> lit = OBJ(o[1]);
                     if (!cb_retain) cb_retain = [NSMutableArray new];
                     opened = mfx_ensure_private_tex(&ambient_open_tex, &ambient_open_w, &ambient_open_h, &ambient_open_fmt, &ambient_open_usage,
-                        lit.width, lit.height, MTLPixelFormatR8Unorm, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
+                        lit.width, lit.height, MTLPixelFormatRG16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
+                    small = mfx_ensure_private_tex(&ambient_small_tex, &ambient_small_w, &ambient_small_h, &ambient_small_fmt, &ambient_small_usage,
+                        (lit.width + 1) / 2, (lit.height + 1) / 2, MTLPixelFormatR16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
+                    if (!small) opened = nil;
                     if (opened) { // its groups are the plain ones: the limits of the larger were asked of the other pipelines
                         ap = use_depth ? smooth_cached_raise : smooth_raise;
-                        threads = tgs[4]; groups = MTLSizeMake((NSUInteger)o[4], (NSUInteger)o[5], 1);
+                        NSUInteger side = MIN(ap.maxTotalThreadsPerThreadgroup, ambient_open.maxTotalThreadsPerThreadgroup) >= 256 ? 16 : 8;
+                        threads = MTLSizeMake(side, side, 1); groups = MTLSizeMake((lit.width + side - 1) / side, (lit.height + side - 1) / side, 1);
                     }
                 }
                 M4_GT_OWN(GT_AMBIENT + o[0]);
@@ -2117,14 +2121,19 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                         [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
                                      visibilityOptions:MTL4VisibilityOptionDevice];
                     }
-                    [ce4 setComputePipelineState:ambient_open];
                     M4_RESET_C();
                     [at_c setAddress:ambient_cells.gpuAddress atIndex:0];
                     [at_c setAddress:M4_TLAB((const void *)(uintptr_t)o[7], o[8]) atIndex:2];
                     [at_c setTexture:((id<MTLTexture>)OBJ(o[1])).gpuResourceID atIndex:0];
                     [at_c setTexture:((id<MTLTexture>)OBJ(o[2])).gpuResourceID atIndex:1];
                     [at_c setTexture:opened.gpuResourceID atIndex:3];
-                    [ce4 dispatchThreadgroups:MTLSizeMake((opened.width + 7) / 8, (opened.height + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                    [at_c setTexture:small.gpuResourceID atIndex:4];
+                    [ce4 setComputePipelineState:ambient_small];
+                    [ce4 dispatchThreadgroups:MTLSizeMake((small.width + 7) / 8, (small.height + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                    [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                 visibilityOptions:MTL4VisibilityOptionDevice];
+                    [ce4 setComputePipelineState:ambient_open];
+                    [ce4 dispatchThreadgroups:groups threadsPerThreadgroup:threads];
                     compute_dirty = 1;
                 }
                 if (compute_dirty) {
