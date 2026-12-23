@@ -2224,12 +2224,30 @@ pub(crate) fn stop_reap_worker() {
     ASYNC_REAP.stop();
 }
 
+// Async reaping can coalesce several presents. Advance once per batch actually
+// scanned, or a worker taking three presents at a time sees only five of 15 parts.
+fn texture_sweep_part(frame: u64, spread: bool, for_target: bool, cursor: Option<&mut u64>) -> Option<u64> {
+    if !spread || for_target {
+        if let Some(next) = cursor {
+            *next = 0;
+        }
+        return None;
+    }
+    let Some(next) = cursor else {
+        return Some(super::texture::sweep_part(frame));
+    };
+    let part = *next;
+    *next = (part + 1) % super::texture::SWEEP;
+    Some(part)
+}
+
 fn reap_batch(
     presents: &[(u64, u64)],
     latest_frame: u64,
     run_governor: bool,
     run_evict_tex: bool,
     run_evict_typed: bool,
+    sweep_cursor: Option<&mut u64>,
 ) {
     // mac (`WINMAC_METAL_GOVERNOR`): the device's memory, looked at once a frame; past its target the pass runs
     // without waiting for its turn.
@@ -2240,7 +2258,7 @@ fn reap_batch(
     };
     if (run_evict_tex || for_target) && latest_frame > 0 {
         // Past its target the memory is let go at once, from all the textures.
-        let part = (!for_target && super::texture::sweep_spread_on()).then(|| super::texture::sweep_part(latest_frame));
+        let part = texture_sweep_part(latest_frame, super::texture::sweep_spread_on(), for_target, sweep_cursor);
         super::texture::evict_unused(latest_frame, part);
     }
     if (run_evict_typed || for_target) && latest_frame > 0 {
@@ -2340,6 +2358,7 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
                 };
                 let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             }
+            let mut sweep_cursor = 0;
             while let Some(batch) = ASYNC_REAP.take_batch() {
                 reap_batch(
                     &batch.presents,
@@ -2347,13 +2366,14 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
                     batch.run_governor,
                     batch.run_evict_tex,
                     batch.run_evict_typed,
+                    Some(&mut sweep_cursor),
                 );
             }
         });
         ASYNC_REAP.enqueue(frame, last_serial, evict_tex, evict_typed);
         return;
     }
-    reap_batch(&[(frame, last_serial)], frame, true, evict_tex, evict_typed);
+    reap_batch(&[(frame, last_serial)], frame, true, evict_tex, evict_typed, None);
 }
 
 /// Waits for the GPU to finish the work submitted so far, however long it
@@ -3709,6 +3729,25 @@ mod tests {
         let pinned = std::collections::HashSet::from([6u64]);
         let picked = select_cold_unexposed_wraps(&entries, 600, 300, &exposed, &pinned, 2);
         assert_eq!(picked, vec![(0x9000, 0x4000, 9), (0x8000, 0x1000, 8)]);
+    }
+
+    #[test]
+    fn coalesced_texture_sweeps_visit_every_part_and_restart_after_full_eviction() {
+        let q = AsyncReapQueue::new();
+        let mut cursor = 0;
+        for i in 0..super::super::texture::SWEEP * 2 {
+            for frame in (3 * i + 1)..=(3 * i + 3) {
+                q.enqueue(frame, frame, true, false);
+            }
+            let frame = q.take_batch().unwrap().latest_frame;
+            assert_eq!(frame, 3 * i + 3);
+            assert_eq!(texture_sweep_part(frame, true, false, Some(&mut cursor)), Some(i % super::super::texture::SWEEP));
+        }
+        assert_eq!(texture_sweep_part(91, true, false, Some(&mut cursor)), Some(0));
+        assert_eq!(texture_sweep_part(94, true, true, Some(&mut cursor)), None);
+        assert_eq!(texture_sweep_part(97, true, false, Some(&mut cursor)), Some(0));
+        assert_eq!(texture_sweep_part(98, false, false, None), None);
+        assert_eq!(texture_sweep_part(98, true, false, None), Some(super::super::texture::sweep_part(98)));
     }
 
     #[test]
