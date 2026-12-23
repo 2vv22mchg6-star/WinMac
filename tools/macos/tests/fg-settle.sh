@@ -85,12 +85,21 @@ enum { W = 640, H = 360, OW = 1280, OH = 720, BOX_W = 260, BOX_H = 200, BOX_Y = 
 static float grain(int x, int y) { return 0.2f + 0.3f * (float)(((unsigned)(x >> 2) * 7349u ^ (unsigned)(y >> 2) * 9151u) % 97u) / 96.0f; }
 // What is behind the box: how far it moves in a frame (the camera turns), and how strong its pattern is.
 static const struct { int pan; float rough; } SCENES[] = { { 0, 1.0f }, { 0, 0.15f }, { 16, 1.0f } };
+// 3: a car that keeps its place in the picture while the road runs out from under it (FALL pixels a frame), and its shadow
+// on the road, which stays with it though the road's pixels carry the road's motion.
+enum { CAR = 3, FALL = 70, SHADOW = 60, SOFT = 24 };
 static int scene;
+static float shade(int x, int y, int box)
+{
+    if (x < box || x >= box + BOX_W || y < BOX_Y + BOX_H) return 1.0f;
+    return 0.25f + 0.75f * fminf(fmaxf((float)(y - BOX_Y - BOX_H - SHADOW) / SOFT, 0.0f), 1.0f);
+}
 // The colour at (x, y) with the box's left edge at `box`, what is behind it moved on by `back`; the box carries a pattern of its
 // own along.
 static float colour(int x, int y, int box, int back)
 {
     if (x >= box && x < box + BOX_W && y >= BOX_Y && y < BOX_Y + BOX_H) return 0.45f + grain(x - box, y - BOX_Y);
+    if (scene == CAR) return (0.5f + 0.1f * (grain(x, y + 512 - back) - 0.35f)) * shade(x, y, box);
     return 0.35f + SCENES[scene].rough * (grain(x + 512 - back, y) - 0.35f);
 }
 static uint32_t pixel(float c)
@@ -165,15 +174,16 @@ int main(void)
         for (int n = 0; n < 3; n++) { depth[n] = picture(MTLPixelFormatR32Float, W, H); motion[n] = picture(MTLPixelFormatRG32Float, W, H); }
         uint32_t *px = malloc(OW * OH * 4);
         float *z = malloc(W * H * 4), *m = calloc(W * H, 8);
-        const int was = 400, is = was + STEP, pan = SCENES[scene].pan; // in the last two pictures of three: the step looks at the motion before as well
+        const int step = scene == CAR ? 0 : STEP, was = 400, is = was + step, pan = scene == CAR ? FALL : SCENES[scene].pan; // in the last two pictures of three: the step looks at the motion before as well
         for (int n = 0; n < 3; n++) {
-            int here = was + (n - 1) * STEP;
+            int here = was + (n - 1) * step;
             for (int y = 0; y < OH; y++) for (int x = 0; x < OW; x++) px[y * OW + x] = pixel(colour(x, y, here, n * pan));
             [pic[n] replaceRegion:MTLRegionMake2D(0, 0, OW, OH) mipmapLevel:0 withBytes:px bytesPerRow:OW * 4];
             for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
                 int in = 2 * x >= here && 2 * x < here + BOX_W && 2 * y >= BOX_Y && 2 * y < BOX_Y + BOX_H;
                 z[y * W + x] = in ? 0.5f : 0.01f;
-                m[2 * (y * W + x)] = (in ? -STEP : -pan) / 2.0f; // in drawn pixels, to where it was
+                m[2 * (y * W + x)] = scene == CAR ? 0.0f : (in ? -STEP : -pan) / 2.0f; // in drawn pixels, to where it was
+                m[2 * (y * W + x) + 1] = scene == CAR && !in ? -FALL / 2.0f : 0.0f;
             }
             [depth[n] replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:z bytesPerRow:W * 4];
             [motion[n] replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:m bytesPerRow:W * 8];
@@ -201,8 +211,19 @@ int main(void)
             go(q, cb, done);
         }
         [made getBytes:px bytesPerRow:OW * 4 fromRegion:MTLRegionMake2D(0, 0, OW, OH) mipmapLevel:0];
-        const int mid = was + STEP / 2;
+        const int mid = was + step / 2;
         const int half = pan + pan / 2;
+        if (scene == CAR) {
+            // Right under the car, where the road came out half a frame ago, and below, to the end of the shadow.
+            double under = 0, below = 0;
+            for (int y = 4; y < FALL + SHADOW; y++) for (int x = was + 20; x < was + BOX_W - 20; x++) {
+                double e = fabs(value(px[(BOX_Y + BOX_H + y) * OW + x]) - colour(x, BOX_Y + BOX_H + y, was, half)) / (BOX_W - 40);
+                if (y < FALL / 2) under += e / (FALL / 2 - 4); else below += e / (FALL / 2 + SHADOW);
+            }
+            printf("fg-settle: a car's shadow, flow 1/%lu: off by %.4f where the road comes out, %.4f below\n", (unsigned long)fg_flow_div(), under, below);
+            assert(under < 0.02 && below < 0.02);
+            return 0;
+        }
         double box = off(px, mid + 12, mid + BOX_W - 12, mid, half), behind = off(px, was, mid - 6, mid, half), ahead = off(px, mid + BOX_W + 6, is + BOX_W, mid, half);
         // What the same places would be off by in a picture that only repeats the one before or the one after.
         double stale = off(px, mid + 12, mid + BOX_W - 12, was, half), moved = off(px, mid + 12, mid + BOX_W - 12, is, half);
@@ -245,7 +266,7 @@ int main(void)
 }
 STEP
 clang -Wall -Wno-unused-function -Wno-unused-variable -fobjc-arc -mmacosx-version-min=26.0 -I. -I"$root/x" -framework Foundation -framework Metal "$root/step.m" -o "$root/step"
-for div in 2 4; do for scene in 0 1 2; do
+for div in 2 4; do for scene in 0 1 2 3; do
     SCENE=$scene WINMAC_METALFX_FG_SETTLE=1 WINMAC_METALFX_FG_FLOW_DIV=$div "$root/step"
 done; done
 echo 'FG settle checks passed'
