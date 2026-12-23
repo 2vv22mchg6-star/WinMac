@@ -44,6 +44,7 @@ static void put(id<MTLCommandBuffer> cb, id<MTLTexture> t, const void *p, size_t
 static __fp16 pic[H][W][4], shown[H][W][4], mv[IH][IW][2];
 static float z[IH][IW];
 // One frame: search, hold and, for `rim` >= 0, the finish. `shown` is what comes out.
+static float soft;
 static void frame(int fresh, uint32_t edges, float rim, float sharp)
 {
     @autoreleasepool {
@@ -56,7 +57,7 @@ static void frame(int fresh, uint32_t edges, float rim, float sharp)
         id<MTLCommandBuffer> cb = [q commandBuffer];
         put(cb, cur, pic, 8); put(cb, dep, z, 4); put(cb, mot, mv, 4);
         id<MTLTexture> use[3][7] = { { cur, dep, mot, t.state, t.state_dst, t.guide, t.rim }, { cur, t.guide, t.hist, t.dst }, { t.dst, out, t.rim } };
-        struct { uint32_t w, h; float sharpness, rim; } fa = { W, H, sharp, rim };
+        struct { uint32_t w, h; float sharpness, rim, soft; } fa = { W, H, sharp, rim, soft };
         for (int k = 0; k < 3; k++) {
             id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
             id<MTLComputePipelineState> p = mfx_calm_pipeline(k == 2 ? 3 : k);
@@ -121,6 +122,26 @@ int main(void)
     int off = between(4, 0, &away), on = between(4, 1, &a2), still = between(0, 1, &a3);
     printf("slanted outline: %d pixels between dark and bright before, %d smoothed, %d where it stands still; elsewhere off by %.4f\n", off, on, still, fmaxf(away, fmaxf(a2, a3)));
     assert(off == 0 && on > 150 && still == 0 && away < 0.01f && a2 < 0.01f && a3 < 0.01f);
+    // Light that wanders over a wall that stands still, in the noise of single frames: rough as it is, softer with SOFT_LIGHT; a
+    // still pattern of the same strength keeps every pixel.
+    float rough[2] = { 0, 0 }, kept = 0;
+    for (int y = 0; y < IH; y++) for (int x = 0; x < IW; x++) { z[y][x] = 0.01f; mv[y][x][0] = 0; }
+    for (int k = 0; k < 4; k++) {
+        soft = k & 1;
+        for (int f = 0; f < 24; f++) {
+            for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+                uint32_t h = (uint32_t)((x * 3 / 8) * 73856093 ^ (y * 3 / 8) * 19349663 ^ (k < 2 ? f : 0) * 83492791); h = (h ^ (h >> 13)) * 1274126177u; float n = (h >> 16 & 255) / 255.0f;
+                float share = 0.5f + 0.5f * sinf(x * 0.05f - (k < 2 ? f : 0) * 0.5f);
+                for (int c = 0; c < 4; c++) pic[y][x][c] = c == 3 ? 1 : n < share ? 1.0f : 0.2f;
+            }
+            frame(f == 0, 0, 1, 0);
+        }
+        if (k < 2) { for (int y = 20; y < H - 20; y++) for (int x = 20; x < W - 20; x++) rough[k] += fabsf(shown[y][x][0] - shown[y][x + 3][0]) / ((H - 40) * (W - 40)); }
+        else if (k == 3) for (int y = 20; y < H - 20; y++) for (int x = 20; x < W - 20; x++) kept = fmaxf(kept, fabsf(shown[y][x][0] - (float)pic[y][x][0]));
+    }
+    soft = 0;
+    printf("light that wanders: rough by %.3f, softened %.3f; the same standing still off by %.4f\n", rough[0], rough[1], kept);
+    assert(rough[1] < 0.75f * rough[0] && kept < 0.02f);
     puts("mfx-calm: PASS");
     return 0;
 }

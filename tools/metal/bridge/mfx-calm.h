@@ -17,6 +17,11 @@
 // fan's blades) come out of the scaler in steps of a rendered pixel, as what is uncovered there has no history. The search
 // marks them (the nearest and the farthest thing of 3x3 rendered pixels move apart); the step that sharpens leaves them
 // unsharpened and draws them smooth along the edge instead, the way FXAA does. Everything else is sharpened as before.
+//
+// `WINMAC_METALFX_SOFT_LIGHT=<0..1>` (off unless set, with `WINMAC_METALFX_RIM`): light that moves over things that do not (sun
+// through leaves, the shade of a car, reflections in glass) has no motion vectors, so the scaler works from single noisy
+// frames there and frays it. Where the brightness of a spot has just changed a lot against the last frame, followed along the
+// motion, and is not held as blinking, the picture is softened by about a rendered pixel and not sharpened.
 static const char *MFX_CALM_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
@@ -45,9 +50,11 @@ static const char *MFX_CALM_SOURCE =
     "    float2 at = ip, behind = ip;\n"
     "    for (int i = 0; i < 10; i++) { if (z[i] > best) { best = z[i]; at = ip + o[i]; } if (z[i] < least) { least = z[i]; behind = ip + o[i]; } }\n"
     "    float2 m = float2(mot.sample(ns, at * px).xy) * c.mv * px, was = p + m;\n"
+    "    float edge = 0.0f;\n"
     "    if (rims) {\n"
     "        float apart = length((m - float2(mot.sample(ns, behind * px).xy) * c.mv * px) * c.out);\n"
-    "        rim.write(half4(best > least * 1.03f && isfinite(apart) ? half(smoothstep(0.6f, 2.0f, apart)) : 0.0h), g);\n"
+    "        edge = best > least * 1.03f && isfinite(apart) ? smoothstep(0.6f, 2.0f, apart) : 0.0f;\n"
+    "        rim.write(half4(half(edge), 0.0h, 0.0h, 0.0h), g);\n"
     "    }\n"
     "    if (c.fresh || !all(isfinite(m)) || !all(was > 0.0f) || !all(was < 1.0f) || !isfinite(lc)) { state_dst.write(half4(0.0h, 0.0h, half(min(isfinite(lc) ? lc : 0.0f, 6e4f)), 0.0h), g);\n"
     "    guide.write(0.0h, g); return; }\n"
@@ -67,6 +74,7 @@ static const char *MFX_CALM_SOURCE =
     "        brake = mix(brake, smoothstep(0.45f, 0.95f, S.x), loose);\n"
     "    }\n"
     "    w *= smoothstep(0.002f, 0.012f, S.x) * (1.0f - brake) * saturate(1.5f * now / (S.x + 1e-5f) - 0.15f);\n"
+    "    if (rims) rim.write(half4(half(edge), half(smoothstep(0.05f, 0.18f, now) * (1.0f - w)), 0.0h, 0.0h), g);\n"
     "    state_dst.write(half4(half2(S), half(min(lc, 6e4f)), half(now)), g);\n"
     "    guide.write(half4(half2(m), half(c.amount * w), half(S.x)), g); }\n"
     // 2. at full size: only there, the last picture is mixed in
@@ -93,7 +101,7 @@ static const char *MFX_CALM_SOURCE =
     "    dst.write(half4(C, 1.0h), g);\n"
     "    if (packs) title.write(uint4(pack9(float3(C)), 0u, 0u, 0u), g); }\n"
     // 3. instead of mfx_finish where outlines are smoothed: the same sharpening, less of it at an outline, and the outline along its edge
-    "struct Finish { uint w; uint h; float sharpness; float rim; };\n"
+    "struct Finish { uint w; uint h; float sharpness; float rim; float soft; };\n"
     "static inline float luma9(float3 v) { return dot(max(v, 0.0f), float3(0.2126f, 0.7152f, 0.0722f)); }\n"
     "static inline float3 seen(float3 v) { float3 c = max(select(float3(0.0f), v, isfinite(v)), 0.0f); return c / (1.0f + luma9(c)); }\n"
     "static inline float3 unseen(float3 v) { return max(v / max(1.0f - luma9(v), 1e-4f), 0.0f); }\n"
@@ -103,7 +111,15 @@ static const char *MFX_CALM_SOURCE =
     "    constexpr sampler lp(coord::pixel, filter::linear, address::clamp_to_edge), ln(coord::normalized, filter::linear, address::clamp_to_edge);\n"
     "    const uint2 hi = uint2(a.w - 1u, a.h - 1u);\n"
     "    float3 raw = src.read(g).rgb, C = seen(raw);\n"
-    "    float e = a.rim * rim.sample(ln, (float2(g) + 0.5f) / float2(a.w, a.h)).r, sharp = clamp(a.sharpness, 0.0f, 1.0f) * (1.0f - e);\n"
+    "    float2 at = (float2(g) + 0.5f) / float2(a.w, a.h), marks = rim.sample(ln, at).rg;\n"
+    "    float e = a.rim * marks.x, soft = 0.0f;\n"
+    "    if (a.soft > 0.0f) {\n"
+    // the mark of the spots around counts too: noise does not change every one of them in every frame
+    "        const float2 far = 3.0f / float2(rim.get_width(), rim.get_height());\n"
+    "        float around = marks.y + rim.sample(ln, at + float2(far.x, 0)).g + rim.sample(ln, at - float2(far.x, 0)).g + rim.sample(ln, at + float2(0, far.y)).g + rim.sample(ln, at - float2(0, far.y)).g;\n"
+    "        soft = a.soft * saturate(0.4f * around);\n"
+    "    }\n"
+    "    float sharp = clamp(a.sharpness, 0.0f, 1.0f) * (1.0f - max(e, soft));\n"
     "    if (e > 0.01f) {\n"
     "        const float2 p = float2(g) + 0.5f;\n"
     "        float4 l = float4(luma9(seen(src.sample(lp, p + float2(-1, -1)).rgb)), luma9(seen(src.sample(lp, p + float2(1, -1)).rgb)), luma9(seen(src.sample(lp, p + float2(-1, 1)).rgb)), luma9(seen(src.sample(lp, p + float2(1, 1)).rgb)));\n"
@@ -115,7 +131,14 @@ static const char *MFX_CALM_SOURCE =
     "        float lb = luma9(B);\n"
     "        C = mix(C, lb < mn || lb > mx ? A : B, e);\n"
     "    }\n"
-    "    float3 o = e > 0.01f ? unseen(C) : raw;\n"
+    "    if (soft > 0.01f) {\n"
+    "        const float2 p = float2(g) + 0.5f;\n"
+    "        float3 near = float3(0.0f), wide = float3(0.0f);\n"
+    "        const float2 ring[4] = { float2(1.33f, 0.55f), float2(-0.55f, 1.33f), float2(-1.33f, -0.55f), float2(0.55f, -1.33f) };\n"
+    "        for (int i = 0; i < 4; i++) { near += seen(src.sample(lp, p + ring[i]).rgb); wide += seen(src.sample(lp, p + 2.2f * float2(ring[i].y, -ring[i].x)).rgb); }\n"
+    "        C = mix(C, (C * 2.0f + near + 0.5f * wide) / 8.0f, soft);\n"
+    "    }\n"
+    "    float3 o = e > 0.01f || soft > 0.01f ? unseen(C) : raw;\n"
     "    if (sharp > 0.001f) {\n"
     "        float3 n = seen(src.read(uint2(g.x, g.y > 0u ? g.y - 1u : 0u)).rgb), s = seen(src.read(uint2(g.x, min(g.y + 1u, hi.y))).rgb);\n"
     "        float3 w = seen(src.read(uint2(g.x > 0u ? g.x - 1u : 0u, g.y)).rgb), r = seen(src.read(uint2(min(g.x + 1u, hi.x), g.y)).rgb);\n"
@@ -151,6 +174,20 @@ static float mfx_rim_amount(void)
         float v = e && e[0] ? strtof(e, NULL) : 0.0f;
         amount = v > 0.0f ? (v < 1.0f ? v : 1.0f) : 0.0f;
         if (amount > 0.0f) fprintf(stderr, "winmac_metal: WINMAC_METALFX_RIM=%.2f: outlines of what moves are drawn smooth\n", amount);
+    });
+    return amount;
+}
+
+// How much to soften light that moves: 0 is off.
+static float mfx_soft_amount(void)
+{
+    static float amount;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *e = getenv("WINMAC_METALFX_SOFT_LIGHT");
+        float v = e && e[0] ? strtof(e, NULL) : 0.0f;
+        amount = v > 0.0f ? (v < 1.0f ? v : 1.0f) : 0.0f;
+        if (amount > 0.0f) fprintf(stderr, "winmac_metal: WINMAC_METALFX_SOFT_LIGHT=%.2f: light that moves over things is softened\n", amount);
     });
     return amount;
 }
@@ -196,7 +233,7 @@ static int mfx_calm_textures(NSUInteger w, NSUInteger h, NSMutableArray *cb_reta
     id<MTLTexture> before = tex[0];
     for (int i = 0; i < (mfx_rim_amount() > 0.0f ? 6 : 5); i++)
         if (!mfx_ensure_private_tex(&tex[i], &tw[i], &th[i], &tf[i], &tu[i], i < 2 ? w : (w + 1) / 2, i < 2 ? h : (h + 1) / 2,
-                                    i == 5 ? MTLPixelFormatR8Unorm : MTLPixelFormatRGBA16Float,
+                                    i == 5 ? MTLPixelFormatRG8Unorm : MTLPixelFormatRGBA16Float,
                                     MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain)) return 0;
     if (tex[0] != before) *fresh = 1;
     int last = now; now ^= 1;
