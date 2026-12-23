@@ -45,6 +45,43 @@ static __strong id mtl4_at_pres_c;
 static id<MTLBuffer> mtl4_proj_res_map, mtl4_proj_res_cam;
 static id<MTLTexture> mtl4_proj_res_d, mtl4_proj_res_m;
 
+// `WINMAC_MTL4_PRESENT_WHEN_DONE=1` (off unless set): a present goes to the display queue only when the frame it shows is
+// done on the main queue.
+//
+// It used to be committed at once, behind a wait for the main queue's event. In every 4 s freeze looked at (15 in five
+// logs, 20 to 23 Dec 2026, Apple M5 Pro, macOS 27) such a present stood waiting while the submission it waited for stood
+// still inside MetalFX's temporal scaler. The present's wait ran out exactly 4.0 s after its commit, and the scaler then
+// finished within 2 to 14 ms: each kept the other from going on. With the present held back there is no wait on the GPU
+// for the scaler to meet. The event is still waited for there, so the order is the same; it has only happened already.
+static int present_when_done(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("WINMAC_MTL4_PRESENT_WHEN_DONE");
+        on = e && strcmp(e, "1") == 0;
+        if (on) fprintf(stderr, "winmac_metal: presents wait for their frame before they go to the GPU (WINMAC_MTL4_PRESENT_WHEN_DONE)\n");
+    }
+    return on;
+}
+
+// Runs `show` on a thread of its own once `ev` has reached `value`, one after the other in the order asked for. After
+// `limit_s` seconds it runs all the same, as a present did before.
+static void present_in_turn(id<MTLSharedEvent> ev, u64 value, int limit_s, void (^show)(void)) API_AVAILABLE(macos(12.0))
+{
+    static dispatch_queue_t line;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        line = dispatch_queue_create("winmac.present", dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+    });
+    dispatch_async(line, ^{
+        @autoreleasepool {
+            [ev waitUntilSignaledValue:value timeoutMS:(u64)limit_s * 1000ull];
+            show();
+        }
+    });
+}
+
 static void fg_flow_release(void);
 static void mtl4_fg_project_release(void)
 {
@@ -1094,7 +1131,9 @@ static BOOL present_mtl4_body_impl(
     // Stage 2: cross-queue handoff from q4 (render + FG compute) to dq4 (display queue).
     u64 handoff_val = ++mtl4_xval;
     [q4 signalEvent:mtl4_xev value:handoff_val];
-    [dq4 waitForEvent:mtl4_xev value:handoff_val];
+    // Frame generation orders its two presents and the next frame by the display queue itself.
+    const int in_turn = present_when_done() && !mfx_fg_enabled && !drawable_interp;
+    if (!in_turn) [dq4 waitForEvent:mtl4_xev value:handoff_val];
 
     // Stage 3a: interpolated frame drawable blit on dedicated display queue dq4.
     if (fg_disp_ready && drawable_interp) {
@@ -1359,10 +1398,10 @@ static BOOL present_mtl4_body_impl(
 
     [cb_r4 endCommandBuffer];
     dispatch_semaphore_t rsem = mtl4_pres_sem[rp_slot];
-    uint32_t rdisp_gen = atomic_load_explicit(&mtl4_disp_gen, memory_order_relaxed);
+    __block uint32_t rdisp_gen = atomic_load_explicit(&mtl4_disp_gen, memory_order_relaxed);
     NSMutableArray<id<MTLAllocation>> *real_defer_unres = defer_unresident_take();
     MTL4CommitOptions *ropts = [MTL4CommitOptions new];
-    u64 real_commit_ns = now_ns();
+    __block u64 real_commit_ns = now_ns();
     [ropts addFeedbackHandler:^(id<MTL4CommitFeedback> fb) {
         (void)real_retain;
         defer_unresident_drain(real_defer_unres);
@@ -1383,14 +1422,30 @@ static BOOL present_mtl4_body_impl(
         os_unfair_lock_unlock(&spacing_lock);
     }
     if (before_fg) pace_display(drawable, frame_id, 0);
-    [dq4 waitForDrawable:drawable];
-    [dq4 commit:&cb_r4 count:1 options:ropts];
-    [dq4 signalDrawable:drawable];
     u64 disp_done = ++mtl4_xval;
-    [dq4 signalEvent:mtl4_xev value:disp_done];
     mtl4_disp_done_val = disp_done;
-    if (fg_paced_real) [drawable presentAfterMinimumDuration:fg_pace_dt];
-    else [drawable present];
+    void (^show)(id<MTL4CommandQueue>) = ^(id<MTL4CommandQueue> to) {
+        [to waitForDrawable:drawable];
+        [to commit:&cb_r4 count:1 options:ropts];
+        [to signalDrawable:drawable];
+        [to signalEvent:mtl4_xev value:disp_done];
+        if (fg_paced_real) [drawable presentAfterMinimumDuration:fg_pace_dt];
+        else [drawable present];
+    };
+    if (in_turn) {
+        present_in_turn((id<MTLSharedEvent>)mtl4_xev, handoff_val, mtl4_wait_secs(), ^{
+            // The queue as it is now: a fault may have replaced it since.
+            pthread_mutex_lock(&mtl4_disp_commit_lock);
+            id<MTL4CommandQueue> to = (id<MTL4CommandQueue>)mtl4_disp_queue;
+            rdisp_gen = atomic_load_explicit(&mtl4_disp_gen, memory_order_relaxed);
+            real_commit_ns = now_ns();
+            [to waitForEvent:mtl4_xev value:handoff_val];
+            show(to);
+            pthread_mutex_unlock(&mtl4_disp_commit_lock);
+        });
+    } else {
+        show(dq4);
+    }
 
     pthread_mutex_unlock(&submit_lock);
     a->width = target.width;
