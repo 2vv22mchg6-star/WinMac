@@ -1,11 +1,25 @@
 // WINMAC_METALFX_FG_SETTLE (fg-settle-source.h) on the Metal 4 presenter: the optical flow between the two real
 // pictures, encoded before the projection it helps. Included by mtl4-fx.h; its caller holds submit_lock.
-enum { FG_FLOW_DIV = 2, FG_FLOW_LEVELS = 6, FG_FLOW_WIDE = 8, FG_FLOW_FINE = 4 };
+enum { FG_FLOW_LEVELS = 6, FG_FLOW_WIDE = 8, FG_FLOW_FINE = 4 };
 static id<MTLComputePipelineState> fg_flow_luma, fg_flow_search[3], fg_flow_median, fg_flow_widen, fg_flow_half, fg_flow_histo, fg_flow_differ, fg_flow_verdict;
 static id<MTLTexture> fg_flow_pic[2], fg_flow_level[2][FG_FLOW_LEVELS], fg_flow_vec[2][FG_FLOW_LEVELS];
 static id<MTLBuffer> fg_flow_field, fg_flow_scene, fg_flow_bins;
 static NSUInteger fg_flow_w, fg_flow_h;
 static BOOL fg_flow_failed;
+
+// `WINMAC_METALFX_FG_FLOW_DIV=4` (2 unless set): the flow is looked for in pictures a quarter of the output's width in place
+// of half. It was 1.07 ms of the step's 1.5 at 2304x1440 on an M5 Pro, and only speaks where next to nothing moves and the
+// two real pictures still disagree (smoke, a wire in front of the sky, a reflection), and for hard cuts.
+static NSUInteger fg_flow_div(void)
+{
+    static NSUInteger div;
+    if (!div) {
+        const char *e = getenv("WINMAC_METALFX_FG_FLOW_DIV");
+        div = e && !strcmp(e, "4") ? 4 : 2;
+        if (div == 4) fprintf(stderr, "winmac_metal: FG settle: the flow in quarter size pictures (WINMAC_METALFX_FG_FLOW_DIV=4)\n");
+    }
+    return div;
+}
 
 static void fg_flow_release(void)
 {
@@ -64,7 +78,7 @@ static BOOL fg_flow_init(NSUInteger outW, NSUInteger outH)
         fg_flow_luma = fg_flow_kernel(lib, @"luma", 8, false, false);
         if (fg_flow_failed) return NO;
     }
-    NSUInteger w = outW / FG_FLOW_DIV, h = outH / FG_FLOW_DIV;
+    NSUInteger w = outW / fg_flow_div(), h = outH / fg_flow_div();
     if (fg_flow_w == w && fg_flow_h == h) return YES;
     fg_flow_release();
     BOOL ok = YES;
