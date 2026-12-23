@@ -2987,15 +2987,16 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                 int fresh = reset || just_created || calmed4 + 1 != upscaled4;
                                 if (hold && mfx_calm_textures(out_w, out_h, cb_retain, &ct, &fresh)) {
                                     struct mfx_calm_args ca = { { out_w, out_h }, { in_w, in_h },
-                                        { (isfinite(mvx) ? mvx : 1.0f) * env_mv_sign_x, (isfinite(mvy) ? mvy : 1.0f) * env_mv_sign_y }, calm, 0.85f, (uint32_t)fresh, mfx_calm_edges() };
+                                        { (isfinite(mvx) ? mvx : 1.0f) * env_mv_sign_x, (isfinite(mvy) ? mvy : 1.0f) * env_mv_sign_y }, calm, 0.85f, (uint32_t)fresh, mfx_calm_edges(), rim > 0.0f ? mfx_uncovered_amount() : 0.0f };
                                     M4_PREP_DISPATCH();
                                     if (ok) {
-                                        id<MTLTexture> use[2][7] = { { out_tex, depth_tex, motion_tex, ct.state, ct.state_dst, ct.guide, rim > 0.0f ? ct.rim : nil },
-                                                                     { out_tex, ct.guide, ct.hist, ct.dst, packs ? dst_tex : nil, nil, nil } };
+                                        id<MTLTexture> use[2][9] = { { out_tex, depth_tex, motion_tex, ct.state, ct.state_dst, ct.guide, rim > 0.0f ? ct.rim : nil,
+                                                                       rim > 0.0f ? ct.guide_was : nil, rim > 0.0f ? ct.rim_was : nil },
+                                                                     { out_tex, ct.guide, ct.hist, ct.dst, packs ? dst_tex : nil } };
                                         for (int k = 0; k < 2; k++) {
                                             [ce4 setComputePipelineState:k ? hold : find];
                                             M4_RESET_C();
-                                            for (int i = 0; i < 7; i++) if (use[k][i]) [at_c setTexture:use[k][i].gpuResourceID atIndex:(NSUInteger)i];
+                                            for (int i = 0; i < 9; i++) if (use[k][i]) [at_c setTexture:use[k][i].gpuResourceID atIndex:(NSUInteger)i];
                                             [at_c setAddress:M4_TLAB(&ca, sizeof(ca)) atIndex:0];
                                             NSUInteger w = k ? out_w : ct.guide.width, h = k ? out_h : ct.guide.height;
                                             [ce4 dispatchThreadgroups:MTLSizeMake((w + 7) / 8, (h + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
@@ -3012,7 +3013,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                 if (!fp) rim_tex = nil;
                                 if (!fp && !did_mfx) fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
                                 if (fp) {
-                                    struct { struct mfx_finish_args a; float soft; } fa = { { out_w, out_h, use_sharp, rim_tex ? rim : 0.0f }, rim_tex ? mfx_soft_amount() : 0.0f };
+                                    struct { struct mfx_finish_args a; float soft, uncovered; } fa = { { out_w, out_h, use_sharp, rim_tex ? rim : 0.0f }, rim_tex ? mfx_soft_amount() : 0.0f,
+                                                                                                        rim_tex ? mfx_uncovered_amount() : 0.0f };
                                     M4_PREP_DISPATCH();
                                     if (ok) {
                                         [ce4 setComputePipelineState:fp];

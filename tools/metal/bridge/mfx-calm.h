@@ -22,13 +22,20 @@
 // through leaves, the shade of a car, reflections in glass) has no motion vectors, so the scaler works from single noisy
 // frames there and frays it. Where the brightness of a spot has just changed a lot against the last frame, followed along the
 // motion, and is not held as blinking, the picture is softened by about a rendered pixel and not sharpened.
+//
+// `WINMAC_METALFX_UNCOVERED=<0..1>` (off unless set, with `WINMAC_METALFX_RIM`): what comes free behind something that moves (the
+// wall behind a head) has no history, neither in the scaler nor in the title's own noise filters, and trembles for some ten
+// frames: a band behind the outline, as long as the thing is fast. The search knows such a place by the last frame's motion
+// there, which was another thing's. Its sums begin anew (the jump from hair to wall is not a change of the wall), and for 12
+// frames, fading, it is mixed with its own last pictures, softened a little and not sharpened: as far as it does tremble. A wall that is clean at once stays as sharp as the rest, else every edge would trail a soft band in a drive.
 static const char *MFX_CALM_SOURCE =
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
     "constant bool packs [[function_constant(0)]];\n"
     "constant bool rims [[function_constant(1)]];\n"
+    "constant bool frees [[function_constant(2)]];\n"
     "constant bool plains = !packs;\n"
-    "struct Calm { float2 out; float2 in; float2 mv; float amount; float keep; uint fresh; uint edges; };\n"
+    "struct Calm { float2 out; float2 in; float2 mv; float amount; float keep; uint fresh; uint edges; float uncovered; };\n"
     "static inline uint pack9(float3 v) { float3 c = clamp(select(float3(0.0f), v, isfinite(v)), 0.0f, 65408.0f);\n"
     "    float m = max(c.r, max(c.g, c.b)); int e = max(-16, m > 0.0f ? int(floor(log2(m))) : -16) + 16;\n"
     "    float d = exp2(float(e - 24));\n"
@@ -36,7 +43,8 @@ static const char *MFX_CALM_SOURCE =
     "\n"
     // 1. at half the output's size: where does the brightness go up and down? guide: xy the motion (in parts of the picture), z how much to hold
     "kernel void calm_find(constant Calm &c [[buffer(0)]], texture2d<half> cur [[texture(0)]], depth2d<float> dep [[texture(1)]], texture2d<half> mot [[texture(2)]], texture2d<half> state [[texture(3)]],\n"
-    "    texture2d<half, access::write> state_dst [[texture(4)]], texture2d<half, access::write> guide [[texture(5)]], texture2d<half, access::write> rim [[texture(6), function_constant(rims)]], uint2 g [[thread_position_in_grid]]) {\n"
+    "    texture2d<half, access::write> state_dst [[texture(4)]], texture2d<half, access::write> guide [[texture(5)]], texture2d<half, access::write> rim [[texture(6), function_constant(rims)]],\n"
+    "    texture2d<half> guide_was [[texture(7), function_constant(frees)]], texture2d<half> rim_was [[texture(8), function_constant(frees)]], uint2 g [[thread_position_in_grid]]) {\n"
     "    float2 size = float2(state_dst.get_width(), state_dst.get_height());\n"
     "    if (any(float2(g) >= size)) return;\n"
     "    constexpr sampler ls(coord::normalized, filter::linear, address::clamp_to_edge), ns(coord::normalized, filter::nearest, address::clamp_to_edge);\n"
@@ -57,11 +65,25 @@ static const char *MFX_CALM_SOURCE =
     "        rim.write(half4(half(edge), 0.0h, 0.0h, 0.0h), g);\n"
     "    }\n"
     "    if (c.fresh || !all(isfinite(m)) || !all(was > 0.0f) || !all(was < 1.0f) || !isfinite(lc)) { state_dst.write(half4(0.0h, 0.0h, half(min(isfinite(lc) ? lc : 0.0f, 6e4f)), 0.0h), g);\n"
+    "    if (rims) rim.write(half4(half(edge), 0.0h, frees && c.fresh == 0u ? 1.0h : 0.0h, 0.0h), g);\n"
     "    guide.write(0.0h, g); return; }\n"
+    // what stood here in the last frame moved otherwise: this place has just come free. A thing that only changes its speed has not
+    "    float young = 0.0f;\n"
+    "    if (frees && c.uncovered > 0.0f) {\n"
+    "        float2 then = float2(guide_was.sample(ns, was).xy);\n"
+    "        float free = smoothstep(1.0f, 2.0f, length((then - m) * c.out) - 0.5f * max(length(then * c.out), length(m * c.out)));\n"
+    "        young = max(free, float(rim_was.sample(ls, was).b) - 1.0f / 12.0f);\n"
+    "        if (free > 0.5f) {\n"
+    "            rim.write(half4(half(edge), 0.0h, 1.0h, 0.5h), g);\n"
+    "            state_dst.write(half4(0.0h, 0.0h, half(min(lc, 6e4f)), 0.0h), g); guide.write(half4(half2(m), 0.0h, 0.0h), g); return;\n"
+    "        }\n"
+    "    }\n"
     "    float4 s = float4(state.sample(ls, was));\n"
     "    float d = (lc - s.z) / (lc + s.z + 1e-6f);\n"
     "    float2 S = s.xy * c.keep + float2(abs(d), d) * (1.0f - c.keep);\n"
     "    float now = 0.5f * (s.w + abs(d));\n"
+    // the mean change since it came free: the sum over what a sum of ones would be by now
+    "    float restless = young > 0.0f ? young * smoothstep(0.008f, 0.03f, S.x / max(1.0f - pow(c.keep, 12.0f * (1.0f - young)), 1.0f - c.keep)) : 0.0f;\n"
     "    float w = S.x > 1e-4f ? saturate(1.0f - 1.5f * abs(S.y) / S.x) : 0.0f;\n"
     "    float brake = smoothstep(0.08f, 0.2f, S.x);\n"
     "    if (c.edges != 0u && brake > 0.0f) {\n"
@@ -74,9 +96,9 @@ static const char *MFX_CALM_SOURCE =
     "        brake = mix(brake, smoothstep(0.45f, 0.95f, S.x), loose);\n"
     "    }\n"
     "    w *= smoothstep(0.002f, 0.012f, S.x) * (1.0f - brake) * saturate(1.5f * now / (S.x + 1e-5f) - 0.15f);\n"
-    "    if (rims) rim.write(half4(half(edge), half(smoothstep(0.05f, 0.18f, now) * (1.0f - w)), 0.0h, 0.0h), g);\n"
+    "    if (rims) rim.write(half4(half(edge), half(smoothstep(0.05f, 0.18f, now) * (1.0f - w)), half(young), half(restless)), g);\n"
     "    state_dst.write(half4(half2(S), half(min(lc, 6e4f)), half(now)), g);\n"
-    "    guide.write(half4(half2(m), half(c.amount * w), half(S.x)), g); }\n"
+    "    guide.write(half4(half2(m), half(frees ? max(c.amount * w, 0.75f * c.uncovered * restless) : c.amount * w), half(S.x)), g); }\n"
     // 2. at full size: only there, the last picture is mixed in
     "kernel void calm_hold(constant Calm &c [[buffer(0)]], texture2d<half> cur [[texture(0)]], texture2d<half> guide [[texture(1)]], texture2d<half> hist [[texture(2)]], texture2d<half, access::write> dst [[texture(3)]], texture2d<uint, access::write> title [[texture(4), function_constant(packs)]], uint2 g [[thread_position_in_grid]]) {\n"
     "    if (any(float2(g) >= c.out)) return;\n"
@@ -101,7 +123,7 @@ static const char *MFX_CALM_SOURCE =
     "    dst.write(half4(C, 1.0h), g);\n"
     "    if (packs) title.write(uint4(pack9(float3(C)), 0u, 0u, 0u), g); }\n"
     // 3. instead of mfx_finish where outlines are smoothed: the same sharpening, less of it at an outline, and the outline along its edge
-    "struct Finish { uint w; uint h; float sharpness; float rim; float soft; };\n"
+    "struct Finish { uint w; uint h; float sharpness; float rim; float soft; float uncovered; };\n"
     "static inline float luma9(float3 v) { return dot(max(v, 0.0f), float3(0.2126f, 0.7152f, 0.0722f)); }\n"
     "static inline float3 seen(float3 v) { float3 c = max(select(float3(0.0f), v, isfinite(v)), 0.0f); return c / (1.0f + luma9(c)); }\n"
     "static inline float3 unseen(float3 v) { return max(v / max(1.0f - luma9(v), 1e-4f), 0.0f); }\n"
@@ -111,15 +133,21 @@ static const char *MFX_CALM_SOURCE =
     "    constexpr sampler lp(coord::pixel, filter::linear, address::clamp_to_edge), ln(coord::normalized, filter::linear, address::clamp_to_edge);\n"
     "    const uint2 hi = uint2(a.w - 1u, a.h - 1u);\n"
     "    float3 raw = src.read(g).rgb, C = seen(raw);\n"
-    "    float2 at = (float2(g) + 0.5f) / float2(a.w, a.h), marks = rim.sample(ln, at).rg;\n"
-    "    float e = a.rim * marks.x, soft = 0.0f;\n"
+    "    float2 at = (float2(g) + 0.5f) / float2(a.w, a.h); float4 marks = rim.sample(ln, at);\n"
+    "    float e = a.rim * marks.x, soft = 0.0f, bare = 0.0f;\n"
     "    if (a.soft > 0.0f) {\n"
     // the mark of the spots around counts too: noise does not change every one of them in every frame
     "        const float2 far = 3.0f / float2(rim.get_width(), rim.get_height());\n"
     "        float around = marks.y + rim.sample(ln, at + float2(far.x, 0)).g + rim.sample(ln, at - float2(far.x, 0)).g + rim.sample(ln, at + float2(0, far.y)).g + rim.sample(ln, at - float2(0, far.y)).g;\n"
     "        soft = a.soft * saturate(0.4f * around);\n"
     "    }\n"
-    "    float sharp = clamp(a.sharpness, 0.0f, 1.0f) * (1.0f - max(e, soft));\n"
+    "    if (frees && marks.z > 0.0f) {\n"
+    "        const float2 far = 2.0f / float2(rim.get_width(), rim.get_height());\n"
+    "        float around = marks.w + rim.sample(ln, at + far).a + rim.sample(ln, at - far).a + rim.sample(ln, at + float2(far.x, -far.y)).a + rim.sample(ln, at + float2(-far.x, far.y)).a;\n"
+    "        bare = a.uncovered * smoothstep(0.1f, 0.5f, 0.2f * around);\n"
+    "        soft = max(soft, 0.3f * bare);\n"
+    "    }\n"
+    "    float sharp = clamp(a.sharpness, 0.0f, 1.0f) * (1.0f - max(e, max(soft, bare)));\n"
     "    if (e > 0.01f) {\n"
     "        const float2 p = float2(g) + 0.5f;\n"
     "        float4 l = float4(luma9(seen(src.sample(lp, p + float2(-1, -1)).rgb)), luma9(seen(src.sample(lp, p + float2(1, -1)).rgb)), luma9(seen(src.sample(lp, p + float2(-1, 1)).rgb)), luma9(seen(src.sample(lp, p + float2(1, 1)).rgb)));\n"
@@ -148,7 +176,7 @@ static const char *MFX_CALM_SOURCE =
     "    }\n"
     "    if (packs) title.write(uint4(pack9(o), 0u, 0u, 0u), g); else plain.write(float4(o, 1.0f), g); }\n";
 
-struct mfx_calm_args { float out[2], in[2], mv[2], amount, keep; uint32_t fresh, edges; };
+struct mfx_calm_args { float out[2], in[2], mv[2], amount, keep; uint32_t fresh, edges; float uncovered; };
 
 // How much to calm: 0 is off.
 static float mfx_calm_amount(void)
@@ -192,6 +220,20 @@ static float mfx_soft_amount(void)
     return amount;
 }
 
+// How much to calm and soften what has just come free behind something that moves: 0 is off.
+static float mfx_uncovered_amount(void)
+{
+    static float amount;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *e = getenv("WINMAC_METALFX_UNCOVERED");
+        float v = e && e[0] ? strtof(e, NULL) : 0.0f;
+        amount = v > 0.0f ? (v < 1.0f ? v : 1.0f) : 0.0f;
+        if (amount > 0.0f) fprintf(stderr, "winmac_metal: WINMAC_METALFX_UNCOVERED=%.2f: what comes free behind something that moves is calmed\n", amount);
+    });
+    return amount;
+}
+
 static uint32_t mfx_calm_edges(void)
 {
     static uint32_t on;
@@ -210,10 +252,11 @@ static id<MTLComputePipelineState> mfx_calm_pipeline(int i)
         NSError *e = nil;
         id<MTLLibrary> lib = [device newLibraryWithSource:@(MFX_CALM_SOURCE) options:nil error:&e];
         for (int k = 0; k < (mfx_rim_amount() > 0.0f ? 5 : 3); k++) {
-            bool packs = k == 2 || k == 4, rims = k == 0 && mfx_rim_amount() > 0.0f;
+            bool packs = k == 2 || k == 4, rims = k == 0 && mfx_rim_amount() > 0.0f, frees = mfx_rim_amount() > 0.0f && mfx_uncovered_amount() > 0.0f;
             MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
             [v setConstantValue:&packs type:MTLDataTypeBool atIndex:0];
             [v setConstantValue:&rims type:MTLDataTypeBool atIndex:1];
+            [v setConstantValue:&frees type:MTLDataTypeBool atIndex:2];
             id<MTLFunction> f = [lib newFunctionWithName:k > 2 ? @"rim_finish" : k ? @"calm_hold" : @"calm_find" constantValues:v error:&e];
             if (f) pso[k] = [device newComputePipelineStateWithFunction:f error:&e];
             if (!pso[k]) fprintf(stderr, "winmac_metal: WINMAC_METALFX_CALM: %s\n", e.localizedDescription.UTF8String ?: "?");
@@ -222,21 +265,21 @@ static id<MTLComputePipelineState> mfx_calm_pipeline(int i)
     return pso[i];
 }
 
-// The last frame's picture and sums, this one's, and what the search tells the hold; 0 when they cannot be made. `*fresh` is
-// set when there is no last frame's.
-struct mfx_calm_tex { __unsafe_unretained id<MTLTexture> hist, dst, state, state_dst, guide, rim; };
+// The last frame's picture and sums, this one's, what the search tells the hold and the finish, and what it told them in the last
+// frame; 0 when they cannot be made. `*fresh` is set when there is no last frame's.
+struct mfx_calm_tex { __unsafe_unretained id<MTLTexture> hist, dst, state, state_dst, guide, rim, guide_was, rim_was; };
 static int mfx_calm_textures(NSUInteger w, NSUInteger h, NSMutableArray *cb_retain, struct mfx_calm_tex *t, int *fresh)
 {
-    static __strong id<MTLTexture> tex[6];
-    static u64 tw[6], th[6], tf[6], tu[6];
+    static __strong id<MTLTexture> tex[8];
+    static u64 tw[8], th[8], tf[8], tu[8];
     static int now;
     id<MTLTexture> before = tex[0];
-    for (int i = 0; i < (mfx_rim_amount() > 0.0f ? 6 : 5); i++)
+    for (int i = 0; i < (mfx_rim_amount() > 0.0f ? 8 : 6); i++)
         if (!mfx_ensure_private_tex(&tex[i], &tw[i], &th[i], &tf[i], &tu[i], i < 2 ? w : (w + 1) / 2, i < 2 ? h : (h + 1) / 2,
-                                    i == 5 ? MTLPixelFormatRG8Unorm : MTLPixelFormatRGBA16Float,
+                                    i < 6 ? MTLPixelFormatRGBA16Float : mfx_uncovered_amount() > 0.0f ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatRG8Unorm,
                                     MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain)) return 0;
     if (tex[0] != before) *fresh = 1;
     int last = now; now ^= 1;
-    *t = (struct mfx_calm_tex){ tex[last], tex[now], tex[2 + last], tex[2 + now], tex[4], tex[5] };
+    *t = (struct mfx_calm_tex){ tex[last], tex[now], tex[2 + last], tex[2 + now], tex[4 + now], tex[6 + now], tex[4 + last], tex[6 + last] };
     return 1;
 }

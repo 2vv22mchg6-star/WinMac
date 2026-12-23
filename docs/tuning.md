@@ -615,6 +615,7 @@ Balanced, FSR 4, `RAYS=1`). Each one can be turned off on its own if it misbehav
 | `WINMAC_METALFX_CALM_EDGES` | off | `1` lets `WINMAC_METALFX_CALM` also hold strong flicker (more than 20 %) where the picture has an edge as strong and stands nearly still: thin bars before a bright window |
 | `WINMAC_METALFX_RIM` | off | `0` to `1` draws the outlines of what moves against its background smooth along their edge and leaves them unsharpened (Metal 4 path, with `WINMAC_METALFX_CALM`). At small render sizes they come out of the scaler in steps of a rendered pixel |
 | `WINMAC_METALFX_SOFT_LIGHT` | off | `0` to `1` softens light that moves over things that do not, by about a rendered pixel, and leaves it unsharpened: sun through leaves, the shade of a car, reflections in glass (with `WINMAC_METALFX_RIM`). It has no motion vectors, so the scaler frays it |
+| `WINMAC_METALFX_UNCOVERED` | off | `0` to `1`, Metal 4 path, with `WINMAC_METALFX_RIM`: what comes free behind something that moves (the wall behind a head) is mixed with its own last pictures, softened a little and left unsharpened for 12 frames, fading, as far as it trembles (what is clean at once stays sharp). It has no history in the scaler or in the title's noise filters and trembles for some ten frames otherwise. Tried on made-up pictures only (`tools/macos/tests/mfx-calm.sh`) |
 
 ## 7. `settings.ini`
 
