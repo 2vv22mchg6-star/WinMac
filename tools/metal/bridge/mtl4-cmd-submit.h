@@ -2937,7 +2937,38 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                 mtl4_need_queue_bar = 1;
                                 mtl4_rfence_armed = 0;
                                 mtl4_last_was_render = 0;
-                                id<MTLComputePipelineState> fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
+                                // `WINMAC_METALFX_CALM` (mfx-calm.h): what blinks is held, then the rest goes on as before.
+                                static u64 upscaled4, calmed4;
+                                upscaled4++;
+                                float calm = (uflags & 0x8ull) != 0 && (depth_tex.usage & MTLTextureUsageShaderRead) != 0
+                                    && (motion_tex.usage & MTLTextureUsageShaderRead) != 0 ? mfx_calm_amount() : 0.0f;
+                                int packs = dst_rgb9e5 && use_sharp <= 0.001f;
+                                id<MTLComputePipelineState> find = calm > 0.0f ? mfx_calm_pipeline(0) : nil, hold = find ? mfx_calm_pipeline(packs ? 2 : 1) : nil;
+                                struct mfx_calm_tex ct;
+                                int fresh = reset || just_created || calmed4 + 1 != upscaled4;
+                                if (hold && mfx_calm_textures(out_w, out_h, cb_retain, &ct, &fresh)) {
+                                    struct mfx_calm_args ca = { { out_w, out_h }, { in_w, in_h },
+                                        { (isfinite(mvx) ? mvx : 1.0f) * env_mv_sign_x, (isfinite(mvy) ? mvy : 1.0f) * env_mv_sign_y }, calm, 0.85f, (uint32_t)fresh, 0 };
+                                    M4_PREP_DISPATCH();
+                                    if (ok) {
+                                        id<MTLTexture> use[2][6] = { { out_tex, depth_tex, motion_tex, ct.state, ct.state_dst, ct.guide },
+                                                                     { out_tex, ct.guide, ct.hist, ct.dst, packs ? dst_tex : nil, nil } };
+                                        for (int k = 0; k < 2; k++) {
+                                            [ce4 setComputePipelineState:k ? hold : find];
+                                            M4_RESET_C();
+                                            for (int i = 0; i < 6; i++) if (use[k][i]) [at_c setTexture:use[k][i].gpuResourceID atIndex:(NSUInteger)i];
+                                            [at_c setAddress:M4_TLAB(&ca, sizeof(ca)) atIndex:0];
+                                            NSUInteger w = k ? out_w : ct.guide.width, h = k ? out_h : ct.guide.height;
+                                            [ce4 dispatchThreadgroups:MTLSizeMake((w + 7) / 8, (h + 7) / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                                            [ce4 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch
+                                                         visibilityOptions:MTL4VisibilityOptionDevice];
+                                        }
+                                        ce4_stages_dirty |= MTLStageDispatch;
+                                        calmed4 = upscaled4;
+                                        if (packs) { compute_dirty = 0; did_mfx = 1; } else out_tex = ct.dst;
+                                    }
+                                }
+                                id<MTLComputePipelineState> fp = did_mfx ? nil : mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
                                 if (fp) {
                                     struct mfx_finish_args fa = { out_w, out_h, use_sharp, 0.0f };
                                     M4_PREP_DISPATCH();
