@@ -23,6 +23,10 @@ static _Atomic int mtl4_post_fault_bar = 0;
 static __strong id mtl4_queue;
 static id<MTLSharedEvent> mtl4_xev;
 static _Atomic u64 mtl4_xval = 0;
+// Counts the presents that are done. An event of its own: the main queue signals `mtl4_xev` too, and a present handed over
+// late (present_when_done, mtl4-fx.h) would signal a lower value there after a higher one.
+static id<MTLSharedEvent> mtl4_disp_ev;
+static _Atomic u64 mtl4_disp_val = 0;
 static _Atomic u64 mtl4_last_serial_pub = 0;
 static int mtl4_last_on_m3 = 0;
 static int mtl4_need_queue_bar = 0;
@@ -215,6 +219,8 @@ static void mtl4_wake_all_waiters(void)
     u64 xval = atomic_load_explicit(&mtl4_xval, memory_order_acquire);
     if (event && serial > event.signaledValue) event.signaledValue = serial;
     if (mtl4_xev && xval > mtl4_xev.signaledValue) mtl4_xev.signaledValue = xval;
+    u64 shown = atomic_load_explicit(&mtl4_disp_val, memory_order_acquire);
+    if (mtl4_disp_ev && shown > mtl4_disp_ev.signaledValue) mtl4_disp_ev.signaledValue = shown;
     if (completion_word && serial > 0) {
         u64 seen = atomic_load(completion_word);
         while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
