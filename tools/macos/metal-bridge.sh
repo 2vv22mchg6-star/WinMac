@@ -5304,12 +5304,7 @@ static id<MTLComputePipelineState> expand_rects_pipeline(int rewrite)
 // Compute kernels for WINMAC_AMBIENT=estimate (MSL port of ambient_estimate_set.rs::SOURCE).
 #include "ambient-source.h"
 
-// `WINMAC_METAL_AMBIENT_SMOOTH=1` (off unless set; Metal 4 path): the shade of the estimated light is worked out in a pass of
-// its own and smoothed over 5x5 points of the same surface before it is used. The noise that turns its 12 samples is
-// otherwise blended away over the frames only, and behind a car or anything else that moves there are none to blend with.
-static id<MTLComputePipelineState> ambient_open, smooth_raise, smooth_cached_raise;
-static id<MTLTexture> ambient_open_tex;
-static u64 ambient_open_w, ambient_open_h, ambient_open_fmt, ambient_open_usage;
+#include "ambient-smooth.h"
 
 static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
 {
@@ -5351,24 +5346,7 @@ static id<MTLComputePipelineState> ambient_pipeline(u64 pass)
             made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
             if (!made[i]) fprintf(stderr, "winmac_metal: ambient[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
         }
-        const char *smooth = getenv("WINMAC_METAL_AMBIENT_SMOOTH");
-        if (smooth && !strcmp(smooth, "1")) {
-            NSDictionary *before = co.preprocessorMacros;
-            for (int c = 0; c < 2; c++) {
-                NSMutableDictionary *macros = [before mutableCopy];
-                macros[@"AMBIENT_SMOOTH"] = @1;
-                macros[@"AMBIENT_DEPTH_CACHE"] = @(c);
-                co.preprocessorMacros = macros;
-                id<MTLLibrary> sl = [device newLibraryWithSource:[NSString stringWithUTF8String:AMBIENT_SOURCE] options:co error:&e];
-                id<MTLFunction> r = [sl newFunctionWithName:@"ambient_raise"], o = c ? nil : [sl newFunctionWithName:@"ambient_open"];
-                id<MTLComputePipelineState> rp = r ? [device newComputePipelineStateWithFunction:r error:&e] : nil;
-                if (c) smooth_cached_raise = rp; else { smooth_raise = rp; ambient_open = o ? [device newComputePipelineStateWithFunction:o error:&e] : nil; }
-            }
-            co.preprocessorMacros = before;
-            if (!ambient_open || !smooth_raise || !smooth_cached_raise) ambient_open = nil;
-            fprintf(stderr, "winmac_metal: the estimated light's shade is smoothed (WINMAC_METAL_AMBIENT_SMOOTH=1)%s%s\n",
-                    ambient_open ? "" : ": failed, ", ambient_open ? "" : e.localizedDescription.UTF8String ?: "?");
-        }
+        ambient_smooth_make(co);
         const char *large = getenv("WINMAC_METAL_AMBIENT_LARGE_GROUPS");
         if (large && !strcmp(large, "1") && made[4]) {
             ambient_large_groups = made[4].maxTotalThreadsPerThreadgroup >= 1024;
